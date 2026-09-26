@@ -17,27 +17,55 @@ requirements. Adding another engine may change config and registration code.
 
 ## ClickHouse transport and dynamic results
 
-The official `clickhouse` client uses HTTP. A native TCP endpoint on port 9000
-is not an HTTP endpoint. The intended target's HTTP(S) availability remains
-unverified; select one transport after the compatibility spike. If native TCP
-is required, validate the proposed native driver's actual API and TLS support.
+Resolved by spike, 2026-09-26, against ClickHouse 26.9.2.8 with
+`clickhouse` 0.15.2. Keep the official client.
 
-The official client's typed Row API is not its only result path: `fetch_bytes`
-returns bytes in a selected format. Test this before replacing the client.
-Native serialization over HTTP must not be confused with native TCP transport.
+**Transport is HTTP.** The official client speaks `http://host:8123`. Native
+TCP 9000 is what the CLI and the Go clients use; it is not this client's
+path. Config must not assume 9000 for this engine, and ClickHouse TLS is
+ordinary HTTPS. Check that the server exposes an HTTPS endpoint before
+connecting over TLS.
 
-Test a positional format with column names and declared types, such as
-JSONCompactEachRowWithNamesAndTypes. Plain JSONEachRow alone does not meet the
-metadata contract. Empty results must retain columns, and duplicate names
-must remain separate positions. Preserve SQL containing literal question marks;
-do not let a driver's placeholder parser rewrite arbitrary editor contents.
-Explicit FORMAT, comments and trailing semicolons need a tested policy, not
-blind suffix appending. Execute one complete statement; reject unsupported
-scripts clearly without naive semicolon splitting.
+**The typed Row API is unusable here.** `Row` requires
+`const COLUMN_NAMES: &'static [&'static str]`. Editor SQL has no compile-time
+shape. Use `fetch_bytes("JSONCompactEachRowWithNamesAndTypes")`, which yields
+line 1 = names, line 2 = declared types, then positional rows. Verified across
+queries of unrelated shape through one code path.
 
-Keep the smallest runnable Rust compatibility check, pinned versions and
-fixture server details. Test late stream errors and chunk boundaries as well
-as successful SELECTs. Document unsupported types explicitly.
+**Compression must be None for text formats.** The client defaults to LZ4 and
+`fetch_bytes` with a JSON format then fails with
+`Decompression("incorrect magic number")`.
+
+**`output_format_json_quote_decimals=1` is mandatory.** Without it `Decimal`
+arrives as a bare JSON number and parses as `f64`. Measured:
+`123456789.123456789012345678` returned as `123456789.1234568` — 18
+significant digits silently truncated to 16. With the option it arrives as a
+string and is exact. 64-bit integers are quoted by default; quote them
+explicitly anyway. Consequence: `Decimal` must never round-trip through
+`f64` in the cell model.
+
+**Escape `?` before submitting.** The client parses `?` as a bind placeholder
+and rejects `SELECT 'what? really?'` with `unbound query argument` before it
+reaches the server. We never use the bind API, so every `?` in editor text is
+literal: replace `?` with `??`, the crate's documented escape. Verified,
+including user text that already contains `??`.
+
+**Verified contract behaviour.** Empty results still emit names and types
+(`rows=0`). Duplicate names cannot collide positionally — ClickHouse rejects
+duplicate aliases outright and disambiguates join columns to `id`, `b.id`.
+Complex types report faithfully: `Map(String, UInt8)`, `Tuple(UInt8, String)`,
+`Array(UInt8)`. Trailing semicolons and leading comments are accepted.
+Late errors surface as stream errors and are distinguishable from clean
+completion.
+
+**Unresolved: explicit FORMAT in editor text.** A user writing
+`SELECT 1 FORMAT JSON` overrides our format and the output no longer matches
+the parser. Needs a policy — detect and reject, or strip and warn. Do not
+append blindly.
+
+Rejected: `klickhouse` (dynamic values, but 274k downloads against 13.7M and a
+second protocol implementation to trust) and hand-rolled HTTP (no advantage
+now that `fetch_bytes` covers the dynamic case).
 
 ## Catalog and cells
 
