@@ -42,6 +42,11 @@ description = "Run adit (starts databases first)"
 depends = ["up"]
 run = "cargo run --"
 
+[tasks.dump]
+description = "Exercise the data path headlessly (no TTY needed)"
+depends = ["up"]
+run = "cargo run -- --dump"
+
 [tasks.test]
 description = "Run all tests (integration tests manage their own containers)"
 run = "cargo test --all-features"
