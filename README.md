@@ -14,6 +14,21 @@ A personal project for comfortable SQL inspection without leaving the terminal:
 modal editing, discoverable hints and a responsive result grid. The first
 milestone must prove that workflow with ClickHouse before adding more engines.
 
+## Keys
+
+| | |
+| --- | --- |
+| `⇥` | cycle pane: catalog → query → results |
+| `^E` | run the query — works from any pane, in any mode |
+| `^C` | quit |
+| `q` | quit (outside the query pane) |
+
+**Catalog** — `j`/`k` move, `g`/`G` jump, `⏎` expands a database or loads a
+table into the editor and runs it.
+**Query** — modal, vim keys via [edtui](https://github.com/preiter93/edtui):
+`i` insert, `esc` normal, `hjkl` move.
+**Results** — `j`/`k` move by row.
+
 ## Development
 
 Tasks run through [mise](https://mise.jdx.dev), which also pins the toolchain.
