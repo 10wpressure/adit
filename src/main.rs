@@ -35,7 +35,7 @@ async fn dump(db: &Db) -> Result<()> {
     let target = if dbs.iter().any(|d| d == "adit_dev") {
         "adit_dev"
     } else {
-        dbs.first().map(String::as_str).unwrap_or("default")
+        dbs.first().map_or("default", String::as_str)
     };
     let tables = db.tables(target).await?;
     println!("\ntables in {target} ({}):", tables.len());
@@ -181,9 +181,7 @@ async fn timeout_phase() -> bool {
         "  timeout:     {} (our own deadline fired in {:?}: {})",
         if ok { "PASS" } else { "FAIL" },
         took,
-        r.err()
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "no error".into())
+        r.err().map_or_else(|| "no error".into(), |e| e.to_string())
     );
     ok
 }

@@ -13,3 +13,14 @@ ratatui = "0.30"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-util = "0.7.19"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+# `priority = -1` so the specific rules below can override the group
+pedantic = { level = "warn", priority = -1 }
+# a TUI must not die on a bad row; surface errors instead
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

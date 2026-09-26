@@ -55,7 +55,7 @@ struct App {
     status: String,
     focus: Focus,
     busy: bool,
-    /// set while a query is in flight: (query_id, cancel handle)
+    /// set while a query is in flight: (`query_id`, cancel handle)
     running: Option<(String, CancellationToken)>,
 }
 
@@ -125,7 +125,7 @@ pub async fn run(db: Db) -> Result<()> {
 }
 
 /// Cancel and kill whatever is still running, bounded so shutdown cannot
-/// hang. Disconnecting is not cancelling: ClickHouse keeps executing after
+/// hang. Disconnecting is not cancelling: `ClickHouse` keeps executing after
 /// the client goes away (`cancel_http_readonly_queries_on_client_close`
 /// defaults to 0).
 pub(crate) async fn cancel_in_flight(db: &Db, running: Option<(String, CancellationToken)>) {
@@ -282,15 +282,16 @@ fn handle_key(app: &mut App, k: KeyEvent, db: &Arc<Db>, tx: &mpsc::Sender<Msg>) 
                     Some(Node::Database {
                         name,
                         expanded: false,
-                    }) => match app.cache.get(&name).cloned() {
+                    }) => {
                         // already fetched once: expand without a round trip
-                        Some(tables) => expand_at(&mut app.nodes, idx, &name, &tables),
-                        None => {
+                        if let Some(tables) = app.cache.get(&name).cloned() {
+                            expand_at(&mut app.nodes, idx, &name, &tables);
+                        } else {
                             app.busy = true;
                             app.status = format!("loading {name}…");
                             spawn_tables(db, tx, name);
                         }
-                    },
+                    }
                     Some(Node::Table { database, name }) => {
                         let sql = format!("SELECT *\nFROM `{database}`.`{name}`\nLIMIT 200");
                         app.editor = EditorState::new(Lines::from(sql.as_str()));
@@ -383,8 +384,7 @@ fn new_query_id() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let n = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     format!("adit-{n:x}")
 }
 
@@ -410,7 +410,11 @@ fn column_widths(r: &QueryResult) -> Vec<u16> {
                 .map(|c| c.chars().count())
                 .max()
                 .unwrap_or(0);
-            (header.max(widest) as u16).clamp(MIN_COL, MAX_COL)
+            // bounded by MAX_COL immediately below, so the cast cannot lose
+            // anything that matters
+            #[allow(clippy::cast_possible_truncation)]
+            let w = header.max(widest).min(MAX_COL as usize) as u16;
+            w.clamp(MIN_COL, MAX_COL)
         })
         .collect()
 }
@@ -438,6 +442,7 @@ fn border(focused: bool) -> Style {
     }
 }
 
+#[allow(clippy::too_many_lines)] // one screen of layout reads better whole
 fn draw(f: &mut Frame, app: &mut App) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -678,7 +683,7 @@ mod render_perf {
 
     /// Regression guard. A `Min` constraint per column made ratatui's layout
     /// solver superlinear: 30 columns took 808 ms per frame and 40 never
-    /// returned, freezing the whole app inside a single draw().
+    /// returned, freezing the whole app inside a single `draw()`.
     #[test]
     fn wide_results_render_fast() {
         for cols in [10usize, 40, 120] {

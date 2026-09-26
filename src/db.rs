@@ -1,4 +1,4 @@
-//! ClickHouse access.
+//! `ClickHouse` access.
 //!
 //! Results come back as a byte stream in a text format rather than typed
 //! rows — see docs/ARCHITECTURE.md. Everything is rendered to `String` here;
