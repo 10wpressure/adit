@@ -1,199 +1,162 @@
 # Architecture
 
-Design decisions and their reasoning. Written before implementation; update it
-when reality disagrees.
+Design phase; `src/main.rs` is still the generated scaffold. Updated by the
+2026-09-26 CTO review. No runtime or database guarantees have been validated.
 
-## Stack
+## First implementation
 
-| Crate | Version | Role |
-| --- | --- | --- |
-| `ratatui` | 0.30 | TUI framework |
-| `crossterm` | 0.29 | terminal backend |
-| `edtui` | 0.11 | vim-modal editor widget |
-| `sqlx` | 0.9 | MySQL + PostgreSQL |
-| `clickhouse` *(provisional)* | 0.15 | ClickHouse — **see open question below** |
-| `tokio` | 1.x | async runtime |
+ClickHouse only, one active user query, a lazy catalog, modal editor and bounded
+result preview. Use ratatui, crossterm, edtui and Tokio as candidates; resolve
+and compile their exact versions/features together in the first experiment.
+MySQL/PostgreSQL and sqlx are later work. Do not add dependencies for them now.
 
-`edtui` should sit behind our own small `Editor` trait. It is a 0.x crate with
-one maintainer; if it turns out limiting, we swap the implementation rather
-than rewrite every call site.
+Use a concrete editor wrapper only where needed. Extract shared driver/editor
+traits when a second implementation creates a real need. A plugin registry,
+Adapter/Connection factory hierarchy and future capability matrix are not MVP
+requirements. Adding another engine may change config and registration code.
 
-### Open question: dynamic rows on ClickHouse
+## ClickHouse transport and dynamic results
 
-The official `clickhouse` crate is **serde/derive oriented** —
-`fetch_all::<T>()`, `#[derive(Row)]`. It deserializes into types known at
-compile time. An ad-hoc SQL client cannot know result shape at compile time.
+The official `clickhouse` client uses HTTP. A native TCP endpoint on port 9000
+is not an HTTP endpoint. The intended target's HTTP(S) availability remains
+unverified; select one transport after the compatibility spike. If native TCP
+is required, validate the proposed native driver's actual API and TLS support.
 
-`sqlx` has no such problem: `Row`, `Column` and `TypeInfo` give runtime column
-metadata, so MySQL and PostgreSQL are fine.
+The official client's typed Row API is not its only result path: `fetch_bytes`
+returns bytes in a selected format. Test this before replacing the client.
+Native serialization over HTTP must not be confused with native TCP transport.
 
-Options, in preference order, to be settled by spike before adapter work:
+Test a positional format with column names and declared types, such as
+JSONCompactEachRowWithNamesAndTypes. Plain JSONEachRow alone does not meet the
+metadata contract. Empty results must retain columns, and duplicate names
+must remain separate positions. Preserve SQL containing literal question marks;
+do not let a driver's placeholder parser rewrite arbitrary editor contents.
+Explicit FORMAT, comments and trailing semicolons need a tested policy, not
+blind suffix appending. Execute one complete statement; reject unsupported
+scripts clearly without naive semicolon splitting.
 
-1. `clickhouse` crate deserializing into `serde_json::Value` rows
-2. `klickhouse` — native protocol, has a dynamic `Value` type, far lower adoption
-3. HTTP interface with `FORMAT JSONEachRow` — always works, loses native
-   protocol performance; the guaranteed fallback
+Keep the smallest runnable Rust compatibility check, pinned versions and
+fixture server details. Test late stream errors and chunk boundaries as well
+as successful SELECTs. Document unsupported types explicitly.
 
-This is the single highest-risk unknown in the design. Resolve it first.
+## Catalog and cells
 
-## Adapter layer
+A catalog node is data: stable opaque ID, kind and label. Fetch children lazily
+through the driver service, with loading/error/retry states. Do not store a
+loader closure in every node. Parameterize filters and quote generated
+identifiers; labels are untrusted database data.
 
-### The catalog is a tree, not a fixed hierarchy
+The UI renders a tree without assuming a fixed depth. A fake tree can exercise
+PostgreSQL-shaped database/schema/table levels without implementing PostgreSQL.
+Later, changing a PostgreSQL database requires a new database-bound connection.
 
-The engines do not share a shape:
+Rows are positional cells with column metadata. Prefer a display representation
+of NULL, text and bytes over a universal database value enum. Preserve exact
+integers, Decimal text, timestamp precision and timezone information. Distinguish
+NULL from empty string. Escape arbitrary bytes and terminal controls visibly;
+never interpret database content as terminal commands. Nested values need a
+bounded display representation, not a new cross-engine type system.
 
-| Engine | Hierarchy |
-| --- | --- |
-| PostgreSQL | database → **schema** → table |
-| MySQL | database → table |
-| ClickHouse | database → table |
+## Responsive IO and bounded results
 
-Hardcoding `database/schema/table` makes ClickHouse a bolt-on. harlequin's own
-source calls its workaround "a small hack to overcome the fact that clickhouse
-doesn't have the concept of schemas" — we avoid needing one.
+The event loop owns UI state; database IO, catalog requests and credential
+commands run outside rendering. Tokio tasks send events through a bounded
+channel. Process only a bounded event/byte budget per frame so input remains
+responsive. A bounded channel alone does not limit retained rows or driver
+buffers.
 
-So: **a lazily-expanded tree of `CatalogNode`**, where each node carries a kind
-(`Database` / `Schema` / `Table` / `Column`), a label, and a child loader. The
-adapter decides the depth; the UI renders whatever it is given and never
-branches on engine.
+Initial preview defaults: 10,000 rows, 16 MiB of retained cell data and 1 MiB
+per decoded row. Bound decompressed input/chunks too, and record allocations
+inside the chosen driver that precede application limits. On the first limit,
+stop collection, display truncation and request server cancellation. Render
+only visible cells from the retained preview. Disk spooling, unlimited result
+collection and automatic OFFSET rewriting are deferred. Do not silently rerun
+SQL for paging or reconnect recovery.
 
-### Trait shape
+Each run carries a unique query ID and profile generation. Discard stale query
+and catalog events after reconnect/profile switching. Rows followed by an error
+remain partial/error; they are not a successful result.
 
-Small and object-safe, so adapters live behind `Box<dyn Adapter>`:
+## Cancellation and lifecycle
 
-```text
-Adapter::connect(&ConnectionConfig)      -> Result<Box<dyn Connection>>
-Connection::catalog_root()               -> Vec<CatalogNode>
-Connection::children(&NodeId)            -> Vec<CatalogNode>     // lazy
-Connection::execute(sql, CancelToken)    -> QueryStream
-Connection::capabilities()               -> Capabilities
-```
+A local cancellation token stops waiting; it does not prove server termination.
+The ClickHouse module uses independent bounded control IO and targets the exact
+query ID on the same server/coordinator. Verify own-query permissions using the
+same restricted identity. Do not require administrator credentials or broad
+cluster-wide KILL privileges.
 
-`Capabilities` is how engine differences stay out of the UI: whether schemas
-exist, whether read-only can be enforced, how server-side cancellation works,
-whether TLS verification can be disabled.
+Expose running, cancelling, cancelled, failed and server-state-unknown states.
+Coordinate submission and cancellation, including cancel-before-start and
+completion races. An absent process before submission completes is not proof
+that a query cannot start later. Bound confirmation attempts and retain query
+identity when the outcome is unknown. Define best-effort cleanup on quit and
+connection loss without promising that every network failure is cancellable.
 
-Adding a fourth engine must mean adding one module and touching nothing else.
-That is the acceptance test for this design.
+Test server process disappearance for confirmed cancellation, denied/timeout
+cancellation, reconnect races, unreachable hosts, slow consumers and oversized
+rows. Future PostgreSQL/MySQL cancellation mechanisms need their own validation.
 
-### Types: deliberately lossy
+## Read-only policy and TLS
 
-Do **not** model each engine's type system. Convert to a small internal enum —
-`Null, Bool, Int, Float, Decimal, Str, Bytes, Timestamp, Json, Array` — and
-carry the engine's declared type name alongside as a display string.
+A single connection or one-time SET is insufficient protection for arbitrary SQL.
+Use server-restricted credentials/settings profiles for production and verify
+effective policy across query, catalog, control and reconnect paths. Fail closed
+when a read-only profile cannot establish enforcement. Client guards against
+accidental writes must not be presented as database-enforced permissions.
 
-Faithful type round-tripping is a scope trap with no payoff for a
-read-oriented client.
+In a disposable fixture, verify rejection of INSERT, DDL, mutations and attempts
+to relax readonly through SET or per-query settings, including concurrent
+requests and reconnects. Verify that the restricted identity can cancel its own
+query. Never run write-refusal probes against real work databases.
 
-### TLS
-
-Per-connection, and it must be possible to **enable TLS while disabling
-certificate verification**. This is not hypothetical laxity: MySQL servers
-commonly present auto-generated self-signed certificates that Rust and Go TLS
-stacks reject outright as non-standards-compliant, while the server itself
-requires `require_secure_transport=ON`. Encryption is achievable; verification
-is not. The config must express that distinction explicitly rather than having
-a vague `ssl = true`.
-
-## Async model
-
-Tokio, but the justification is not "concurrent queries later" — it is that
-**the render loop must never block on IO**.
-
-The failure mode is concrete: editor plugins that run a DB client
-synchronously freeze the whole UI when a host is unreachable. A 27-second
-freeze with no redraw and no way to quit is the thing this design exists to
-prevent.
-
-```text
-main thread            tokio runtime
-┌───────────────┐      ┌──────────────────────┐
-│  render loop  │◄─────┤ query task (per tab) │
-│  draws state  │ mpsc │ streams QueryEvent   │
-│  never awaits │      └──────────────────────┘
-└───────┬───────┘
-        │ input events (EventStream)
-        ▼
-    app state
-```
-
-- Query tasks emit `QueryEvent::{Started, Columns, Rows(chunk), Done, Error}`
-- The UI drains the channel each tick; **chunked streaming**, not one final
-  `Vec`, is what keeps large results from stalling rendering
-- Input arrives on the same loop via `crossterm::event::EventStream`
-- Concurrency falls out for free later: tasks keyed by tab id, no redesign
-
-### Cancellation is two problems, not one
-
-Dropping a future or firing a `CancellationToken` stops **the client
-waiting**. It does not stop **the server executing**. A real cancel needs
-engine cooperation:
-
-| Engine | Mechanism |
-| --- | --- |
-| PostgreSQL | `pg_cancel_backend(pid)` on a second connection |
-| ClickHouse | `KILL QUERY WHERE query_id = …` — so set an explicit `query_id` when submitting |
-| MySQL | `KILL QUERY <id>` |
-
-Hence cancellation lives in `Capabilities`. Acceptance is verified by checking
-`system.processes` / `pg_stat_activity` after a cancel, not by observing that
-the UI came back.
+TLS verification is the default; support custom CAs. An explicit per-profile
+skip-verification option needs a visible warning and must never be an automatic
+fallback. Verify compatibility against the selected endpoint and driver rather
+than generalizing earlier certificate observations.
 
 ## Configuration and secrets
 
-**The config file never contains a secret.** It contains references.
+Config contains references, never credential values. Resolve only the selected
+profile on connect; startup must not invoke secret helpers. Select at most one
+source: an argv command such as `["gopass", "show", "-o", "db/analytics"]`,
+an environment reference, or a prompt when no source is configured. A failed
+configured source must not silently fall back to another.
 
-Per field, in precedence order:
+Execute argv directly without an implicit shell. Apply finite timeout and output
+limits, terminate/reap on cancellation, and keep helper IO off the UI loop.
+Remove one trailing line ending while preserving password whitespace. Helpers
+requiring a terminal must not capture raw-mode editor input.
 
-1. `password_command = "…"` — shell out, take stdout, trim. Mirrors git's
-   `credential.helper` and PostgreSQL's `passfile`; integrates with any secret
-   store (gopass, pass, 1Password CLI, keychain) without us implementing one.
-2. `password_env = "VAR"` / `${env:VAR}` interpolation — for CI and throwaway use
-3. Interactive prompt at connect time
+Load command-bearing configuration only from an explicit user config location,
+not automatically from the current directory. On Unix reject another owner's
+config or group/world-writable config. Readable non-secret references alone
+are not grounds for rejection.
 
-### Resolve lazily
+Redact secrets through nested errors, Debug and failed connection messages;
+never print helper output or resolved DSNs. Test with synthetic canary secrets.
+Do not persist query/results or credentials by default. History is later work.
 
-Secrets resolve **when a connection is opened**, never at config load. Four
-configured profiles must not mean four GPG prompts at startup. This single
-decision is the difference between usable and infuriating with a GPG-backed
-store.
+## Interaction and styling
 
-### Secrets must not be printable
+Prove edtui compatibility and the keyboard workflow with fixture data early:
+normal/insert/visual modes, multiline paste, Unicode, undo/redo, pane focus,
+horizontal navigation and contextual hints. Execute the complete buffer with
+an explicit shortcut; Enter retains editor behavior. Esc leaves editor mode;
+cancellation has a separate discoverable shortcut. No Neovim-parity promise.
 
-Wrap in a redacting newtype (`secrecy::SecretString` or equivalent) whose
-`Debug` renders `[redacted]`. Error types must not embed resolved
-credentials — DSN-in-error-message is a common and entirely avoidable leak.
-There is a test for this.
+Use a small semantic palette and terminal ANSI defaults. Theme import formats
+and shipped themes are post-MVP. Restore terminal state after error, panic and
+quit; handle resize/narrow terminals. Copy is a deliberate user action, never
+implicit OSC52 output triggered by database values.
 
-## Theming
+## Sources
 
-Two rules, both cheap now and expensive later:
+- [Official client transport](https://docs.rs/clickhouse/latest/clickhouse/)
+- [Raw-byte query API](https://docs.rs/clickhouse/latest/clickhouse/query/struct.Query.html)
+- [Positional JSON metadata](https://clickhouse.com/docs/interfaces/formats/JSONCompactEachRowWithNamesAndTypes)
+- [Query permissions](https://clickhouse.com/docs/operations/settings/permissions-for-queries)
+- [KILL QUERY](https://clickhouse.com/docs/sql-reference/statements/kill)
 
-1. **A semantic palette struct**, not raw colours in widgets — `bg`, `fg`,
-   `accent`, `selection`, `error`, `warning`, plus syntax roles (keyword,
-   string, number, comment). Widgets read from it. Retrofitting this is
-   painful; adding it up front is nearly free.
-2. **Default to terminal ANSI colours**, so it looks correct in any terminal
-   with zero configuration.
-
-Themes are then a mapping onto that struct. Use **base16/base24** as the
-import format — that yields Catppuccin (all variants), Tokyo Night, Gruvbox
-and hundreds of others for free, rather than hand-porting each one. User
-themes are a TOML file in the config directory with the same shape.
-
-Shipping theme files is post-MVP. The struct is not.
-
-## Prior art
-
-`gobang` (MIT, 3.3k stars, abandoned 2023, built on the now-archived
-`tui-rs`) is worth reading, not forking:
-
-- `src/app.rs` — async query execution inside a TUI event loop, the core
-  structural problem, solved with sqlx + tokio
-- `src/components/table.rs` — result grid rendering, the hardest UI piece
-- `database-tree/` — catalog tree model as a separate crate
-
-Its lesson is a scope lesson: it drifted toward being a "database management
-tool" rather than a query client, and stopped. Every Rust attempt in this
-space has died while Go ones survive — scope, not language, looks like the
-differentiator.
+These document capabilities; the compatibility spike must verify them against
+pinned dependency and server versions. Earlier competitor timings and failure
+reports remain historical notes, not reproduced evidence for this design.

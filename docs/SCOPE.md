@@ -1,76 +1,59 @@
 # Scope
 
-Every predecessor in this space died of scope creep. This file exists to be
-re-read whenever a feature feels obviously worth adding.
+## MVP — ClickHouse end to end
 
-## MVP — one engine, end to end
+Connect from config, browse the catalog, edit/run one complete SQL statement,
+inspect a bounded result preview, cancel and recover from errors. Prove the
+keyboard workflow before adding engines.
 
-**ClickHouse only.** Connect from config, browse the catalog, run a query,
-see results, cancel it. Prove the feel before adding breadth.
+Required:
 
-Breadth-before-depth is the specific failure mode to avoid: three
-half-working adapters are worth less than one that feels right.
+- Modal editor, three panes and contextual keyboard hints.
+- Responsive connect, catalog, secret resolution and query IO.
+- Bounded preview: initially 10,000 rows, 16 MiB retained cell data and 1 MiB
+  per decoded row; virtualized drawing and visible truncation.
+- Verified server-enforced read-only policy, including reconnect and concurrent
+  request tests in a disposable fixture. Single-connection pooling is not proof.
+- Server cancellation with honest pending/confirmed/unknown states.
+- Visible profile/database identity, production marker and TLS verification state.
+- Copyable errors/cells, explicit partial-result state and safe terminal rendering.
+- Secrets resolved lazily, never persisted in config/logs.
 
-### Required for v1
+## Delivery order and acceptance
 
-The three obvious panes — catalog tree, query editor, results view — are not
-sufficient. These are usability floors, not niceties:
+1. validate transport, dynamic metadata, exact display and cancel
+   feasibility. Config work can proceed independently.
+2. concrete ClickHouse driver/catalog; no second real engine gate.
+3. bounded async execution and real cancellation;
+   server read-only enforcement.
+4. integrate the complete workflow. Its fixture-only editor
+   experiment may run early, before backend dependencies clear.
 
-- **Query cancellation from the UI.** Without it, one bad query against
-  production ends the session.
-- **Result paging / virtualised rendering.** A million-row result must not be
-  loaded or drawn eagerly.
-- **Per-connection read-only mode, enforced at connection establishment.**
-  Not by issuing `SET` against a connection pool — that is what dblab does,
-  and it measurably leaks: under 8 concurrent inserts, 6–7 succeeded despite
-  read-only being on, because the setting applied to one pooled connection.
-  Enforce at DSN/session-open level, or pin the pool to a single connection.
-- **Visible connection identity** in the status bar: which profile, which
-  database, and an unmistakable marker when it is production.
-- **Errors surfaced and copyable.** Never swallowed, never silently empty.
+MVP acceptance includes empty/duplicate columns, large exact numeric values,
+late stream errors, a slow consumer, cancellation races, denied cancellation,
+reconnect, unsafe config and terminal restoration. Verify server disappearance
+for successful cancellation; a responsive UI alone is insufficient.
 
-### Acceptance criteria
+Target first interactive frame under 100 ms for a release build on the
+Mac, measured over repeated runs with fixture config. Measure connection and
+credential resolution separately; network latency is not part of that target.
 
-- Opens from config, catalog populates lazily, query runs, results render
-- A long query cancels cleanly and the server-side query is verifiably gone
-- A read-only profile refuses writes **under concurrent load**
-- Startup under 100 ms (reference: harlequin ~400 ms, Go equivalents 33–63 ms)
-- No credentials in config files or logs
+## Deferred
 
-## Deferred — wanted, not yet
+Completion is the first usability candidate after the workflow is demonstrated.
+Also deferred: MySQL/PostgreSQL, history, saved queries, export, theme imports,
+connection wizard, result tabs, concurrent user queries, disk spooling and full
+result paging. Keep the catalog useful for later completion without building a
+completion framework now.
 
-- **Completion** for tables and columns. This is the single most-missed
-  feature and the reason harlequin was preferred despite its flaws. It is
-  also large. Design the catalog so it can feed completion later; build it
-  after the skeleton stands.
-- Query history, saved queries
-- Result export (CSV / JSON)
-- Multiple result tabs and concurrent queries — the async design supports it;
-  the UI need not, yet
-- MySQL and PostgreSQL adapters
-- Connection setup wizard — optional by definition. If built, it must write
-  the same config format a human would hand-write, never a separate format.
-- Shipped theme files
+## Non-goals
 
-## Hard non-goals
+Grid editing, schema diff, query plan visualization, migrations and transaction
+management. DataGrip remains the tool for heavier work.
 
-Not "later" — not at all:
+## Why build it
 
-- Data grid editing
-- Schema diff / comparison
-- Query plan visualisation
-- Migrations
-- Being a "database management tool"
-
-DataGrip exists, is licensed and installed, and is better at all of these.
-This project is for reading data quickly without leaving the terminal.
-
-## The honest framing
-
-`lazysql` already works, covers all three engines natively, and is actively
-maintained. This project is justified by wanting better keybindings and a
-better interface — not by a capability gap.
-
-That is a legitimate reason to build something. But it means there is no
-external pressure forcing discipline, and "just one more feature" is exactly
-how gobang, dbee and the half-finished ClickHouse adapters all ended.
+The goal is a comfortable modal terminal workflow for personal use. Existing
+clients may already cover the database functionality. Judge this project by its
+own usability experiment; scope creep is a risk, not a proven explanation for
+other projects' maintenance history.
