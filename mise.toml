@@ -68,9 +68,14 @@ run = "cargo clippy --all-targets --all-features -- -D warnings"
 description = "Install the git pre-commit hook (fmt + clippy + tests)"
 run = "ln -sf ../../dev/hooks/pre-commit .git/hooks/pre-commit && echo 'installed .git/hooks/pre-commit'"
 
+[tasks."fmt-check"]
+description = "Verify formatting without rewriting (what CI runs)"
+run = "cargo fmt --all --check"
+
 [tasks.check]
 description = "Everything CI would run"
-depends = ["fmt", "lint", "test"]
+# deliberately not `fmt`: it rewrites sources while lint and test read them
+depends = ["fmt-check", "lint", "test"]
 
 [tasks.spike]
 description = "Run a throwaway spike from .scripts, e.g. mise run spike clickhouse-dynamic"

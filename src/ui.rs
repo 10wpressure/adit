@@ -1,7 +1,5 @@
-//! Three panes: catalog, editor, results.
-//!
-//! The render loop never awaits a query. Work is spawned and reports back
-//! over a channel; see docs/ARCHITECTURE.md.
+//! Three panes: catalog, editor, results. The render loop never awaits a
+//! query; work is spawned and reports back over a channel.
 
 use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -92,10 +90,8 @@ pub async fn run(db: Db) -> Result<()> {
     loop {
         terminal.draw(|f| draw(f, &mut app))?;
 
-        // Every branch below uses an irrefutable pattern and matches
-        // inside. A refutable pattern here is a trap: when it fails,
-        // tokio::select! disables that branch for the rest of the call, so
-        // a single resize or focus event permanently kills input handling.
+        // patterns here must be irrefutable: select! disables a branch whose
+        // pattern fails, so one resize event would kill input permanently
         tokio::select! {
             msg = rx.recv() => match msg {
                 Some(msg) => apply(&mut app, msg),
@@ -117,17 +113,12 @@ pub async fn run(db: Db) -> Result<()> {
 
     ratatui::restore();
 
-    // Disconnecting is not cancelling: ClickHouse keeps executing after the
-    // client goes away (cancel_http_readonly_queries_on_client_close = 0 by
-    // default). Kill explicitly, but never let shutdown hang on it.
     cancel_in_flight(&db, app.running.take()).await;
     Ok(())
 }
 
-/// Cancel and kill whatever is still running, bounded so shutdown cannot
-/// hang. Disconnecting is not cancelling: `ClickHouse` keeps executing after
-/// the client goes away (`cancel_http_readonly_queries_on_client_close`
-/// defaults to 0).
+/// Cancel and kill anything still running, bounded so shutdown cannot hang.
+/// Disconnecting is not cancelling: the server keeps executing without this.
 pub(crate) async fn cancel_in_flight(db: &Db, running: Option<(String, CancellationToken)>) {
     let Some((id, tok)) = running else { return };
     tok.cancel();
@@ -244,8 +235,7 @@ fn handle_key(app: &mut App, k: KeyEvent, db: &Arc<Db>, tx: &mpsc::Sender<Msg>) 
         start_query(app, db, tx, sql);
         return;
     }
-    // Esc cancels a running query — except while the editor is in a mode
-    // where Esc means "back to normal", which edtui must receive.
+    // esc cancels a query, unless the editor needs it to leave a mode
     let esc_is_editor_mode = app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal;
     if k.code == KeyCode::Esc && !esc_is_editor_mode {
         match app.running.take() {
@@ -388,12 +378,8 @@ fn new_query_id() -> String {
     format!("adit-{n:x}")
 }
 
-/// Widths are computed once per result, not per frame.
-///
-/// ratatui's layout solver is superlinear in the number of constraints:
-/// measured at 160 columns wide, 20 `Min` constraints cost 206 ms per frame,
-/// 30 cost 808 ms, and 40 never completed. Fixed `Length` constraints over
-/// only the visible columns keep this to a handful of milliseconds.
+/// Computed once per result, not per frame: ratatui's layout solver is
+/// superlinear, and 40 `Min` constraints never completed a single frame.
 const MIN_COL: u16 = 4;
 const MAX_COL: u16 = 40;
 

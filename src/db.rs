@@ -1,8 +1,5 @@
-//! `ClickHouse` access.
-//!
-//! Results come back as a byte stream in a text format rather than typed
-//! rows — see docs/ARCHITECTURE.md. Everything is rendered to `String` here;
-//! a typed cell model comes later with the adapter trait.
+//! `ClickHouse` access. Results arrive as a text byte stream, not typed rows,
+//! so every value is rendered to `String` here.
 
 use anyhow::{Context, Result};
 use clickhouse::{Client, Compression};
@@ -31,9 +28,8 @@ pub const ROW_CAP: usize = 10_000;
 /// Client-side deadline. We cancel and kill when this elapses.
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Server-side backstop, deliberately longer than `QUERY_TIMEOUT` so the
-/// client normally wins and can kill cleanly. This exists for the case no
-/// client-side code can cover: the app crashing mid-query.
+/// Longer than `QUERY_TIMEOUT` so the client normally kills first; this only
+/// matters when nothing client-side is left running, such as after a crash.
 const MAX_EXECUTION_TIME: &str = "60";
 
 /// Bounded wait for the kill we issue while shutting down.
@@ -43,26 +39,25 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const _: () = assert!(ROW_CAP >= 1_000 && ROW_CAP <= 100_000);
 
 impl Db {
-    pub fn connect(url: &str, user: &str, password: &str) -> Self {
-        Self {
-            client: Client::default()
-                .with_url(url)
-                .with_user(user)
-                .with_password(password)
-                // text formats are not LZ4 framed; leaving compression on
-                // yields Decompression("incorrect magic number")
-                .with_compression(Compression::None)
-                // without this, Decimal arrives as a bare JSON number and
-                // loses precision through f64
-                .with_setting("output_format_json_quote_decimals", "1")
-                .with_setting("output_format_json_quote_64bit_integers", "1")
-                // backstop for abandoned queries; see MAX_EXECUTION_TIME
-                .with_setting("max_execution_time", MAX_EXECUTION_TIME),
+    pub fn connect(url: &str, user: &str, password: &str, database: &str) -> Self {
+        let mut client = Client::default()
+            .with_url(url)
+            .with_user(user)
+            .with_password(password)
+            // text formats are not LZ4 framed; compression breaks fetch_bytes
+            .with_compression(Compression::None)
+            // without these, Decimal arrives as a JSON number and loses
+            // precision through f64
+            .with_setting("output_format_json_quote_decimals", "1")
+            .with_setting("output_format_json_quote_64bit_integers", "1")
+            .with_setting("max_execution_time", MAX_EXECUTION_TIME);
+        if !database.is_empty() {
+            client = client.with_database(database);
         }
+        Self { client }
     }
 
-    /// The crate parses `?` as a bind placeholder. We never bind, so every
-    /// `?` in user SQL is literal and must be escaped.
+    /// the crate reads `?` as a bind placeholder; we never bind, so escape it
     pub(crate) fn escape(sql: &str) -> String {
         sql.replace('?', "??")
     }
@@ -72,12 +67,10 @@ impl Db {
             .await
     }
 
-    /// Streams the result, stopping early on cancellation or at `ROW_CAP`.
-    ///
-    /// Cancelling here only stops *us reading*. The server keeps working
-    /// until `kill` targets `query_id`, which is why the id is explicit.
-    /// `deadline` bounds the whole exchange, connect included. A black-holed
-    /// endpoint — a dropped VPN route, say — otherwise waits forever.
+    /// Cancelling stops us reading; the server keeps working until `kill`
+    /// targets `query_id`, which is why the id is explicit.
+    /// `deadline` bounds the whole exchange including connect, because a
+    /// black-holed endpoint otherwise waits forever.
     pub async fn query_cancellable(
         &self,
         sql: &str,

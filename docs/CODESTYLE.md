@@ -141,16 +141,50 @@ almost never in an application — they cost compile time and make code
 harder to read and step through. If a macro would save fewer than about
 three repetitions, write the repetitions.
 
-## 4. Errors
+## 4. Comments
+
+- **Explain why, never what.** If a comment could be deduced by reading the
+  line below it, delete it.
+- **Lowercase, no trailing period, one line.** Wrap to two only when the
+  thought genuinely needs it.
+- **No task or ticket references.** Tracker ids are private and go stale;
+  the reason belongs in the comment, the history belongs in git.
+- **No pointers to other documents** in inline comments. If the reasoning is
+  long enough to need a document, state the one-line conclusion here.
+- **No `TODO`/`FIXME`/`HACK`.** Either fix it or file it.
+- Good subjects: ordering constraints, invariants, why an obvious
+  alternative was rejected, and measured facts (`40 constraints never
+  completed a single frame`).
+
+Rust adds one thing TypeScript has no equivalent for: **`///` rustdoc on
+public items**, which the API guidelines expect. Keep those to one or two
+lines and write them for a caller, not a maintainer. `//!` module headers
+say what the module is for in a sentence.
+
+Inline `//` density should sit near 1%. Rustdoc is separate and may be
+higher.
+
+## 5. Errors
 
 `anyhow` for the application, with `.context()` at every boundary — already
 the pattern in `db.rs`. A library would use `thiserror` and a typed error
 enum instead, because callers need to match on failures.
 
-`unwrap`, `expect` and `panic!` are **denied by lint** outside tests. A TUI
-must not die on an unexpected row; surface the error in the status bar.
+`unwrap`, `expect` and `panic!` are **denied by lint**. A TUI must not die on
+an unexpected row; surface the error in the status bar instead.
 
-## 5. What the linter enforces
+Tests are exempt, via one crate-level attribute rather than scattered
+`#[allow]`s:
+
+```rust
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+```
+
+An `unwrap` in production code is a defect even when it looks unreachable —
+`profiles.keys().next().unwrap()` after a length check is still worth
+rewriting as a `match`, because the check and the unwrap can drift apart.
+
+## 6. What the linter enforces
 
 Encoded in `Cargo.toml`, so it is checked rather than remembered:
 

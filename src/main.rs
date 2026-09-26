@@ -1,17 +1,23 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+mod config;
 mod db;
 mod ui;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use config::Config;
 use db::{Db, QueryResult};
 
-// Hardcoded for the first slice; config comes later.
+// fallback so a fresh checkout plus `mise run up` works with no setup
 const URL: &str = "http://127.0.0.1:18123";
 const USER: &str = "adit";
 const PASS: &str = "adit";
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let db = Db::connect(URL, USER, PASS);
+    let args: Vec<String> = std::env::args().collect();
+    let profile = flag(&args, "--profile").or_else(|| flag(&args, "-p"));
+    let db = open(profile.as_deref())?;
 
     // `adit --dump` prints catalog and a sample query without a TTY, so the
     // data path can be exercised in CI and from scripts.
@@ -23,6 +29,35 @@ async fn main() -> Result<()> {
     }
 
     ui::run(db).await
+}
+
+/// Value of `--name value`, if present.
+fn flag(args: &[String], name: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == name)?;
+    args.get(i + 1).cloned()
+}
+
+/// Build a connection from config. The password resolves here, at connect
+/// time, not when the config was parsed.
+fn open(profile: Option<&str>) -> Result<Db> {
+    let path = Config::path();
+    if !path.exists() {
+        if profile.is_some() {
+            anyhow::bail!("no config at {}; cannot select a profile", path.display());
+        }
+        eprintln!(
+            "adit: no config at {}, using the local dev stack",
+            path.display()
+        );
+        return Ok(Db::connect(URL, USER, PASS, ""));
+    }
+
+    let cfg = Config::load(&path)?;
+    let (name, p) = cfg.select(profile)?;
+    let pw = p
+        .resolve_password()
+        .with_context(|| format!("resolving the password for profile {name:?}"))?;
+    Ok(Db::connect(&p.url, &p.user, pw.expose(), &p.database))
 }
 
 async fn dump(db: &Db) -> Result<()> {
@@ -71,8 +106,8 @@ async fn dump(db: &Db) -> Result<()> {
     Ok(())
 }
 
-/// Acceptance check for the execution contract: cancelling must stop the query *server-side*,
-/// not merely stop us reading. Verified against system.processes.
+/// Cancelling must stop the query server-side, not merely stop us reading.
+/// Verified against `system.processes`.
 async fn cancel_check(db: &Db) -> Result<()> {
     use tokio_util::sync::CancellationToken;
 
@@ -82,7 +117,7 @@ async fn cancel_check(db: &Db) -> Result<()> {
 
     let running = {
         let (id, cancel) = (id.clone(), cancel.clone());
-        let db2 = Db::connect(URL, USER, PASS);
+        let db2 = Db::connect(URL, USER, PASS, "");
         tokio::spawn(async move {
             db2.query_cancellable(sql, &id, &cancel, std::time::Duration::from_secs(30))
                 .await
@@ -127,7 +162,7 @@ async fn exit_phase(db: &Db) -> Result<bool> {
     let cancel = CancellationToken::new();
     {
         let (id, cancel) = (id.clone(), cancel.clone());
-        let db2 = Db::connect(URL, USER, PASS);
+        let db2 = Db::connect(URL, USER, PASS, "");
         tokio::spawn(async move {
             let _ = db2
                 .query_cancellable(
@@ -163,7 +198,7 @@ async fn timeout_phase() -> bool {
     // 192.0.2.1 is TEST-NET-1: it black-holes rather than refusing, which is
     // what a dropped VPN route looks like. A 2s deadline here, with no outer
     // guard, so only our own timeout can end this.
-    let db = Db::connect("http://192.0.2.1:8123", USER, PASS);
+    let db = Db::connect("http://192.0.2.1:8123", USER, PASS, "");
     let deadline = Duration::from_secs(2);
     let t0 = Instant::now();
     let r = db
