@@ -17,6 +17,7 @@ use ratatui::{
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::db::{Db, QueryResult};
 
@@ -54,6 +55,8 @@ struct App {
     status: String,
     focus: Focus,
     busy: bool,
+    /// set while a query is in flight: (query_id, cancel handle)
+    running: Option<(String, CancellationToken)>,
 }
 
 impl App {
@@ -80,6 +83,7 @@ pub async fn run(db: Db) -> Result<()> {
         status: "loading catalog…".into(),
         focus: Focus::Catalog,
         busy: true,
+        running: None,
     };
 
     spawn_databases(&db, &tx);
@@ -163,6 +167,7 @@ fn quits(app: &App, k: &KeyEvent) -> bool {
 
 fn apply(app: &mut App, msg: Msg) {
     app.busy = false;
+    app.running = None;
     match msg {
         Msg::Databases(names) => {
             app.nodes = names
@@ -186,7 +191,18 @@ fn apply(app: &mut App, msg: Msg) {
             app.status = format!("{parent}: {} tables", names.len());
         }
         Msg::Result(r) => {
-            app.status = format!("{} rows × {} cols", r.rows.len(), r.columns.len());
+            app.status = format!(
+                "{} rows × {} cols{}",
+                r.rows.len(),
+                r.columns.len(),
+                if r.cancelled {
+                    " · cancelled"
+                } else if r.truncated {
+                    " · truncated at cap"
+                } else {
+                    ""
+                }
+            );
             app.widths = column_widths(&r);
             app.col_offset = 0;
             app.result = r;
@@ -206,11 +222,23 @@ fn handle_key(app: &mut App, k: KeyEvent, db: &Arc<Db>, tx: &mpsc::Sender<Msg>) 
             app.status = "nothing to run".into();
             return;
         }
-        app.busy = true;
-        app.status = "running…".into();
-        spawn_query(db, tx, sql);
+        start_query(app, db, tx, sql);
         return;
     }
+    // Esc cancels a running query — except while the editor is in a mode
+    // where Esc means "back to normal", which edtui must receive.
+    let esc_is_editor_mode = app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal;
+    if k.code == KeyCode::Esc && !esc_is_editor_mode {
+        match app.running.take() {
+            Some((_, tok)) => {
+                tok.cancel();
+                app.status = "cancelling…".into();
+            }
+            None => app.status = "nothing running".into(),
+        }
+        return;
+    }
+
     if k.code == KeyCode::Tab {
         app.focus = next_focus(app.focus);
         return;
@@ -247,9 +275,7 @@ fn handle_key(app: &mut App, k: KeyEvent, db: &Arc<Db>, tx: &mpsc::Sender<Msg>) 
                     Some(Node::Table { database, name }) => {
                         let sql = format!("SELECT *\nFROM `{database}`.`{name}`\nLIMIT 200");
                         app.editor = EditorState::new(Lines::from(sql.as_str()));
-                        app.busy = true;
-                        app.status = "running…".into();
-                        spawn_query(db, tx, sql);
+                        start_query(app, db, tx, sql);
                     }
                     _ => {}
                 }
@@ -295,15 +321,46 @@ fn spawn_tables(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, name: String) {
     });
 }
 
-fn spawn_query(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, sql: String) {
+fn spawn_query(
+    db: &Arc<Db>,
+    tx: &mpsc::Sender<Msg>,
+    sql: String,
+    id: String,
+    cancel: CancellationToken,
+) {
     let (db, tx) = (db.clone(), tx.clone());
     tokio::spawn(async move {
-        let msg = match db.query(&sql).await {
+        let msg = match db.query_cancellable(&sql, &id, &cancel).await {
             Ok(r) => Msg::Result(r),
             Err(e) => Msg::Status(format!("{e}")),
         };
+        // stopping our read does not stop the server; kill it explicitly
+        if cancel.is_cancelled() {
+            let _ = db.kill(&id).await;
+        }
         let _ = tx.send(msg).await;
     });
+}
+
+fn start_query(app: &mut App, db: &Arc<Db>, tx: &mpsc::Sender<Msg>, sql: String) {
+    if let Some((_, tok)) = &app.running {
+        tok.cancel(); // supersede whatever is in flight
+    }
+    let id = new_query_id();
+    let cancel = CancellationToken::new();
+    app.running = Some((id.clone(), cancel.clone()));
+    app.busy = true;
+    app.status = "running… (esc cancels)".into();
+    spawn_query(db, tx, sql, id, cancel);
+}
+
+fn new_query_id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let n = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("adit-{n:x}")
 }
 
 /// Widths are computed once per result, not per frame.
@@ -465,12 +522,12 @@ fn draw(f: &mut Frame, app: &mut App) {
 
     // hint bar — context sensitive
     let hints = match app.focus {
-        Focus::Catalog => "j/k move   ⏎ open/close/run   ⇥ pane   ^E run   q quit",
+        Focus::Catalog => "j/k move   ⏎ open/close/run   ^E run   esc cancel   ⇥ pane   q quit",
         Focus::Editor => match app.editor.mode {
             EditorMode::Insert => "esc normal   ^E run   ⇥ pane",
-            _ => "i insert   hjkl move   ^E run   ⇥ pane",
+            _ => "i insert   hjkl move   ^E run   esc cancel   ⇥ pane",
         },
-        Focus::Results => "j/k row   h/l column   0 first   ⇥ pane   ^E run   q quit",
+        Focus::Results => "j/k row   h/l column   0 first   ^E run   esc cancel   ⇥ pane   q quit",
     };
     let left = if app.busy {
         Span::from(" ⟳ ").fg(Color::Yellow)
@@ -509,6 +566,7 @@ mod tests {
             status: String::new(),
             focus,
             busy: false,
+            running: None,
         }
     }
 
@@ -589,6 +647,7 @@ mod render_perf {
             rows: (0..200)
                 .map(|r| (0..cols).map(|c| format!("v{r}_{c}")).collect())
                 .collect(),
+            ..Default::default()
         }
     }
 
@@ -612,6 +671,7 @@ mod render_perf {
                 status: String::new(),
                 focus: Focus::Results,
                 busy: false,
+                running: None,
             };
             let mut term = Terminal::new(TestBackend::new(160, 40)).unwrap();
             let t0 = Instant::now();

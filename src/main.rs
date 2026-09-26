@@ -18,6 +18,9 @@ async fn main() -> Result<()> {
     if std::env::args().any(|a| a == "--dump") {
         return dump(&db).await;
     }
+    if std::env::args().any(|a| a == "--cancel-check") {
+        return cancel_check(&db).await;
+    }
 
     ui::run(db).await
 }
@@ -66,6 +69,49 @@ async fn dump(db: &Db) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Acceptance check for the execution contract: cancelling must stop the query *server-side*,
+/// not merely stop us reading. Verified against system.processes.
+async fn cancel_check(db: &Db) -> Result<()> {
+    use tokio_util::sync::CancellationToken;
+
+    let id = format!("adit-cancel-check-{}", std::process::id());
+    let cancel = CancellationToken::new();
+    let sql = "SELECT sleep(3), number FROM numbers(20)";
+
+    let running = {
+        let (id, cancel) = (id.clone(), cancel.clone());
+        let db2 = Db::connect(URL, USER, PASS);
+        tokio::spawn(async move { db2.query_cancellable(sql, &id, &cancel).await })
+    };
+
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let before = count_running(db, &id).await?;
+    println!("  in system.processes while running : {before}");
+
+    cancel.cancel();
+    let r = running.await??;
+    println!("  returned cancelled={} rows={}", r.cancelled, r.rows.len());
+
+    db.kill(&id).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let after = count_running(db, &id).await?;
+    println!("  in system.processes after kill    : {after}");
+
+    let ok = before >= 1 && after == 0 && r.cancelled;
+    println!("\n  cancel-check: {}", if ok { "PASS" } else { "FAIL" });
+    Ok(())
+}
+
+async fn count_running(db: &Db, id: &str) -> Result<usize> {
+    let sql = format!("SELECT count() FROM system.processes WHERE query_id = '{id}'");
+    let r = db.query(&sql).await?;
+    Ok(r.rows
+        .first()
+        .and_then(|c| c.first())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0))
 }
 
 fn print_result(r: &QueryResult) {

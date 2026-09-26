@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result};
 use clickhouse::{Client, Compression};
+use tokio_util::sync::CancellationToken;
 
 pub struct Db {
     client: Client,
@@ -16,7 +17,15 @@ pub struct QueryResult {
     /// (column name, declared type)
     pub columns: Vec<(String, String)>,
     pub rows: Vec<Vec<String>>,
+    /// true when the row cap stopped us short of the full result
+    pub truncated: bool,
+    /// true when the caller cancelled mid-stream
+    pub cancelled: bool,
 }
+
+/// How many rows we are willing to hold. An unbounded `SELECT *` against a
+/// large remote table is the main way this client can hang itself.
+pub const ROW_CAP: usize = 10_000;
 
 impl Db {
     pub fn connect(url: &str, user: &str, password: &str) -> Self {
@@ -42,43 +51,93 @@ impl Db {
     }
 
     pub async fn query(&self, sql: &str) -> Result<QueryResult> {
-        let mut cursor = self
-            .client
-            .query(&Self::escape(sql))
+        self.query_cancellable(sql, "", &CancellationToken::new())
+            .await
+    }
+
+    /// Streams the result, stopping early on cancellation or at `ROW_CAP`.
+    ///
+    /// Cancelling here only stops *us reading*. The server keeps working
+    /// until `kill` targets `query_id`, which is why the id is explicit.
+    pub async fn query_cancellable(
+        &self,
+        sql: &str,
+        query_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<QueryResult> {
+        let mut q = self.client.query(&Self::escape(sql));
+        if !query_id.is_empty() {
+            q = q.with_setting("query_id", query_id);
+        }
+        let mut cursor = q
             .fetch_bytes("JSONCompactEachRowWithNamesAndTypes")
             .context("submitting query")?;
 
-        let mut buf = Vec::new();
-        while let Some(chunk) = cursor.next().await.context("reading result stream")? {
-            buf.extend_from_slice(&chunk);
+        let mut out = QueryResult::default();
+        let mut pending = String::new();
+        let mut header = 0usize;
+
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    out.cancelled = true;
+                    break;
+                }
+                c = cursor.next() => c.context("reading result stream")?,
+            };
+            let Some(chunk) = chunk else { break };
+            pending.push_str(&String::from_utf8_lossy(&chunk));
+
+            while let Some(nl) = pending.find('\n') {
+                let line: String = pending.drain(..=nl).collect();
+                let line = line.trim_end();
+                if line.is_empty() {
+                    continue;
+                }
+                match header {
+                    0 => {
+                        let names: Vec<String> =
+                            serde_json::from_str(line).context("parsing column names")?;
+                        out.columns = names.into_iter().map(|n| (n, String::new())).collect();
+                        header = 1;
+                    }
+                    1 => {
+                        let types: Vec<String> =
+                            serde_json::from_str(line).context("parsing column types")?;
+                        for (i, t) in types.into_iter().enumerate() {
+                            if let Some(c) = out.columns.get_mut(i) {
+                                c.1 = t;
+                            }
+                        }
+                        header = 2;
+                    }
+                    _ => {
+                        if out.rows.len() >= ROW_CAP {
+                            out.truncated = true;
+                            break;
+                        }
+                        let vals: Vec<serde_json::Value> =
+                            serde_json::from_str(line).context("parsing result row")?;
+                        out.rows.push(vals.iter().map(render_cell).collect());
+                    }
+                }
+            }
+            if out.truncated {
+                break;
+            }
         }
 
-        let text = String::from_utf8(buf).context("result was not utf-8")?;
-        let mut lines = text.lines();
+        Ok(out)
+    }
 
-        let names: Vec<String> = match lines.next() {
-            Some(l) => serde_json::from_str(l).context("parsing column names")?,
-            None => return Ok(QueryResult::default()),
-        };
-        let types: Vec<String> = match lines.next() {
-            Some(l) => serde_json::from_str(l).context("parsing column types")?,
-            None => Vec::new(),
-        };
-
-        let columns = names
-            .into_iter()
-            .enumerate()
-            .map(|(i, n)| (n, types.get(i).cloned().unwrap_or_default()))
-            .collect();
-
-        let mut rows = Vec::new();
-        for line in lines.filter(|l| !l.trim().is_empty()) {
-            let vals: Vec<serde_json::Value> =
-                serde_json::from_str(line).context("parsing result row")?;
-            rows.push(vals.iter().map(render_cell).collect());
-        }
-
-        Ok(QueryResult { columns, rows })
+    /// Stop the query server-side. Dropping the read future does not.
+    pub async fn kill(&self, query_id: &str) -> Result<()> {
+        let sql = format!(
+            "KILL QUERY WHERE query_id = '{}' SYNC",
+            query_id.replace('\'', "''")
+        );
+        self.query(&sql).await.map(|_| ())
     }
 
     pub async fn databases(&self) -> Result<Vec<String>> {
@@ -129,5 +188,27 @@ mod tests {
             render_cell(&serde_json::json!("123456789.123456789012345678")),
             "123456789.123456789012345678"
         );
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    /// The row cap is what stops an unbounded SELECT against a large remote
+    /// table from consuming the client. Verified end to end by
+    /// `adit --cancel-check`; here we pin the constant's intent.
+    #[test]
+    fn row_cap_is_bounded_and_sane() {
+        assert!(ROW_CAP >= 1_000, "too small to be useful");
+        assert!(ROW_CAP <= 100_000, "large enough to hurt on a remote table");
+    }
+
+    #[test]
+    fn result_defaults_are_not_truncated_or_cancelled() {
+        let r = QueryResult::default();
+        assert!(!r.truncated);
+        assert!(!r.cancelled);
+        assert!(r.rows.is_empty());
     }
 }

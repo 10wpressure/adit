@@ -47,6 +47,11 @@ description = "Exercise the data path headlessly (no TTY needed)"
 depends = ["up"]
 run = "cargo run -- --dump"
 
+[tasks.cancel-check]
+description = "Verify cancellation kills the query server-side"
+depends = ["up"]
+run = "cargo run -- --cancel-check"
+
 [tasks.test]
 description = "Run all tests (integration tests manage their own containers)"
 run = "cargo test --all-features"
