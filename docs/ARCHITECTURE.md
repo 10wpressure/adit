@@ -177,6 +177,41 @@ and shipped themes are post-MVP. Restore terminal state after error, panic and
 quit; handle resize/narrow terminals. Copy is a deliberate user action, never
 implicit OSC52 output triggered by database values.
 
+## Local environment and tests
+
+Two separate things, deliberately not shared.
+
+**`dev/compose.yaml` is for interactive development.** ClickHouse (HTTP
+18123, native 19000), MySQL 13306, PostgreSQL 15432, seeded from
+`dev/fixtures/`. Host ports are offset into the 1xxxx range so they cannot
+collide with a real local install or a tunnelled production port. MySQL runs
+`require_secure_transport=ON` on purpose, reproducing the production
+condition where TLS is mandatory but the server's auto-generated certificate
+is rejected by Rust and Go TLS stacks.
+
+**Integration tests own their containers.** Use `testcontainers` with
+`testcontainers-modules` (`clickhouse`, `mysql`, `postgres`). Tests must not
+reach for the compose stack: `cargo test` has to work on a clean checkout and
+in CI, and must not fail confusingly because someone ran `docker compose
+down`. The cost is slower tests; the benefit is tests that are true
+statements about the code rather than about the developer's machine.
+
+Fixtures exist to make specific failures reproducible, not for realism:
+
+- `types_precision` holds `i64::MAX`, `u64::MAX` and `Decimal(38,18)`. A
+  client that routes decimals through `f64` turns
+  `123456789.123456789012345678` into `123456789.1234568`. That is a test,
+  not a footnote.
+- `adit_ro` roles on MySQL and PostgreSQL allow read-only enforcement to be
+  tested against real server-side permissions, rather than a client-side
+  `SET` that leaks under concurrency.
+- PostgreSQL's `reporting` schema exercises the three-level catalog; it is
+  the only target engine that has one.
+
+Tasks run through `mise` (`mise tasks` to list), which also pins the
+toolchain. Throwaway spikes live in `.scripts/`, which is git-ignored;
+anything worth keeping from a spike becomes a document here, not code there.
+
 ## Sources
 
 - [Official client transport](https://docs.rs/clickhouse/latest/clickhouse/)
