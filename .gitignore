@@ -1,2 +1,5 @@
 .idea
 /target
+
+# throwaway spikes and local experiments
+/.scripts/

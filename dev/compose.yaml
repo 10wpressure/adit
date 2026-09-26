@@ -1,0 +1,69 @@
+# Throwaway local databases for adit development.
+#
+#   cd dev && docker compose up -d
+#   cd dev && docker compose down -v      # -v also drops the data
+#
+# Ports are deliberately offset (1xxxx) so they never collide with a real
+# local install or a tunnelled production port.
+
+name: adit-dev
+
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    ports:
+      - "18123:8123"   # HTTP  <- the official Rust crate speaks this
+      - "19000:9000"   # native TCP <- clickhouse-client CLI
+    environment:
+      CLICKHOUSE_USER: adit
+      CLICKHOUSE_PASSWORD: adit
+      CLICKHOUSE_DB: adit_dev
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    volumes:
+      - ./fixtures/clickhouse:/docker-entrypoint-initdb.d:ro
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8123/ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Reproduces the production TLS quirk on purpose: require_secure_transport
+  # forces TLS, and MySQL's auto-generated self-signed cert is rejected by
+  # Rust/Go TLS stacks. This is the environment that forces us to support
+  # "TLS on, verification off" rather than discovering it against prod.
+  mysql:
+    image: mysql:8.4
+    command:
+      - --require_secure_transport=ON
+    ports:
+      - "13306:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: adit
+      MYSQL_DATABASE: adit_dev
+      MYSQL_USER: adit
+      MYSQL_PASSWORD: adit
+    volumes:
+      - ./fixtures/mysql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-padit"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  postgres:
+    image: postgres:17
+    ports:
+      - "15432:5432"
+    environment:
+      POSTGRES_USER: adit
+      POSTGRES_PASSWORD: adit
+      POSTGRES_DB: adit_dev
+    volumes:
+      - ./fixtures/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U adit -d adit_dev"]
+      interval: 5s
+      timeout: 3s
+      retries: 20

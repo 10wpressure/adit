@@ -1,0 +1,62 @@
+# dev
+
+Throwaway local databases for development. Not deployment — `adit` is a
+client, there is nothing to deploy. These exist so spikes and tests have
+something real to talk to.
+
+```sh
+cd dev
+docker compose up -d          # start
+docker compose ps             # health
+docker compose down -v        # stop and delete data
+```
+
+## Endpoints
+
+Host ports are offset into the 1xxxx range so they can never collide with a
+real local install or a tunnelled production port.
+
+| Engine | Host port | Notes |
+| --- | --- | --- |
+| ClickHouse | `18123` | **HTTP** — the official Rust crate speaks this |
+| ClickHouse | `19000` | native TCP — `clickhouse client --port 19000` |
+| MySQL | `13306` | `require_secure_transport=ON` |
+| PostgreSQL | `15432` | |
+
+Credentials are `adit` / `adit`, database `adit_dev`, throughout. They are
+deliberately trivial: nothing here is private, and no real credential should
+ever appear in this directory.
+
+## Why MySQL is configured awkwardly on purpose
+
+`--require_secure_transport=ON` plus MySQL's auto-generated self-signed
+certificate reproduces the production condition: TLS is mandatory, but the
+certificate is rejected outright by Rust and Go TLS stacks as
+non-standards-compliant. That combination is what forces the config to
+express *TLS on, verification off* as a distinct option rather than a vague
+`ssl = true`.
+
+Finding that out locally is much cheaper than finding it out against a
+production replica.
+
+## Fixtures
+
+Each engine seeds on first start from `fixtures/<engine>/`:
+
+- **`types_mixed`** — decimals, timestamps, dates, booleans, arrays, JSON,
+  NULLs, UUIDs, and (ClickHouse) Map and Tuple. Type-rendering coverage for
+  the cell model.
+- **`types_precision`** — `i64::MAX`, `u64::MAX` and `Decimal(38,18)`. These
+  exist to catch precision loss: a client that routes decimals through `f64`
+  turns `123456789.123456789012345678` into `123456789.1234568`.
+- **`wide_rows`** / **`reporting.daily`** — enough rows to exercise paging and
+  virtualised rendering.
+- **read-only roles** (`adit_ro`) on MySQL and PostgreSQL, so read-only
+  enforcement can be tested against real server-side permissions rather than
+  a client-side `SET` that leaks under concurrency.
+
+PostgreSQL also gets a `reporting` schema — it is the only target engine with
+a three-level catalog, so the tree model needs it.
+
+Fixtures only run on an empty volume. After editing them: `docker compose
+down -v && docker compose up -d`.
