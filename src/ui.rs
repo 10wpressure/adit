@@ -807,3 +807,65 @@ mod width_tests {
         assert_eq!(column_widths(&r)[0], 11);
     }
 }
+
+#[cfg(test)]
+mod truncation_tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn render(cell: &str, col_width: u16) -> String {
+        let r = QueryResult {
+            columns: vec![("c".into(), String::new())],
+            rows: vec![vec![cell.to_string()]],
+            ..Default::default()
+        };
+        let mut app = App {
+            nodes: Vec::new(),
+            cache: HashMap::new(),
+            catalog: ListState::default(),
+            editor: EditorState::new(Lines::from("")),
+            events: EditorEventHandler::default(),
+            widths: vec![col_width],
+            col_offset: 0,
+            result: r,
+            table: TableState::default(),
+            status: String::new(),
+            focus: Focus::Results,
+            busy: false,
+            running: None,
+        };
+        let mut t = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = t.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn wide_chars_are_clipped_to_the_column() {
+        // column is 6 cells; 日本語日本語 is 6 chars = 12 cells
+        let out = render("日本語日本語", 6);
+        let line = out.lines().find(|l| l.contains('日')).unwrap_or("");
+        let cjk = line
+            .chars()
+            .filter(|c| *c == '日' || *c == '本' || *c == '語')
+            .count();
+        assert!(cjk <= 3, "wrote {cjk} wide glyphs into a 6-cell column");
+    }
+
+    #[test]
+    fn long_ascii_is_clipped_to_the_column() {
+        let out = render(&"x".repeat(500), 10);
+        let worst = out.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+        assert!(
+            worst <= 60,
+            "a line ran to {worst} cells in a 60-cell terminal"
+        );
+    }
+}
