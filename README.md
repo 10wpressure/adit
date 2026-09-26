@@ -42,6 +42,7 @@ mise run run         # start databases, then run adit
 mise run test        # tests manage their own containers, no setup needed
 mise run check       # fmt + lint + test, as CI would
 mise run reset       # destroy volumes and re-seed fixtures
+mise run seed        # fill the dev databases with deterministic fake data
 mise run spike NAME  # run a throwaway spike from .scripts/
 mise run hooks       # install the pre-commit hook (one-off)
 ```

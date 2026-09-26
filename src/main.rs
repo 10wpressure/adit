@@ -1,12 +1,6 @@
-#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
-
-mod config;
-mod db;
-mod ui;
-
+use adit::config::Config;
+use adit::db::{Db, QueryResult};
 use anyhow::{Context, Result};
-use config::Config;
-use db::{Db, QueryResult};
 
 // fallback so a fresh checkout plus `mise run up` works with no setup
 const URL: &str = "http://127.0.0.1:18123";
@@ -28,7 +22,7 @@ async fn main() -> Result<()> {
         return cancel_check(&db).await;
     }
 
-    ui::run(db).await
+    adit::ui::run(db).await
 }
 
 /// Value of `--name value`, if present.
@@ -178,7 +172,7 @@ async fn exit_phase(db: &Db) -> Result<bool> {
     let before = count_running(db, &id).await?;
 
     // exactly what the UI does on quit
-    crate::ui::cancel_in_flight(db, Some((id.clone(), cancel))).await;
+    adit::ui::cancel_in_flight(db, Some((id.clone(), cancel))).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let after = count_running(db, &id).await?;
 

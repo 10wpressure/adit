@@ -197,11 +197,19 @@ pedantic = { level = "warn", priority = -1 }
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+missing_errors_doc = "allow"   # internal lib, not a published API
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
 ```
 
 Everything above that a linter *cannot* check — module boundaries, when a
 trait earns its keep, when a file should split — is the reason this document
 exists.
+
+Three pedantic lints are switched off wholesale, with the reason in
+`Cargo.toml`: `missing_errors_doc`, `missing_panics_doc` and
+`must_use_candidate` exist for published APIs. Our `lib` exists so the
+binaries and the tests can share code, not for outside consumers.
 
 Suppressions must carry a reason:
 

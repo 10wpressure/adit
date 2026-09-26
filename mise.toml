@@ -52,6 +52,11 @@ description = "Verify cancellation kills the query server-side"
 depends = ["up"]
 run = "cargo run -- --cancel-check"
 
+[tasks.seed]
+description = "Fill the dev databases with deterministic fake data"
+depends = ["up"]
+run = "cargo run --bin seed"
+
 [tasks.test]
 description = "Run all tests (integration tests manage their own containers)"
 run = "cargo test --all-features"

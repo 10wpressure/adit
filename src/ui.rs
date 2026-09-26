@@ -119,7 +119,7 @@ pub async fn run(db: Db) -> Result<()> {
 
 /// Cancel and kill anything still running, bounded so shutdown cannot hang.
 /// Disconnecting is not cancelling: the server keeps executing without this.
-pub(crate) async fn cancel_in_flight(db: &Db, running: Option<(String, CancellationToken)>) {
+pub async fn cancel_in_flight(db: &Db, running: Option<(String, CancellationToken)>) {
     let Some((id, tok)) = running else { return };
     tok.cancel();
     match tokio::time::timeout(SHUTDOWN_GRACE, db.kill(&id)).await {
