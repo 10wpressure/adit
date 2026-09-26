@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result};
 use clickhouse::{Client, Compression};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub struct Db {
@@ -27,6 +28,17 @@ pub struct QueryResult {
 /// large remote table is the main way this client can hang itself.
 pub const ROW_CAP: usize = 10_000;
 
+/// Client-side deadline. We cancel and kill when this elapses.
+pub const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Server-side backstop, deliberately longer than `QUERY_TIMEOUT` so the
+/// client normally wins and can kill cleanly. This exists for the case no
+/// client-side code can cover: the app crashing mid-query.
+const MAX_EXECUTION_TIME: &str = "60";
+
+/// Bounded wait for the kill we issue while shutting down.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
 // Too small is useless; too large defeats the point on a remote table.
 const _: () = assert!(ROW_CAP >= 1_000 && ROW_CAP <= 100_000);
 
@@ -43,7 +55,9 @@ impl Db {
                 // without this, Decimal arrives as a bare JSON number and
                 // loses precision through f64
                 .with_setting("output_format_json_quote_decimals", "1")
-                .with_setting("output_format_json_quote_64bit_integers", "1"),
+                .with_setting("output_format_json_quote_64bit_integers", "1")
+                // backstop for abandoned queries; see MAX_EXECUTION_TIME
+                .with_setting("max_execution_time", MAX_EXECUTION_TIME),
         }
     }
 
@@ -54,7 +68,7 @@ impl Db {
     }
 
     pub async fn query(&self, sql: &str) -> Result<QueryResult> {
-        self.query_cancellable(sql, "", &CancellationToken::new())
+        self.query_cancellable(sql, "", &CancellationToken::new(), QUERY_TIMEOUT)
             .await
     }
 
@@ -62,7 +76,21 @@ impl Db {
     ///
     /// Cancelling here only stops *us reading*. The server keeps working
     /// until `kill` targets `query_id`, which is why the id is explicit.
+    /// `deadline` bounds the whole exchange, connect included. A black-holed
+    /// endpoint — a dropped VPN route, say — otherwise waits forever.
     pub async fn query_cancellable(
+        &self,
+        sql: &str,
+        query_id: &str,
+        cancel: &CancellationToken,
+        deadline: Duration,
+    ) -> Result<QueryResult> {
+        tokio::time::timeout(deadline, self.run(sql, query_id, cancel))
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out after {}s", deadline.as_secs()))?
+    }
+
+    async fn run(
         &self,
         sql: &str,
         query_id: &str,

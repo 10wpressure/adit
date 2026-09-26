@@ -19,7 +19,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::db::{Db, QueryResult};
+use crate::db::{Db, QUERY_TIMEOUT, QueryResult, SHUTDOWN_GRACE};
 
 #[derive(Clone)]
 enum Node {
@@ -116,7 +116,26 @@ pub async fn run(db: Db) -> Result<()> {
     }
 
     ratatui::restore();
+
+    // Disconnecting is not cancelling: ClickHouse keeps executing after the
+    // client goes away (cancel_http_readonly_queries_on_client_close = 0 by
+    // default). Kill explicitly, but never let shutdown hang on it.
+    cancel_in_flight(&db, app.running.take()).await;
     Ok(())
+}
+
+/// Cancel and kill whatever is still running, bounded so shutdown cannot
+/// hang. Disconnecting is not cancelling: ClickHouse keeps executing after
+/// the client goes away (`cancel_http_readonly_queries_on_client_close`
+/// defaults to 0).
+pub(crate) async fn cancel_in_flight(db: &Db, running: Option<(String, CancellationToken)>) {
+    let Some((id, tok)) = running else { return };
+    tok.cancel();
+    match tokio::time::timeout(SHUTDOWN_GRACE, db.kill(&id)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("adit: could not cancel {id} on exit: {e}"),
+        Err(_) => eprintln!("adit: cancel of {id} unconfirmed after {SHUTDOWN_GRACE:?}"),
+    }
 }
 
 /// Insert a database's tables after it and mark it expanded.
@@ -330,9 +349,15 @@ fn spawn_query(
 ) {
     let (db, tx) = (db.clone(), tx.clone());
     tokio::spawn(async move {
-        let msg = match db.query_cancellable(&sql, &id, &cancel).await {
+        let msg = match db
+            .query_cancellable(&sql, &id, &cancel, QUERY_TIMEOUT)
+            .await
+        {
             Ok(r) => Msg::Result(r),
-            Err(e) => Msg::Status(format!("{e}")),
+            Err(e) => {
+                cancel.cancel(); // a timeout leaves the server working
+                Msg::Status(format!("{e}"))
+            }
         };
         // stopping our read does not stop the server; kill it explicitly
         if cancel.is_cancelled() {

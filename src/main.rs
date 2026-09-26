@@ -83,7 +83,10 @@ async fn cancel_check(db: &Db) -> Result<()> {
     let running = {
         let (id, cancel) = (id.clone(), cancel.clone());
         let db2 = Db::connect(URL, USER, PASS);
-        tokio::spawn(async move { db2.query_cancellable(sql, &id, &cancel).await })
+        tokio::spawn(async move {
+            db2.query_cancellable(sql, &id, &cancel, std::time::Duration::from_secs(30))
+                .await
+        })
     };
 
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
@@ -100,8 +103,89 @@ async fn cancel_check(db: &Db) -> Result<()> {
     println!("  in system.processes after kill    : {after}");
 
     let ok = before >= 1 && after == 0 && r.cancelled;
-    println!("\n  cancel-check: {}", if ok { "PASS" } else { "FAIL" });
+    println!("  esc-cancel: {}", if ok { "PASS" } else { "FAIL" });
+
+    let exit_ok = exit_phase(db).await?;
+    let timeout_ok = timeout_phase().await;
+
+    println!(
+        "\n  cancel-check: {}",
+        if ok && exit_ok && timeout_ok {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    );
     Ok(())
+}
+
+/// Quitting must not leave the server executing.
+async fn exit_phase(db: &Db) -> Result<bool> {
+    use tokio_util::sync::CancellationToken;
+
+    let id = format!("adit-exit-check-{}", std::process::id());
+    let cancel = CancellationToken::new();
+    {
+        let (id, cancel) = (id.clone(), cancel.clone());
+        let db2 = Db::connect(URL, USER, PASS);
+        tokio::spawn(async move {
+            let _ = db2
+                .query_cancellable(
+                    "SELECT sleep(3), number FROM numbers(20)",
+                    &id,
+                    &cancel,
+                    std::time::Duration::from_secs(30),
+                )
+                .await;
+        });
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let before = count_running(db, &id).await?;
+
+    // exactly what the UI does on quit
+    crate::ui::cancel_in_flight(db, Some((id.clone(), cancel))).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let after = count_running(db, &id).await?;
+
+    let ok = before >= 1 && after == 0;
+    println!(
+        "  exit-cancel: {} (before={before} after={after})",
+        if ok { "PASS" } else { "FAIL" }
+    );
+    Ok(ok)
+}
+
+/// A black-holed endpoint must fail with a timeout, not hang forever.
+async fn timeout_phase() -> bool {
+    use std::time::{Duration, Instant};
+    use tokio_util::sync::CancellationToken;
+
+    // 192.0.2.1 is TEST-NET-1: it black-holes rather than refusing, which is
+    // what a dropped VPN route looks like. A 2s deadline here, with no outer
+    // guard, so only our own timeout can end this.
+    let db = Db::connect("http://192.0.2.1:8123", USER, PASS);
+    let deadline = Duration::from_secs(2);
+    let t0 = Instant::now();
+    let r = db
+        .query_cancellable(
+            "SELECT 1",
+            "adit-timeout-check",
+            &CancellationToken::new(),
+            deadline,
+        )
+        .await;
+    let took = t0.elapsed();
+
+    let ok = r.is_err() && took < deadline + Duration::from_millis(500);
+    println!(
+        "  timeout:     {} (our own deadline fired in {:?}: {})",
+        if ok { "PASS" } else { "FAIL" },
+        took,
+        r.err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "no error".into())
+    );
+    ok
 }
 
 async fn count_running(db: &Db, id: &str) -> Result<usize> {
