@@ -11,7 +11,7 @@ const PASS: &str = "adit";
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let profile = flag(&args, "--profile").or_else(|| flag(&args, "-p"));
-    let db = open(profile.as_deref())?;
+    let db = open(profile.as_deref()).await?;
 
     // `adit --dump` prints catalog and a sample query without a TTY, so the
     // data path can be exercised in CI and from scripts.
@@ -33,7 +33,7 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 
 /// Build a connection from config. The password resolves here, at connect
 /// time, not when the config was parsed.
-fn open(profile: Option<&str>) -> Result<Db> {
+async fn open(profile: Option<&str>) -> Result<Db> {
     let path = Config::path();
     if !path.exists() {
         if profile.is_some() {
@@ -43,7 +43,7 @@ fn open(profile: Option<&str>) -> Result<Db> {
             "adit: no config at {}, using the local dev stack",
             path.display()
         );
-        return Ok(Db::connect(URL, USER, PASS, ""));
+        return Ok(Db::clickhouse(URL, USER, PASS, ""));
     }
 
     let cfg = Config::load(&path)?;
@@ -51,7 +51,15 @@ fn open(profile: Option<&str>) -> Result<Db> {
     let pw = p
         .resolve_password()
         .with_context(|| format!("resolving the password for profile {name:?}"))?;
-    Ok(Db::connect(&p.url, &p.user, pw.expose(), &p.database))
+    match p.backend {
+        adit::config::Backend::ClickHouse => {
+            Ok(Db::clickhouse(&p.url, &p.user, pw.expose(), &p.database))
+        }
+        adit::config::Backend::Postgres => Db::postgres(&p.url).await,
+        adit::config::Backend::MySql => {
+            anyhow::bail!("profile {name:?}: MySQL has no backend yet")
+        }
+    }
 }
 
 async fn dump(db: &Db) -> Result<()> {
@@ -111,7 +119,7 @@ async fn cancel_check(db: &Db) -> Result<()> {
 
     let running = {
         let (id, cancel) = (id.clone(), cancel.clone());
-        let db2 = Db::connect(URL, USER, PASS, "");
+        let db2 = Db::clickhouse(URL, USER, PASS, "");
         tokio::spawn(async move {
             db2.query_cancellable(sql, &id, &cancel, std::time::Duration::from_secs(30))
                 .await
@@ -156,7 +164,7 @@ async fn exit_phase(db: &Db) -> Result<bool> {
     let cancel = CancellationToken::new();
     {
         let (id, cancel) = (id.clone(), cancel.clone());
-        let db2 = Db::connect(URL, USER, PASS, "");
+        let db2 = Db::clickhouse(URL, USER, PASS, "");
         tokio::spawn(async move {
             let _ = db2
                 .query_cancellable(
@@ -192,7 +200,7 @@ async fn timeout_phase() -> bool {
     // 192.0.2.1 is TEST-NET-1: it black-holes rather than refusing, which is
     // what a dropped VPN route looks like. A 2s deadline here, with no outer
     // guard, so only our own timeout can end this.
-    let db = Db::connect("http://192.0.2.1:8123", USER, PASS, "");
+    let db = Db::clickhouse("http://192.0.2.1:8123", USER, PASS, "");
     let deadline = Duration::from_secs(2);
     let t0 = Instant::now();
     let r = db

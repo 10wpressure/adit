@@ -67,6 +67,27 @@ Rejected: `klickhouse` (dynamic values, but 274k downloads against 13.7M and a
 second protocol implementation to trust) and hand-rolled HTTP (no advantage
 now that `fetch_bytes` covers the dynamic case).
 
+## Backends
+
+An `enum Db`, not `Box<dyn Adapter>`. The set of engines is closed to this
+binary, so adding one will not compile until every match arm handles it —
+worth more here than extensibility nobody is asking for. A trait becomes the
+right answer only if out-of-tree backends ever do.
+
+Engine differences live in `Capabilities` so no UI code branches on engine:
+Postgres has schemas, the others do not; ClickHouse can cancel server-side,
+Postgres cannot yet.
+
+The two backends are shaped very differently, which is the reason for
+building both before abstracting. ClickHouse streams text over HTTP and is
+parsed by hand; sqlx returns typed rows with runtime metadata and is
+converted cell by cell. A trait guessed from the first would have fitted the
+second badly.
+
+Note for sqlx 0.9: `sqlx::query` accepts only `&'static str`, deliberately,
+to make accidental injection hard. A SQL client is entirely dynamic SQL, so
+it uses `AssertSqlSafe` with the user's own editor buffer.
+
 ## Catalog and cells
 
 A catalog node is data: stable opaque ID, kind and label. Fetch children lazily

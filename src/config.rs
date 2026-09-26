@@ -71,7 +71,19 @@ pub struct Config {
 }
 
 impl Config {
+    /// `$XDG_CONFIG_HOME/adit` or `~/.config/adit` when present, else the
+    /// platform default. Terminal tools live in `~/.config` even on macOS,
+    /// where `dirs` would otherwise pick Application Support.
     pub fn path() -> PathBuf {
+        if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
+            return PathBuf::from(x).join("adit/config.toml");
+        }
+        if let Some(home) = dirs::home_dir() {
+            let xdg = home.join(".config/adit/config.toml");
+            if xdg.exists() {
+                return xdg;
+            }
+        }
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("adit/config.toml")

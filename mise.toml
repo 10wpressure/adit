@@ -77,6 +77,14 @@ run = "ln -sf ../../dev/hooks/pre-commit .git/hooks/pre-commit && echo 'installe
 description = "Verify formatting without rewriting (what CI runs)"
 run = "cargo fmt --all --check"
 
+[tasks.smoke]
+description = "Prove the binary actually launches and talks to a database"
+depends = ["up"]
+run = [
+  "cargo run --bin adit -- --dump",
+  "cargo run --bin adit -- --cancel-check",
+]
+
 [tasks.check]
 description = "Everything CI would run"
 # deliberately not `fmt`: it rewrites sources while lint and test read them

@@ -1,44 +1,21 @@
-//! `ClickHouse` access. Results arrive as a text byte stream, not typed rows,
-//! so every value is rendered to `String` here.
+//! `ClickHouse` over HTTP. Results arrive as a text byte stream, not typed
+//! rows, so every value is rendered to `String` here.
 
+use super::{QUERY_TIMEOUT, QueryResult, ROW_CAP, render_cell};
 use anyhow::{Context, Result};
 use clickhouse::{Client, Compression};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-pub struct Db {
+pub struct ClickHouseDb {
     client: Client,
 }
-
-#[derive(Debug, Default, Clone)]
-pub struct QueryResult {
-    /// (column name, declared type)
-    pub columns: Vec<(String, String)>,
-    pub rows: Vec<Vec<String>>,
-    /// true when the row cap stopped us short of the full result
-    pub truncated: bool,
-    /// true when the caller cancelled mid-stream
-    pub cancelled: bool,
-}
-
-/// How many rows we are willing to hold. An unbounded `SELECT *` against a
-/// large remote table is the main way this client can hang itself.
-pub const ROW_CAP: usize = 10_000;
-
-/// Client-side deadline. We cancel and kill when this elapses.
-pub const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Longer than `QUERY_TIMEOUT` so the client normally kills first; this only
 /// matters when nothing client-side is left running, such as after a crash.
 const MAX_EXECUTION_TIME: &str = "60";
 
-/// Bounded wait for the kill we issue while shutting down.
-pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
-
-// Too small is useless; too large defeats the point on a remote table.
-const _: () = assert!(ROW_CAP >= 1_000 && ROW_CAP <= 100_000);
-
-impl Db {
+impl ClickHouseDb {
     pub fn connect(url: &str, user: &str, password: &str, database: &str) -> Self {
         let mut client = Client::default()
             .with_url(url)
@@ -181,14 +158,6 @@ impl Db {
     }
 }
 
-fn render_cell(v: &serde_json::Value) -> String {
-    match v {
-        serde_json::Value::Null => "NULL".to_string(),
-        serde_json::Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,9 +166,9 @@ mod tests {
     /// arbitrary SQL containing one. We never bind, so every `?` is literal.
     #[test]
     fn question_marks_are_escaped() {
-        assert_eq!(Db::escape("SELECT 1"), "SELECT 1");
-        assert_eq!(Db::escape("SELECT 'what?'"), "SELECT 'what??'");
-        assert_eq!(Db::escape("SELECT 'huh??'"), "SELECT 'huh????'");
+        assert_eq!(ClickHouseDb::escape("SELECT 1"), "SELECT 1");
+        assert_eq!(ClickHouseDb::escape("SELECT 'what?'"), "SELECT 'what??'");
+        assert_eq!(ClickHouseDb::escape("SELECT 'huh??'"), "SELECT 'huh????'");
     }
 
     #[test]
