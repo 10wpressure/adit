@@ -2,6 +2,8 @@
 name = "adit"
 version = "0.1.0"
 edition = "2024"
+# without this, adding a second binary makes `cargo run` ambiguous
+default-run = "adit"
 
 [dependencies]
 anyhow = "1"
