@@ -43,6 +43,7 @@ mise run test        # tests manage their own containers, no setup needed
 mise run check       # fmt + lint + test, as CI would
 mise run reset       # destroy volumes and re-seed fixtures
 mise run spike NAME  # run a throwaway spike from .scripts/
+mise run hooks       # install the pre-commit hook (one-off)
 ```
 
 Local databases live in [`dev/`](dev/README.md). Integration tests do **not**

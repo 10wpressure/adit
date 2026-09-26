@@ -27,6 +27,9 @@ pub struct QueryResult {
 /// large remote table is the main way this client can hang itself.
 pub const ROW_CAP: usize = 10_000;
 
+// Too small is useless; too large defeats the point on a remote table.
+const _: () = assert!(ROW_CAP >= 1_000 && ROW_CAP <= 100_000);
+
 impl Db {
     pub fn connect(url: &str, user: &str, password: &str) -> Self {
         Self {
@@ -194,15 +197,6 @@ mod tests {
 #[cfg(test)]
 mod stream_tests {
     use super::*;
-
-    /// The row cap is what stops an unbounded SELECT against a large remote
-    /// table from consuming the client. Verified end to end by
-    /// `adit --cancel-check`; here we pin the constant's intent.
-    #[test]
-    fn row_cap_is_bounded_and_sane() {
-        assert!(ROW_CAP >= 1_000, "too small to be useful");
-        assert!(ROW_CAP <= 100_000, "large enough to hurt on a remote table");
-    }
 
     #[test]
     fn result_defaults_are_not_truncated_or_cancelled() {

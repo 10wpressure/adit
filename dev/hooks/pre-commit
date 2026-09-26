@@ -1,0 +1,10 @@
+#!/bin/sh
+# Installed by `mise run hooks`. Bypass with `git commit --no-verify`.
+#
+# adit has no remote yet, so CI never runs — this is the only gate.
+# Mirrors .github/workflows/ci.yml exactly.
+set -e
+echo "pre-commit: fmt, clippy, tests"
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features --quiet

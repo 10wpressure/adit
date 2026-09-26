@@ -64,6 +64,10 @@ run = "cargo fmt --all"
 description = "Clippy, warnings as errors"
 run = "cargo clippy --all-targets --all-features -- -D warnings"
 
+[tasks.hooks]
+description = "Install the git pre-commit hook (fmt + clippy + tests)"
+run = "ln -sf ../../dev/hooks/pre-commit .git/hooks/pre-commit && echo 'installed .git/hooks/pre-commit'"
+
 [tasks.check]
 description = "Everything CI would run"
 depends = ["fmt", "lint", "test"]
