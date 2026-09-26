@@ -23,11 +23,13 @@ milestone must prove that workflow with ClickHouse before adding more engines.
 | `^C` | quit |
 | `q` | quit (outside the query pane) |
 
-**Catalog** — `j`/`k` move, `g`/`G` jump, `⏎` expands a database or loads a
-table into the editor and runs it.
+**Catalog** — `j`/`k` move, `g`/`G` jump, `⏎` toggles a database open or closed, or loads a
+table into the editor and runs it. Tables are cached, so reopening a
+database costs nothing.
 **Query** — modal, vim keys via [edtui](https://github.com/preiter93/edtui):
 `i` insert, `esc` normal, `hjkl` move.
-**Results** — `j`/`k` move by row.
+**Results** — `j`/`k` move by row, `h`/`l` scroll columns, `0` returns to the
+first column.
 
 ## Development
 

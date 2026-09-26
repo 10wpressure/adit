@@ -14,6 +14,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table, TableState},
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -41,6 +42,8 @@ enum Msg {
 
 struct App {
     nodes: Vec<Node>,
+    /// tables per database, so collapse/expand does not re-query
+    cache: HashMap<String, Vec<String>>,
     catalog: ListState,
     editor: EditorState,
     events: EditorEventHandler,
@@ -66,6 +69,7 @@ pub async fn run(db: Db) -> Result<()> {
 
     let mut app = App {
         nodes: Vec::new(),
+        cache: HashMap::new(),
         catalog: ListState::default().with_selected(Some(0)),
         editor: EditorState::new(Lines::from("SELECT 1")),
         events: EditorEventHandler::default(),
@@ -111,6 +115,35 @@ pub async fn run(db: Db) -> Result<()> {
     Ok(())
 }
 
+/// Insert a database's tables after it and mark it expanded.
+fn expand_at(nodes: &mut Vec<Node>, i: usize, db: &str, tables: &[String]) {
+    if let Some(Node::Database { expanded, .. }) = nodes.get_mut(i) {
+        *expanded = true;
+    }
+    let kids: Vec<Node> = tables
+        .iter()
+        .map(|name| Node::Table {
+            database: db.to_string(),
+            name: name.clone(),
+        })
+        .collect();
+    let mut tail = nodes.split_off(i + 1);
+    nodes.extend(kids);
+    nodes.append(&mut tail);
+}
+
+/// Drop a database's table rows and mark it collapsed.
+fn collapse_at(nodes: &mut Vec<Node>, i: usize, db: &str) {
+    if let Some(Node::Database { expanded, .. }) = nodes.get_mut(i) {
+        *expanded = false;
+    }
+    let mut end = i + 1;
+    while matches!(nodes.get(end), Some(Node::Table { database, .. }) if database == db) {
+        end += 1;
+    }
+    nodes.drain(i + 1..end);
+}
+
 fn next_focus(f: Focus) -> Focus {
     match f {
         Focus::Catalog => Focus::Editor,
@@ -142,26 +175,15 @@ fn apply(app: &mut App, msg: Msg) {
             app.status = format!("{} databases", app.nodes.len());
         }
         Msg::Tables(parent, names) => {
+            app.cache.insert(parent.clone(), names.clone());
             if let Some(i) = app
                 .nodes
                 .iter()
                 .position(|n| matches!(n, Node::Database { name, .. } if *name == parent))
             {
-                if let Node::Database { expanded, .. } = &mut app.nodes[i] {
-                    *expanded = true;
-                }
-                let kids: Vec<Node> = names
-                    .into_iter()
-                    .map(|name| Node::Table {
-                        database: parent.clone(),
-                        name,
-                    })
-                    .collect();
-                let mut tail = app.nodes.split_off(i + 1);
-                app.nodes.extend(kids);
-                app.nodes.append(&mut tail);
+                expand_at(&mut app.nodes, i, &parent, &names);
             }
-            app.status = "ready".into();
+            app.status = format!("{parent}: {} tables", names.len());
         }
         Msg::Result(r) => {
             app.status = format!("{} rows × {} cols", r.rows.len(), r.columns.len());
@@ -204,20 +226,24 @@ fn handle_key(app: &mut App, k: KeyEvent, db: &Arc<Db>, tx: &mpsc::Sender<Msg>) 
             KeyCode::Char('g') => app.catalog.select_first(),
             KeyCode::Char('G') => app.catalog.select_last(),
             KeyCode::Enter | KeyCode::Char('o') => {
-                match app
-                    .catalog
-                    .selected()
-                    .and_then(|i| app.nodes.get(i))
-                    .cloned()
-                {
+                let idx = app.catalog.selected().unwrap_or(0);
+                match app.nodes.get(idx).cloned() {
+                    Some(Node::Database {
+                        name,
+                        expanded: true,
+                    }) => collapse_at(&mut app.nodes, idx, &name),
                     Some(Node::Database {
                         name,
                         expanded: false,
-                    }) => {
-                        app.busy = true;
-                        app.status = format!("loading {name}…");
-                        spawn_tables(db, tx, name);
-                    }
+                    }) => match app.cache.get(&name).cloned() {
+                        // already fetched once: expand without a round trip
+                        Some(tables) => expand_at(&mut app.nodes, idx, &name, &tables),
+                        None => {
+                            app.busy = true;
+                            app.status = format!("loading {name}…");
+                            spawn_tables(db, tx, name);
+                        }
+                    },
                     Some(Node::Table { database, name }) => {
                         let sql = format!("SELECT *\nFROM `{database}`.`{name}`\nLIMIT 200");
                         app.editor = EditorState::new(Lines::from(sql.as_str()));
@@ -439,7 +465,7 @@ fn draw(f: &mut Frame, app: &mut App) {
 
     // hint bar — context sensitive
     let hints = match app.focus {
-        Focus::Catalog => "j/k move   ⏎ open/run   ⇥ pane   ^E run   q quit",
+        Focus::Catalog => "j/k move   ⏎ open/close/run   ⇥ pane   ^E run   q quit",
         Focus::Editor => match app.editor.mode {
             EditorMode::Insert => "esc normal   ^E run   ⇥ pane",
             _ => "i insert   hjkl move   ^E run   ⇥ pane",
@@ -472,6 +498,7 @@ mod tests {
         editor.mode = mode;
         App {
             nodes: Vec::new(),
+            cache: HashMap::new(),
             catalog: ListState::default(),
             editor,
             events: EditorEventHandler::default(),
@@ -574,6 +601,7 @@ mod render_perf {
             let r = wide_result(cols);
             let mut app = App {
                 nodes: Vec::new(),
+                cache: HashMap::new(),
                 catalog: ListState::default(),
                 editor: EditorState::new(Lines::from("")),
                 events: EditorEventHandler::default(),
@@ -604,5 +632,66 @@ mod render_perf {
         assert!(n > 0 && n < 12, "expected a small window, got {n}");
         // always at least one, even if it overflows
         assert_eq!(visible_cols(&[200], 0, 10), 1);
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    fn nodes() -> Vec<Node> {
+        vec![
+            Node::Database {
+                name: "a".into(),
+                expanded: false,
+            },
+            Node::Database {
+                name: "b".into(),
+                expanded: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn expand_inserts_children_after_the_database() {
+        let mut n = nodes();
+        expand_at(&mut n, 0, "a", &["t1".into(), "t2".into()]);
+        assert_eq!(n.len(), 4);
+        assert!(matches!(&n[0], Node::Database { name, expanded: true } if name == "a"));
+        assert!(matches!(&n[1], Node::Table { name, .. } if name == "t1"));
+        assert!(matches!(&n[2], Node::Table { name, .. } if name == "t2"));
+        // the next database is untouched
+        assert!(matches!(&n[3], Node::Database { name, .. } if name == "b"));
+    }
+
+    #[test]
+    fn collapse_removes_only_its_own_children() {
+        let mut n = nodes();
+        expand_at(&mut n, 0, "a", &["t1".into(), "t2".into()]);
+        expand_at(&mut n, 3, "b", &["t3".into()]);
+        assert_eq!(n.len(), 5);
+
+        collapse_at(&mut n, 0, "a");
+        assert_eq!(n.len(), 3);
+        assert!(matches!(&n[0], Node::Database { name, expanded: false } if name == "a"));
+        assert!(matches!(&n[1], Node::Database { name, expanded: true } if name == "b"));
+        assert!(matches!(&n[2], Node::Table { name, .. } if name == "t3"));
+    }
+
+    #[test]
+    fn expand_collapse_round_trips() {
+        let mut n = nodes();
+        let before = n.len();
+        expand_at(&mut n, 0, "a", &["t1".into()]);
+        collapse_at(&mut n, 0, "a");
+        assert_eq!(n.len(), before);
+    }
+
+    #[test]
+    fn collapsing_an_empty_database_is_a_no_op() {
+        let mut n = nodes();
+        expand_at(&mut n, 0, "a", &[]);
+        collapse_at(&mut n, 0, "a");
+        assert_eq!(n.len(), 2);
     }
 }
