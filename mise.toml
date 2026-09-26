@@ -1,0 +1,64 @@
+# Toolchain and task runner.  `mise tasks` to list, `mise run <task>`.
+#
+# Tests do NOT use these containers — integration tests own their own via
+# testcontainers, so `cargo test` works on a clean checkout. The compose
+# stack here is for interactive development.
+
+[tools]
+rust = "1.98"
+
+[env]
+COMPOSE = "docker compose -f dev/compose.yaml"
+
+[tasks.up]
+description = "Start local databases and wait for health"
+run = "docker compose -f dev/compose.yaml up -d --wait"
+
+[tasks.down]
+description = "Stop local databases, keep data"
+run = "docker compose -f dev/compose.yaml down"
+
+[tasks.reset]
+description = "Destroy databases and volumes, then re-seed from fixtures"
+run = [
+  "docker compose -f dev/compose.yaml down -v",
+  "docker compose -f dev/compose.yaml up -d --wait",
+]
+
+[tasks.ps]
+description = "Show database health and published ports"
+run = "docker compose -f dev/compose.yaml ps"
+
+[tasks.logs]
+description = "Tail database logs"
+run = "docker compose -f dev/compose.yaml logs -f --tail=50"
+
+[tasks.build]
+description = "Build the binary"
+run = "cargo build"
+
+[tasks.run]
+description = "Run adit (starts databases first)"
+depends = ["up"]
+run = "cargo run --"
+
+[tasks.test]
+description = "Run all tests (integration tests manage their own containers)"
+run = "cargo test --all-features"
+
+[tasks.fmt]
+description = "Format"
+run = "cargo fmt --all"
+
+[tasks.lint]
+description = "Clippy, warnings as errors"
+run = "cargo clippy --all-targets --all-features -- -D warnings"
+
+[tasks.check]
+description = "Everything CI would run"
+depends = ["fmt", "lint", "test"]
+
+[tasks.spike]
+description = "Run a throwaway spike from .scripts, e.g. mise run spike clickhouse-dynamic"
+depends = ["up"]
+run = 'cd .scripts/{{arg(name="spike")}} && cargo run'
