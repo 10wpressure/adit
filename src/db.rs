@@ -37,7 +37,7 @@ impl Db {
 
     /// The crate parses `?` as a bind placeholder. We never bind, so every
     /// `?` in user SQL is literal and must be escaped.
-    fn escape(sql: &str) -> String {
+    pub(crate) fn escape(sql: &str) -> String {
         sql.replace('?', "??")
     }
 
@@ -103,5 +103,31 @@ fn render_cell(v: &serde_json::Value) -> String {
         serde_json::Value::Null => "NULL".to_string(),
         serde_json::Value::String(s) => s.clone(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The clickhouse crate parses `?` as a bind placeholder and rejects
+    /// arbitrary SQL containing one. We never bind, so every `?` is literal.
+    #[test]
+    fn question_marks_are_escaped() {
+        assert_eq!(Db::escape("SELECT 1"), "SELECT 1");
+        assert_eq!(Db::escape("SELECT 'what?'"), "SELECT 'what??'");
+        assert_eq!(Db::escape("SELECT 'huh??'"), "SELECT 'huh????'");
+    }
+
+    #[test]
+    fn cells_render_null_and_strings_without_quotes() {
+        assert_eq!(render_cell(&serde_json::Value::Null), "NULL");
+        assert_eq!(render_cell(&serde_json::json!("a")), "a");
+        assert_eq!(render_cell(&serde_json::json!(1)), "1");
+        // decimals arrive as strings and must survive byte-for-byte
+        assert_eq!(
+            render_cell(&serde_json::json!("123456789.123456789012345678")),
+            "123456789.123456789012345678"
+        );
     }
 }

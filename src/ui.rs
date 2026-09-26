@@ -80,19 +80,39 @@ pub async fn run(db: Db) -> Result<()> {
     loop {
         terminal.draw(|f| draw(f, &mut app))?;
 
+        // Every branch below uses an irrefutable pattern and matches
+        // inside. A refutable pattern here is a trap: when it fails,
+        // tokio::select! disables that branch for the rest of the call, so
+        // a single resize or focus event permanently kills input handling.
         tokio::select! {
-            Some(msg) = rx.recv() => apply(&mut app, msg),
-            Some(Ok(Event::Key(k))) = term_events.next() => {
-                if k.kind != KeyEventKind::Press { continue; }
-                if quits(&app, &k) { break; }
-                handle_key(&mut app, k, &db, &tx);
+            msg = rx.recv() => match msg {
+                Some(msg) => apply(&mut app, msg),
+                None => break, // all senders dropped
             },
-            else => break,
+            ev = term_events.next() => match ev {
+                Some(Ok(Event::Key(k))) => {
+                    if k.kind == KeyEventKind::Press {
+                        if quits(&app, &k) { break; }
+                        handle_key(&mut app, k, &db, &tx);
+                    }
+                }
+                Some(Ok(_)) => {}        // resize, focus, mouse: redraw only
+                Some(Err(e)) => { app.status = format!("input error: {e}"); }
+                None => break,           // terminal closed
+            },
         }
     }
 
     ratatui::restore();
     Ok(())
+}
+
+fn next_focus(f: Focus) -> Focus {
+    match f {
+        Focus::Catalog => Focus::Editor,
+        Focus::Editor => Focus::Results,
+        Focus::Results => Focus::Catalog,
+    }
 }
 
 fn quits(app: &App, k: &KeyEvent) -> bool {
@@ -164,11 +184,7 @@ fn handle_key(app: &mut App, k: KeyEvent, db: &Arc<Db>, tx: &mpsc::Sender<Msg>) 
         return;
     }
     if k.code == KeyCode::Tab {
-        app.focus = match app.focus {
-            Focus::Catalog => Focus::Editor,
-            Focus::Editor => Focus::Results,
-            Focus::Results => Focus::Catalog,
-        };
+        app.focus = next_focus(app.focus);
         return;
     }
 
@@ -376,4 +392,87 @@ fn draw(f: &mut Frame, app: &mut App) {
         .block(Block::default().borders(Borders::ALL)),
         right[2],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(focus: Focus, mode: EditorMode) -> App {
+        let mut editor = EditorState::new(Lines::from("SELECT 1"));
+        editor.mode = mode;
+        App {
+            nodes: Vec::new(),
+            catalog: ListState::default(),
+            editor,
+            events: EditorEventHandler::default(),
+            result: QueryResult::default(),
+            table: TableState::default(),
+            status: String::new(),
+            focus,
+            busy: false,
+        }
+    }
+
+    fn key(c: char, ctrl: bool) -> KeyEvent {
+        KeyEvent::new(
+            KeyCode::Char(c),
+            if ctrl {
+                KeyModifiers::CONTROL
+            } else {
+                KeyModifiers::NONE
+            },
+        )
+    }
+
+    #[test]
+    fn focus_cycles_through_all_three_panes() {
+        let f = Focus::Catalog;
+        let f = next_focus(f);
+        assert!(matches!(f, Focus::Editor));
+        let f = next_focus(f);
+        assert!(matches!(f, Focus::Results));
+        assert!(matches!(next_focus(f), Focus::Catalog));
+    }
+
+    /// Typing `q` in the query pane must not quit the application.
+    #[test]
+    fn q_does_not_quit_while_editing() {
+        assert!(!quits(
+            &app(Focus::Editor, EditorMode::Insert),
+            &key('q', false)
+        ));
+        assert!(!quits(
+            &app(Focus::Editor, EditorMode::Normal),
+            &key('q', false)
+        ));
+    }
+
+    #[test]
+    fn q_quits_from_other_panes() {
+        assert!(quits(
+            &app(Focus::Catalog, EditorMode::Normal),
+            &key('q', false)
+        ));
+        assert!(quits(
+            &app(Focus::Results, EditorMode::Normal),
+            &key('q', false)
+        ));
+    }
+
+    /// Ctrl-C is the unconditional escape hatch, including mid-edit.
+    #[test]
+    fn ctrl_c_always_quits() {
+        for focus in [Focus::Catalog, Focus::Editor, Focus::Results] {
+            for mode in [EditorMode::Normal, EditorMode::Insert] {
+                assert!(quits(&app(focus, mode), &key('c', true)));
+            }
+        }
+    }
+
+    #[test]
+    fn sql_round_trips_through_the_editor_buffer() {
+        let a = app(Focus::Editor, EditorMode::Normal);
+        assert_eq!(a.sql(), "SELECT 1");
+    }
 }
