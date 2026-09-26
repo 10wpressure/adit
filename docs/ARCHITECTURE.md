@@ -76,7 +76,16 @@ right answer only if out-of-tree backends ever do.
 
 Engine differences live in `Capabilities` so no UI code branches on engine:
 Postgres has schemas, the others do not; ClickHouse can cancel server-side,
-Postgres cannot yet.
+Postgres and MySQL cannot yet.
+
+The enum earned itself on the third backend: adding `MySql` failed to
+compile until every match arm handled it, and one had been missed.
+
+Rendering must agree across engines for the same logical value. MySQL sends
+`BOOLEAN` as `TINYINT(1)`, so an integer probe wins and prints `1`/`0` where
+the others print `true`/`false`; the declared type name is checked first to
+keep them consistent. Expect more of these as backends grow — the shared
+fixture exists to surface them.
 
 The two backends are shaped very differently, which is the reason for
 building both before abstracting. ClickHouse streams text over HTTP and is

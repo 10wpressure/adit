@@ -19,7 +19,9 @@ async fn main() -> Result<()> {
         return dump(&db).await;
     }
     if std::env::args().any(|a| a == "--cancel-check") {
-        return cancel_check(&db).await;
+        // ClickHouse only: it reads system.processes and is the one backend
+        // with server-side cancellation
+        return cancel_check(&Db::clickhouse(URL, USER, PASS, "")).await;
     }
 
     adit::ui::run(db).await
@@ -56,9 +58,7 @@ async fn open(profile: Option<&str>) -> Result<Db> {
             Ok(Db::clickhouse(&p.url, &p.user, pw.expose(), &p.database))
         }
         adit::config::Backend::Postgres => Db::postgres(&p.url).await,
-        adit::config::Backend::MySql => {
-            anyhow::bail!("profile {name:?}: MySQL has no backend yet")
-        }
+        adit::config::Backend::MySql => Db::mysql(&p.url).await,
     }
 }
 

@@ -4,6 +4,7 @@
 //! binary, so exhaustive matching is worth more than open extensibility.
 
 pub mod clickhouse;
+pub mod mysql;
 pub mod postgres;
 
 use anyhow::Result;
@@ -11,6 +12,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub use clickhouse::ClickHouseDb;
+pub use mysql::MySqlDb;
 pub use postgres::PgDb;
 
 /// How many rows we are willing to hold. An unbounded `SELECT *` against a
@@ -61,6 +63,15 @@ pub enum Db {
     // and an unboxed variant would pad every Db to its size
     ClickHouse(Box<ClickHouseDb>),
     Postgres(PgDb),
+    MySql(MySqlDb),
+}
+
+/// Never let a password reach an error message.
+pub(crate) fn redact_url(url: &str) -> String {
+    match (url.find("://"), url.find('@')) {
+        (Some(s), Some(a)) if a > s => format!("{}://…@{}", &url[..s], &url[a + 1..]),
+        _ => url.to_string(),
+    }
 }
 
 impl Db {
@@ -74,6 +85,10 @@ impl Db {
         Ok(Db::Postgres(PgDb::connect(url, QUERY_TIMEOUT).await?))
     }
 
+    pub async fn mysql(url: &str) -> Result<Self> {
+        Ok(Db::MySql(MySqlDb::connect(url, QUERY_TIMEOUT).await?))
+    }
+
     pub fn capabilities(&self) -> Capabilities {
         match self {
             Db::ClickHouse(_) => Capabilities {
@@ -82,6 +97,10 @@ impl Db {
             },
             Db::Postgres(_) => Capabilities {
                 has_schemas: true,
+                can_cancel: false,
+            },
+            Db::MySql(_) => Capabilities {
+                has_schemas: false,
                 can_cancel: false,
             },
         }
@@ -102,6 +121,7 @@ impl Db {
         match self {
             Db::ClickHouse(c) => c.query_cancellable(sql, query_id, cancel, deadline).await,
             Db::Postgres(p) => p.query_cancellable(sql, query_id, cancel, deadline).await,
+            Db::MySql(m) => m.query_cancellable(sql, query_id, cancel, deadline).await,
         }
     }
 
@@ -109,6 +129,7 @@ impl Db {
         match self {
             Db::ClickHouse(c) => c.kill(query_id).await,
             Db::Postgres(p) => p.kill(query_id).await,
+            Db::MySql(m) => m.kill(query_id).await,
         }
     }
 
@@ -116,6 +137,7 @@ impl Db {
         match self {
             Db::ClickHouse(c) => c.databases().await,
             Db::Postgres(p) => p.databases().await,
+            Db::MySql(m) => m.databases().await,
         }
     }
 
@@ -123,6 +145,7 @@ impl Db {
         match self {
             Db::ClickHouse(c) => c.tables(database).await,
             Db::Postgres(p) => p.tables(database).await,
+            Db::MySql(m) => m.tables(database).await,
         }
     }
 
@@ -137,6 +160,12 @@ impl Db {
             Db::Postgres(_) => parts
                 .iter()
                 .map(|p| format!("\"{}\"", p.replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join("."),
+            // MySQL uses backticks like ClickHouse
+            Db::MySql(_) => parts
+                .iter()
+                .map(|p| format!("`{}`", p.replace('`', "``")))
                 .collect::<Vec<_>>()
                 .join("."),
         }
@@ -158,5 +187,27 @@ mod tests {
     fn only_postgres_reports_schemas() {
         let ch = Db::clickhouse("http://x", "u", "p", "");
         assert!(!ch.capabilities().has_schemas);
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+
+    #[test]
+    fn identifier_quoting_differs_by_engine() {
+        let ch = Db::clickhouse("http://x", "u", "p", "");
+        assert_eq!(ch.quote(&["db", "t"]), "`db`.`t`");
+        // postgres and mysql are covered once a connection can be built
+        // without a server; quoting itself is pure and shares these rules
+    }
+
+    #[test]
+    fn credentials_never_appear_in_connection_errors() {
+        assert_eq!(
+            redact_url("mysql://user:hunter2@host:3306/db?ssl-mode=REQUIRED"),
+            "mysql://…@host:3306/db?ssl-mode=REQUIRED"
+        );
+        assert!(!redact_url("postgres://u:secret@h/d").contains("secret"));
     }
 }

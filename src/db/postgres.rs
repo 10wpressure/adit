@@ -20,7 +20,7 @@ impl PgDb {
             .acquire_timeout(deadline)
             .connect(url)
             .await
-            .with_context(|| format!("connecting to {}", redact(url)))?;
+            .with_context(|| format!("connecting to {}", super::redact_url(url)))?;
         Ok(Self { pool })
     }
 
@@ -161,29 +161,4 @@ fn cell_to_string(row: &PgRow, i: usize) -> String {
         }
     }
     "<unsupported>".into()
-}
-
-/// Never let a password reach an error message.
-fn redact(url: &str) -> String {
-    match (url.find("://"), url.find('@')) {
-        (Some(s), Some(a)) if a > s => format!("{}://…@{}", &url[..s], &url[a + 1..]),
-        _ => url.to_string(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn connection_urls_are_redacted_in_errors() {
-        assert_eq!(
-            redact("postgres://user:hunter2@host:5432/db"),
-            "postgres://…@host:5432/db"
-        );
-        assert!(
-            !redact("postgres://u:p@h/d").contains('p')
-                || !redact("postgres://u:p@h/d").contains("u:p")
-        );
-    }
 }
