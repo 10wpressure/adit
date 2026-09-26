@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use unicode_width::UnicodeWidthStr;
 
 use crate::db::{Db, QUERY_TIMEOUT, QueryResult, SHUTDOWN_GRACE};
 
@@ -388,12 +389,14 @@ fn column_widths(r: &QueryResult) -> Vec<u16> {
         .iter()
         .enumerate()
         .map(|(i, (name, ty))| {
-            let header = name.chars().count() + ty.chars().count() + 1;
+            // display width, not char count: emoji and CJK take two cells,
+            // and undercounting leaves stale glyphs behind on redraw
+            let header = name.width() + ty.width() + 1;
             let widest = r
                 .rows
                 .iter()
                 .filter_map(|row| row.get(i))
-                .map(|c| c.chars().count())
+                .map(|c| c.width())
                 .max()
                 .unwrap_or(0);
             // bounded by MAX_COL immediately below, so the cast cannot lose
@@ -769,5 +772,38 @@ mod catalog_tests {
         expand_at(&mut n, 0, "a", &[]);
         collapse_at(&mut n, 0, "a");
         assert_eq!(n.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod width_tests {
+    use super::*;
+
+    /// `chars().count()` undercounts CJK and emoji, which occupy two
+    /// terminal cells each. Undersized columns leave stale glyphs behind.
+    #[test]
+    fn wide_characters_are_measured_in_cells_not_chars() {
+        let r = QueryResult {
+            columns: vec![("c".into(), "String".into())],
+            rows: vec![vec!["日本語".into()], vec!["🙂🧪🚀".into()]],
+            ..Default::default()
+        };
+        let w = column_widths(&r);
+        // three CJK chars = six cells; header "c String" = eight
+        assert!(w[0] >= 8, "width {} is narrower than the content", w[0]);
+        assert_eq!("日本語".chars().count(), 3);
+        assert_eq!(UnicodeWidthStr::width("日本語"), 6);
+        assert_eq!(UnicodeWidthStr::width("🙂🧪🚀"), 6);
+    }
+
+    #[test]
+    fn ascii_width_is_unchanged() {
+        let r = QueryResult {
+            columns: vec![("name".into(), "String".into())],
+            rows: vec![vec!["alpha".into()], vec!["beta".into()]],
+            ..Default::default()
+        };
+        // "name" + " " + "String" = 11
+        assert_eq!(column_widths(&r)[0], 11);
     }
 }
