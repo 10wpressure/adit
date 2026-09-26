@@ -45,6 +45,8 @@ struct App {
     editor: EditorState,
     events: EditorEventHandler,
     result: QueryResult,
+    widths: Vec<u16>,
+    col_offset: usize,
     table: TableState,
     status: String,
     focus: Focus,
@@ -68,6 +70,8 @@ pub async fn run(db: Db) -> Result<()> {
         editor: EditorState::new(Lines::from("SELECT 1")),
         events: EditorEventHandler::default(),
         result: QueryResult::default(),
+        widths: Vec::new(),
+        col_offset: 0,
         table: TableState::default(),
         status: "loading catalog…".into(),
         focus: Focus::Catalog,
@@ -161,6 +165,8 @@ fn apply(app: &mut App, msg: Msg) {
         }
         Msg::Result(r) => {
             app.status = format!("{} rows × {} cols", r.rows.len(), r.columns.len());
+            app.widths = column_widths(&r);
+            app.col_offset = 0;
             app.result = r;
             app.table.select(Some(0));
         }
@@ -229,6 +235,13 @@ fn handle_key(app: &mut App, k: KeyEvent, db: &Arc<Db>, tx: &mpsc::Sender<Msg>) 
             KeyCode::Char('k') | KeyCode::Up => app.table.select_previous(),
             KeyCode::Char('g') => app.table.select_first(),
             KeyCode::Char('G') => app.table.select_last(),
+            KeyCode::Char('l') | KeyCode::Right => {
+                app.col_offset = (app.col_offset + 1).min(app.widths.len().saturating_sub(1));
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                app.col_offset = app.col_offset.saturating_sub(1);
+            }
+            KeyCode::Char('0') => app.col_offset = 0,
             _ => {}
         },
     }
@@ -265,6 +278,48 @@ fn spawn_query(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, sql: String) {
         };
         let _ = tx.send(msg).await;
     });
+}
+
+/// Widths are computed once per result, not per frame.
+///
+/// ratatui's layout solver is superlinear in the number of constraints:
+/// measured at 160 columns wide, 20 `Min` constraints cost 206 ms per frame,
+/// 30 cost 808 ms, and 40 never completed. Fixed `Length` constraints over
+/// only the visible columns keep this to a handful of milliseconds.
+const MIN_COL: u16 = 4;
+const MAX_COL: u16 = 40;
+
+fn column_widths(r: &QueryResult) -> Vec<u16> {
+    r.columns
+        .iter()
+        .enumerate()
+        .map(|(i, (name, ty))| {
+            let header = name.chars().count() + ty.chars().count() + 1;
+            let widest = r
+                .rows
+                .iter()
+                .filter_map(|row| row.get(i))
+                .map(|c| c.chars().count())
+                .max()
+                .unwrap_or(0);
+            (header.max(widest) as u16).clamp(MIN_COL, MAX_COL)
+        })
+        .collect()
+}
+
+/// How many columns fit from `offset`, given the available width.
+fn visible_cols(widths: &[u16], offset: usize, avail: u16) -> usize {
+    let mut used = 0u16;
+    let mut n = 0usize;
+    for w in widths.iter().skip(offset) {
+        let next = used.saturating_add(w + 1);
+        if next > avail && n > 0 {
+            break;
+        }
+        used = next;
+        n += 1;
+    }
+    n.max(1)
 }
 
 fn border(focused: bool) -> Style {
@@ -329,16 +384,18 @@ fn draw(f: &mut Frame, app: &mut App) {
     f.render_widget(ed_block, right[0]);
     f.render_widget(EditorView::new(&mut app.editor), inner);
 
-    // results
-    let widths: Vec<Constraint> = app
-        .result
-        .columns
+    // results — only lay out the columns that fit; see column_widths
+    let avail = right[1].width.saturating_sub(2);
+    let ncols = visible_cols(&app.widths, app.col_offset, avail);
+    let lo = app.col_offset.min(app.widths.len());
+    let hi = (lo + ncols).min(app.widths.len());
+
+    let widths: Vec<Constraint> = app.widths[lo..hi]
         .iter()
-        .map(|_| Constraint::Min(10))
+        .map(|w| Constraint::Length(*w))
         .collect();
     let header = Row::new(
-        app.result
-            .columns
+        app.result.columns[lo..hi.min(app.result.columns.len())]
             .iter()
             .map(|(n, t)| {
                 Cell::from(Line::from(vec![
@@ -352,7 +409,15 @@ fn draw(f: &mut Frame, app: &mut App) {
         .result
         .rows
         .iter()
-        .map(|r| Row::new(r.iter().map(|c| Cell::from(c.clone())).collect::<Vec<_>>()))
+        .map(|r| {
+            Row::new(
+                r.get(lo..hi.min(r.len()))
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|c| Cell::from(c.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        })
         .collect();
     f.render_stateful_widget(
         Table::new(rows, widths)
@@ -362,7 +427,11 @@ fn draw(f: &mut Frame, app: &mut App) {
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(border(app.focus == Focus::Results))
-                    .title(" results "),
+                    .title(if app.widths.is_empty() {
+                        " results ".to_string()
+                    } else {
+                        format!(" results · cols {}-{}/{} ", lo + 1, hi, app.widths.len())
+                    }),
             ),
         right[1],
         &mut app.table,
@@ -375,7 +444,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             EditorMode::Insert => "esc normal   ^E run   ⇥ pane",
             _ => "i insert   hjkl move   ^E run   ⇥ pane",
         },
-        Focus::Results => "j/k row   ⇥ pane   ^E run   q quit",
+        Focus::Results => "j/k row   h/l column   0 first   ⇥ pane   ^E run   q quit",
     };
     let left = if app.busy {
         Span::from(" ⟳ ").fg(Color::Yellow)
@@ -407,6 +476,8 @@ mod tests {
             editor,
             events: EditorEventHandler::default(),
             result: QueryResult::default(),
+            widths: Vec::new(),
+            col_offset: 0,
             table: TableState::default(),
             status: String::new(),
             focus,
@@ -474,5 +545,64 @@ mod tests {
     fn sql_round_trips_through_the_editor_buffer() {
         let a = app(Focus::Editor, EditorMode::Normal);
         assert_eq!(a.sql(), "SELECT 1");
+    }
+}
+
+#[cfg(test)]
+mod render_perf {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::time::{Duration, Instant};
+
+    fn wide_result(cols: usize) -> QueryResult {
+        QueryResult {
+            columns: (0..cols)
+                .map(|i| (format!("col_{i}"), "String".into()))
+                .collect(),
+            rows: (0..200)
+                .map(|r| (0..cols).map(|c| format!("v{r}_{c}")).collect())
+                .collect(),
+        }
+    }
+
+    /// Regression guard. A `Min` constraint per column made ratatui's layout
+    /// solver superlinear: 30 columns took 808 ms per frame and 40 never
+    /// returned, freezing the whole app inside a single draw().
+    #[test]
+    fn wide_results_render_fast() {
+        for cols in [10usize, 40, 120] {
+            let r = wide_result(cols);
+            let mut app = App {
+                nodes: Vec::new(),
+                catalog: ListState::default(),
+                editor: EditorState::new(Lines::from("")),
+                events: EditorEventHandler::default(),
+                widths: column_widths(&r),
+                col_offset: 0,
+                result: r,
+                table: TableState::default(),
+                status: String::new(),
+                focus: Focus::Results,
+                busy: false,
+            };
+            let mut term = Terminal::new(TestBackend::new(160, 40)).unwrap();
+            let t0 = Instant::now();
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            let took = t0.elapsed();
+            assert!(
+                took < Duration::from_millis(150),
+                "{cols} columns took {took:?}; layout has regressed"
+            );
+        }
+    }
+
+    #[test]
+    fn only_visible_columns_are_laid_out() {
+        let w = vec![20u16; 100];
+        // 160 wide: a handful fit, never all 100
+        let n = visible_cols(&w, 0, 160);
+        assert!(n > 0 && n < 12, "expected a small window, got {n}");
+        // always at least one, even if it overflows
+        assert_eq!(visible_cols(&[200], 0, 10), 1);
     }
 }

@@ -177,6 +177,33 @@ and shipped themes are post-MVP. Restore terminal state after error, panic and
 quit; handle resize/narrow terminals. Copy is a deliberate user action, never
 implicit OSC52 output triggered by database values.
 
+## Result rendering
+
+ratatui's layout solver is superlinear in the number of constraints. Measured
+at 160 columns wide with one `Constraint::Min(10)` per result column:
+
+| columns | per frame |
+| --- | --- |
+| 10 | 27 ms |
+| 20 | 206 ms |
+| 30 | 808 ms |
+| 40 | did not return |
+
+A wide result — `INFORMATION_SCHEMA.COLUMNS` is around forty columns — froze
+the application inside a single `draw()`. The event loop was healthy; it
+never got back to it. Symptom is indistinguishable from a deadlock: stale
+frame, dead input, no way to quit.
+
+Two rules follow, and both are covered by `ui::render_perf`:
+
+1. **Column widths are computed once per result**, not per frame, from
+   header and cell content, clamped to 4..40.
+2. **Only the columns that fit are laid out**, using `Constraint::Length`.
+   Wider results scroll horizontally with `h`/`l` rather than being handed
+   to the solver in full.
+
+The regression test renders 10, 40 and 120 columns and fails above 150 ms.
+
 ## Local environment and tests
 
 Two separate things, deliberately not shared.
