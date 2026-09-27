@@ -197,6 +197,18 @@ ClickHouse. Keying by profile makes that unrepresentable rather than something
 to remember. The result grid is cleared on switch and, if it somehow outlives
 one, labelled with the profile that produced it.
 
+Access is resolved strictest-first: an explicit `^R` choice, then the
+profile's own `read_only`, then `default_access`, which is **read-only**.
+The wrong default there is a write to the wrong database, and the right one
+costs a keystroke to undo.
+
+An explicit `^R` **holds for the rest of the session**. Choosing read-only
+and then opening another database used to hand back a writable connection,
+because each profile was resolved from config alone. The one thing a
+session choice may not do is silently open a profile marked `production`
+that asked to be read-only — that still takes a deliberate `^R` on the
+connection itself, with its confirmation.
+
 `^R` reopens the active profile at the other access level. It is a swap, not
 a flag: the old connection is closed and a new one opened through the same
 constructor, so a connection that says read-only is read-only because the

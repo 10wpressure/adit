@@ -7,10 +7,15 @@
 # literally "adit" and is already in dev/compose.yaml, so `printf` is fine
 # here and nowhere else.
 
+# Read-only unless a profile says otherwise. The wrong default here is a
+# write to the wrong database; the right one costs one keystroke (^R) to undo.
+default_access = "read-only"
+
 default_profile = "ch-dev"
 
 [profiles.ch-dev]
 backend = "clickhouse"
+read_only = false
 url = "http://127.0.0.1:18123"
 user = "adit"
 database = "adit_dev"
@@ -18,10 +23,12 @@ password_command = "printf adit"
 
 [profiles.pg-dev]
 backend = "postgres"
+read_only = false
 url = "postgres://adit:adit@127.0.0.1:15432/adit_dev"
 
 [profiles.my-dev]
 backend = "mysql"
+read_only = false
 # these servers require TLS but present a self-signed certificate that
 # Rust's TLS stack rejects, so: encrypt, do not verify
 url = "mysql://adit:adit@127.0.0.1:13306/adit_dev?ssl-mode=REQUIRED"

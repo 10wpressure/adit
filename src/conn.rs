@@ -5,7 +5,7 @@
 //! time. So connections are kept — but not forever, because a laptop that
 //! sleeps with several pools open wakes with several dead ones.
 
-use crate::config::{Backend, Config, Profile};
+use crate::config::{Backend, Config, DefaultAccess, Profile};
 use crate::db::{Access, Db};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -54,13 +54,21 @@ struct Entry {
 pub struct Registry {
     profiles: BTreeMap<String, Profile>,
     open: HashMap<String, Entry>,
+    /// what the config says when a profile does not
+    default_access: DefaultAccess,
+    /// what the user last chose with `^R`. Once set it holds for every
+    /// connection opened afterwards: choosing read-only and then opening
+    /// another database should not quietly hand back a writable one.
+    session_access: Option<Access>,
 }
 
 impl Registry {
     pub fn new(config: Config) -> Self {
         Self {
+            default_access: config.default_access,
             profiles: config.profiles,
             open: HashMap::new(),
+            session_access: None,
         }
     }
 
@@ -77,6 +85,8 @@ impl Registry {
         Self {
             profiles: BTreeMap::new(),
             open,
+            default_access: DefaultAccess::default(),
+            session_access: None,
         }
     }
 
@@ -115,6 +125,30 @@ impl Registry {
             .is_some_and(|p| p.is_production(name))
     }
 
+    /// Access for a profile about to be opened, strictest-wins where it
+    /// matters: an explicit session choice beats the profile, which beats
+    /// `default_access`. The one thing a session choice may not do is make a
+    /// profile marked `production` writable behind the user's back — that
+    /// still takes a deliberate `^R` on the connection itself.
+    pub fn access_for(&self, name: &str) -> Access {
+        let configured = self
+            .profiles
+            .get(name)
+            .and_then(|p| p.read_only)
+            .unwrap_or_else(|| self.default_access.is_read_only());
+        let wanted = self
+            .session_access
+            .unwrap_or_else(|| Access::read_only(configured));
+        if wanted == Access::ReadWrite && self.is_production(name) && configured {
+            return Access::ReadOnly;
+        }
+        wanted
+    }
+
+    pub fn session_access(&self) -> Option<Access> {
+        self.session_access
+    }
+
     pub fn rows(&self) -> Vec<ProfileRow> {
         self.names()
             .into_iter()
@@ -137,7 +171,8 @@ impl Registry {
             .get(name)
             .with_context(|| format!("unknown profile {name:?}"))?
             .clone();
-        let db = Arc::new(open(name, &profile).await?);
+        let access = self.access_for(name);
+        let db = Arc::new(open(name, &profile, access).await?);
         self.open.insert(
             name.to_owned(),
             Entry {
@@ -155,19 +190,20 @@ impl Registry {
     /// means the read-only guard is established and confirmed by the same
     /// constructor as always. Switching to read-only really is read-only.
     pub async fn reopen_with(&mut self, name: &str, access: Access) -> Result<Arc<Db>> {
-        let mut profile = self
+        let profile = self
             .profiles
             .get(name)
             .cloned()
             .with_context(|| format!("profile {name:?} is not in the config"))?;
-        profile.read_only = access.is_read_only();
+        // an explicit choice, so it holds for everything opened afterwards
+        self.session_access = Some(access);
 
         // closed first, so the level being left gives its sockets back now
         // rather than lingering until the idle sweep
         if let Some(entry) = self.open.remove(name) {
             entry.db.close().await;
         }
-        let db = Arc::new(open(name, &profile).await?);
+        let db = Arc::new(open(name, &profile, access).await?);
         self.open.insert(
             name.to_owned(),
             Entry {
@@ -218,14 +254,13 @@ impl Registry {
 
 /// Resolve the password and connect. The password command runs on a blocking
 /// thread: it may be `gopass`, which means GPG, which means a pinentry prompt.
-async fn open(name: &str, profile: &Profile) -> Result<Db> {
+async fn open(name: &str, profile: &Profile, access: Access) -> Result<Db> {
     let p = profile.clone();
     let password = tokio::task::spawn_blocking(move || p.resolve_password())
         .await
         .context("password command panicked")?
         .with_context(|| format!("resolving the password for profile {name:?}"))?;
 
-    let access = Access::read_only(profile.read_only);
     match profile.backend {
         Backend::ClickHouse => {
             Db::clickhouse(
@@ -255,7 +290,7 @@ mod tests {
             database: String::new(),
             password_command: None,
             password_env: None,
-            read_only: false,
+            read_only: None,
             production,
         }
     }
@@ -284,5 +319,90 @@ mod tests {
         let r = futures::executor::block_on(r.acquire("nope"));
         let err = r.err().expect("an unknown profile cannot be acquired");
         assert!(format!("{err:#}").contains("unknown profile"));
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+
+    fn config(default_access: DefaultAccess, entries: &[(&str, Option<bool>, bool)]) -> Config {
+        let mut cfg = Config {
+            default_access,
+            ..Config::default()
+        };
+        for (name, read_only, production) in entries {
+            let mut p = profile("http://h", Some(*production));
+            p.read_only = *read_only;
+            cfg.profiles.insert((*name).to_string(), p);
+        }
+        cfg
+    }
+
+    fn profile(url: &str, production: Option<bool>) -> Profile {
+        Profile {
+            backend: Backend::ClickHouse,
+            url: url.into(),
+            user: String::new(),
+            database: String::new(),
+            password_command: None,
+            password_env: None,
+            read_only: None,
+            production,
+        }
+    }
+
+    /// The wrong default here is a write to the wrong database.
+    #[test]
+    fn a_profile_that_says_nothing_is_read_only() {
+        let r = Registry::new(config(DefaultAccess::default(), &[("x", None, false)]));
+        assert_eq!(r.access_for("x"), Access::ReadOnly);
+    }
+
+    #[test]
+    fn a_profile_overrides_the_default_either_way() {
+        let r = Registry::new(config(
+            DefaultAccess::ReadOnly,
+            &[("rw", Some(false), false), ("ro", Some(true), false)],
+        ));
+        assert_eq!(r.access_for("rw"), Access::ReadWrite);
+        assert_eq!(r.access_for("ro"), Access::ReadOnly);
+
+        let r = Registry::new(config(DefaultAccess::ReadWrite, &[("x", None, false)]));
+        assert_eq!(r.access_for("x"), Access::ReadWrite);
+    }
+
+    /// The reported bug: choosing read-only and then opening another
+    /// database handed back a writable connection.
+    #[test]
+    fn a_session_choice_holds_across_profiles() {
+        let mut r = Registry::new(config(
+            DefaultAccess::ReadWrite,
+            &[("a", None, false), ("b", Some(false), false)],
+        ));
+        assert_eq!(r.access_for("b"), Access::ReadWrite);
+
+        r.session_access = Some(Access::ReadOnly);
+        assert_eq!(r.access_for("a"), Access::ReadOnly);
+        assert_eq!(
+            r.access_for("b"),
+            Access::ReadOnly,
+            "an explicit read-only session was undone by the next profile"
+        );
+    }
+
+    /// Tightening propagates freely; loosening stops at a production profile
+    /// that asked to be read-only. Making that writable stays a deliberate
+    /// ^R on the connection, with its confirmation.
+    #[test]
+    fn a_session_choice_cannot_quietly_open_production_writable() {
+        let mut r = Registry::new(config(
+            DefaultAccess::ReadOnly,
+            &[("prod", Some(true), true), ("dev", None, false)],
+        ));
+        r.session_access = Some(Access::ReadWrite);
+        assert_eq!(r.access_for("prod"), Access::ReadOnly);
+        // a non-production profile follows the session choice as asked
+        assert_eq!(r.access_for("dev"), Access::ReadWrite);
     }
 }

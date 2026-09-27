@@ -271,7 +271,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             app.result = QueryResult::default();
             app.widths.clear();
             app.col_offset = 0;
-            app.status = format!("switched to {}", app.active);
+            app.status = format!("switched to {} · {}", app.active, verbose(app.access));
             // only a tree that has never been looked at starts at the top;
             // coming back to a connection should land where you left it
             if app.catalog_mut().state.selected().is_none() {

@@ -31,6 +31,22 @@ impl std::fmt::Display for Secret {
     }
 }
 
+/// The config spelling of an access level. Separate from `db::Access`
+/// because that one is a fact about an open connection and this is a wish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DefaultAccess {
+    #[default]
+    ReadOnly,
+    ReadWrite,
+}
+
+impl DefaultAccess {
+    pub fn is_read_only(self) -> bool {
+        self == DefaultAccess::ReadOnly
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
@@ -54,11 +70,10 @@ pub struct Profile {
     /// Environment variable holding the password.
     #[serde(default)]
     pub password_env: Option<String>,
-    /// Refuse writes. This is the intent; `db::Access` turns it into a
-    /// server-side guard and refuses to connect if the server does not
-    /// confirm one.
+    /// Refuse writes. Unset means "whatever `default_access` says", so a
+    /// profile only carries this when it differs from the rest.
     #[serde(default)]
-    pub read_only: bool,
+    pub read_only: Option<bool>,
     /// Mark this profile as production in the UI. Left unset, it is inferred
     /// from the profile name, because the profile most likely to be
     /// unmarked is the one somebody added in a hurry.
@@ -70,6 +85,11 @@ pub struct Profile {
 pub struct Config {
     #[serde(default)]
     pub default_profile: Option<String>,
+    /// What a profile gets when it does not say. Read-only, because the
+    /// wrong default here is a write to the wrong database, and the right
+    /// one costs a keystroke to undo.
+    #[serde(default)]
+    pub default_access: DefaultAccess,
     #[serde(default)]
     pub profiles: BTreeMap<String, Profile>,
 }
@@ -123,6 +143,15 @@ impl Config {
                 self.names().join(", ")
             ),
         }
+    }
+
+    /// Whether `name` should open read-only, config only — a session choice
+    /// made with `^R` is layered on top of this by the registry.
+    pub fn read_only(&self, name: &str) -> bool {
+        self.profiles
+            .get(name)
+            .and_then(|p| p.read_only)
+            .unwrap_or_else(|| self.default_access.is_read_only())
     }
 
     pub fn names(&self) -> Vec<&str> {
@@ -241,10 +270,10 @@ password_env = "ADIT_TEST_PW"
     fn read_only_and_backend_parse() {
         let c = cfg();
         let (_, p) = c.select(Some("prod")).unwrap();
-        assert!(p.read_only);
+        assert_eq!(p.read_only, Some(true));
         assert_eq!(p.backend, Backend::MySql);
         let (_, d) = c.select(Some("ch-dev")).unwrap();
-        assert!(!d.read_only);
+        assert_eq!(d.read_only, None);
         assert_eq!(d.backend, Backend::ClickHouse);
     }
 
@@ -283,7 +312,7 @@ password_env = "ADIT_TEST_PW"
             database: String::new(),
             password_command: Some("printf 'hunter2\\n'".into()),
             password_env: None,
-            read_only: false,
+            read_only: Some(false),
             production: None,
         };
         assert_eq!(p.resolve_password().unwrap().expose(), "hunter2");
@@ -298,7 +327,7 @@ password_env = "ADIT_TEST_PW"
             database: String::new(),
             password_command: Some("true".into()),
             password_env: None,
-            read_only: false,
+            read_only: Some(false),
             production: None,
         };
         assert!(p.resolve_password().is_err());
