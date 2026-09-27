@@ -379,8 +379,11 @@ fn a_failed_swap_leaves_the_old_level_showing() {
     assert!(a.status.contains("still read-write"), "{}", a.status);
 }
 
+/// The opposite of a profile switch: a swap keeps the grid. Same profile,
+/// same database, same rows — only the write permission moved, and losing
+/// your place over that is pure annoyance.
 #[tokio::test]
-async fn a_successful_swap_changes_the_level_and_clears_the_grid() {
+async fn a_successful_swap_keeps_the_grid() {
     let result = QueryResult {
         columns: vec![("c".into(), "String".into())],
         rows: vec![vec!["v".into()]],
@@ -388,13 +391,18 @@ async fn a_successful_swap_changes_the_level_and_clears_the_grid() {
     };
     let mut a = app_with(Focus::Results, EditorMode::Normal, result);
     a.access = Access::ReadWrite;
+    a.col_offset = 1;
+    a.table.select(Some(3));
     let g = a.generation;
     apply_t(
         &mut a,
         Msg::Work(g, Work::Reopened(Access::ReadOnly, test_db())),
     );
     assert_eq!(a.access, Access::ReadOnly);
-    assert!(a.result.rows.is_empty(), "the read-write grid survived");
+    assert_eq!(a.result.rows.len(), 1, "the grid was thrown away");
+    assert_eq!(a.widths.len(), 1, "the column widths were thrown away");
+    assert_eq!(a.col_offset, 1, "the horizontal position was lost");
+    assert_eq!(a.table.selected(), Some(3), "the selected row was lost");
 }
 
 /// Tightening is never interrupted; loosening production is.

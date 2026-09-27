@@ -284,9 +284,11 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             app.running = None;
             app.access = access;
             app.db = db;
-            app.result = QueryResult::default();
-            app.widths.clear();
-            app.col_offset = 0;
+            // the grid is deliberately left alone. A profile switch clears it
+            // because the rows came from another server; a swap is the same
+            // profile, the same database and the same rows, with only the
+            // write permission changed, so throwing them away just costs the
+            // user their place.
             app.status = format!("{} is now {}", app.active, verbose(access));
             // the swap replaced the connection the first fetch was made on
             load_catalog_if_needed(app, tx);
