@@ -154,6 +154,41 @@ Test server process disappearance for confirmed cancellation, denied/timeout
 cancellation, reconnect races, unreachable hosts, slow consumers and oversized
 rows. Future PostgreSQL/MySQL cancellation mechanisms need their own validation.
 
+## Connections and switching
+
+Profiles are opened on first use and kept in a `conn::Registry`. Reconnecting
+on every switch is the obvious design and the wrong one: over a VPN it is
+slow, and with `password_command` it means a GPG prompt each time. But they
+are not kept forever either — a laptop that sleeps with several pools open
+wakes with several dead ones — so anything idle for five minutes is closed and
+transparently reopened on next use.
+
+Every spawned reply carries the `Generation` it started under, and `apply`
+drops replies from a generation the user has left. Without that, a slow
+catalog fetch lands in the profile switched *to*, showing one engine's
+databases under another's tree — which reads as a rendering glitch rather than
+the wrong server.
+
+Catalogs are held one per profile rather than in a shared map. The map this
+replaced was keyed by database name alone, and every fixture engine has an
+`adit_dev`, so the first switch would have served MySQL's tables under
+ClickHouse. Keying by profile makes that unrepresentable rather than something
+to remember. The result grid is cleared on switch and, if it somehow outlives
+one, labelled with the profile that produced it.
+
+Switching cancels the in-flight query server-side first, through the same
+`cancel_in_flight` used on quit. The editor buffer survives a switch: the
+query you were writing is yours, not the connection's.
+
+`--switch-check` proves the registry end to end against the dev stack: each
+profile answers with a catalog only its own engine could produce, a second
+acquire returns the same connection rather than reopening, and an idle
+connection is closed, reopened fresh and usable. Two of its own assertions had
+to be rewritten after they passed on nothing — Postgres `tables()` takes a
+schema, not a database, so `adit_dev` returned an empty list that read as a
+clean pass; and table names cannot tell the engines apart, because the
+fixtures deliberately give Postgres and MySQL the same three.
+
 ## Read-only policy and TLS
 
 A single connection or one-time SET is insufficient protection for arbitrary SQL.

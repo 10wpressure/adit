@@ -119,6 +119,18 @@ impl Db {
         Ok(Db::MySql(db))
     }
 
+    /// Give the sockets back. A laptop that sleeps with several pools open
+    /// wakes with several dead ones, so idle connections are closed rather
+    /// than left to fail on next use.
+    pub async fn close(&self) {
+        match self {
+            // HTTP: there is no session, and reqwest drops its own keep-alives
+            Db::ClickHouse(_) => {}
+            Db::Postgres(p) => p.close().await,
+            Db::MySql(m) => m.close().await,
+        }
+    }
+
     pub fn access(&self) -> Access {
         match self {
             Db::ClickHouse(c) => c.access(),

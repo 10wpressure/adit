@@ -1,0 +1,172 @@
+//! Key handling. The picker, when open, takes every key before the panes do.
+
+use super::{App, Msg, request_switch, spawn_databases, spawn_tables, start_query};
+use crate::conn::Registry;
+use crate::ui::catalog::Node;
+use crate::ui::picker::Picker;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use edtui::{EditorMode, EditorState, Lines};
+use std::sync::Arc;
+use tokio::sync::{Mutex, mpsc};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Focus {
+    Catalog,
+    Editor,
+    Results,
+}
+
+pub fn next_focus(f: Focus) -> Focus {
+    match f {
+        Focus::Catalog => Focus::Editor,
+        Focus::Editor => Focus::Results,
+        Focus::Results => Focus::Catalog,
+    }
+}
+
+pub fn quits(app: &App, k: &KeyEvent) -> bool {
+    if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+        return true;
+    }
+    // the picker owns `q` while it is open, and `q` must not quit while typing
+    let typing = app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal;
+    app.picker.is_none() && !typing && k.code == KeyCode::Char('q') && app.focus != Focus::Editor
+}
+
+pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+
+    if app.picker.is_some() {
+        picker_key(app, k, reg, tx);
+        return;
+    }
+
+    // ^P and ^B work from anywhere, in any mode, like ^E
+    if ctrl && matches!(k.code, KeyCode::Char('p')) {
+        app.picker = Some(Picker::open(&app.profiles, &app.active));
+        return;
+    }
+    if ctrl && matches!(k.code, KeyCode::Char('b')) {
+        match app.previous.clone() {
+            Some(name) => request_switch(app, reg, tx, name),
+            None => app.status = "no previous connection".into(),
+        }
+        return;
+    }
+
+    // execute works from anywhere, in any mode
+    if ctrl && matches!(k.code, KeyCode::Char('e')) {
+        let sql = app.sql();
+        if sql.trim().is_empty() {
+            app.status = "nothing to run".into();
+            return;
+        }
+        start_query(app, tx, sql);
+        return;
+    }
+    // esc cancels a query, unless the editor needs it to leave a mode
+    let esc_is_editor_mode = app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal;
+    if k.code == KeyCode::Esc && !esc_is_editor_mode {
+        match app.running.take() {
+            Some((_, tok)) => {
+                tok.cancel();
+                app.status = "cancelling…".into();
+            }
+            None => app.status = "nothing running".into(),
+        }
+        return;
+    }
+
+    if k.code == KeyCode::Tab {
+        app.focus = next_focus(app.focus);
+        return;
+    }
+
+    match app.focus {
+        Focus::Editor => {
+            app.events.on_key_event(k, &mut app.editor);
+        }
+        Focus::Catalog => catalog_key(app, k, tx),
+        Focus::Results => match k.code {
+            KeyCode::Char('j') | KeyCode::Down => app.table.select_next(),
+            KeyCode::Char('k') | KeyCode::Up => app.table.select_previous(),
+            KeyCode::Char('g') => app.table.select_first(),
+            KeyCode::Char('G') => app.table.select_last(),
+            KeyCode::Char('l') | KeyCode::Right => {
+                app.col_offset = (app.col_offset + 1).min(app.widths.len().saturating_sub(1));
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                app.col_offset = app.col_offset.saturating_sub(1);
+            }
+            KeyCode::Char('0') => app.col_offset = 0,
+            _ => {}
+        },
+    }
+}
+
+fn picker_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
+    let Some(p) = app.picker.as_mut() else { return };
+    match k.code {
+        KeyCode::Char('j') | KeyCode::Down => p.state.select_next(),
+        KeyCode::Char('k') | KeyCode::Up => p.state.select_previous(),
+        KeyCode::Char('g') => p.state.select_first(),
+        KeyCode::Char('G') => p.state.select_last(),
+        KeyCode::Esc | KeyCode::Char('q') => app.picker = None,
+        KeyCode::Enter => {
+            if let Some(name) = p.chosen().map(str::to_owned) {
+                request_switch(app, reg, tx, name);
+            } else {
+                app.picker = None;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn catalog_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) {
+    match k.code {
+        KeyCode::Char('j') | KeyCode::Down => app.catalog_mut().state.select_next(),
+        KeyCode::Char('k') | KeyCode::Up => app.catalog_mut().state.select_previous(),
+        KeyCode::Char('g') => app.catalog_mut().state.select_first(),
+        KeyCode::Char('G') => app.catalog_mut().state.select_last(),
+        KeyCode::Char('r') => {
+            // an explicit refetch, for a catalog that changed under us
+            app.catalog_mut().loaded = false;
+            app.busy = true;
+            app.status = "reloading catalog…".into();
+            spawn_databases(&app.db, tx, app.generation);
+        }
+        KeyCode::Enter | KeyCode::Char('o') => {
+            let idx = app.catalog_mut().selected();
+            let node = app.catalog_mut().nodes.get(idx).cloned();
+            match node {
+                Some(Node::Database {
+                    name,
+                    expanded: true,
+                }) => app.catalog_mut().collapse_at(idx, &name),
+                Some(Node::Database {
+                    name,
+                    expanded: false,
+                }) => {
+                    // already fetched once: expand without a round trip
+                    let cached = app.catalog_mut().tables.get(&name).cloned();
+                    if let Some(tables) = cached {
+                        app.catalog_mut().expand_at(idx, &name, &tables);
+                    } else {
+                        app.busy = true;
+                        app.status = format!("loading {name}…");
+                        spawn_tables(&app.db, tx, name, app.generation);
+                    }
+                }
+                Some(Node::Table { database, name }) => {
+                    let quoted = app.db.quote(&[&database, &name]);
+                    let sql = format!("SELECT *\nFROM {quoted}\nLIMIT 200");
+                    app.editor = EditorState::new(Lines::from(sql.as_str()));
+                    start_query(app, tx, sql);
+                }
+                None => {}
+            }
+        }
+        _ => {}
+    }
+}

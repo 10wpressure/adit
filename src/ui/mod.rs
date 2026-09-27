@@ -1,0 +1,387 @@
+//! Three panes: catalog, editor, results. The render loop never awaits a
+//! query; work is spawned and reports back over a channel.
+//!
+//! Every spawned reply carries the `Generation` it started under. After a
+//! profile switch, replies from the connection the user left are dropped —
+//! without that, a slow catalog fetch would populate the new profile's tree
+//! with the old profile's databases, which looks like a glitch rather than
+//! the wrong server.
+
+mod catalog;
+mod draw;
+mod keys;
+mod picker;
+
+use anyhow::Result;
+use crossterm::event::{Event, EventStream, KeyEventKind};
+use edtui::{EditorEventHandler, EditorState, Lines};
+use futures::StreamExt;
+use ratatui::widgets::TableState;
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::{Mutex, mpsc};
+use tokio_util::sync::CancellationToken;
+
+use crate::conn::{Generation, IDLE_TIMEOUT, ProfileRow, Registry, SWEEP_EVERY};
+use crate::db::{Access, Db, QUERY_TIMEOUT, QueryResult, SHUTDOWN_GRACE};
+use catalog::Catalog;
+use keys::Focus;
+use picker::Picker;
+
+/// Everything a spawned task reports back.
+enum Msg {
+    /// tagged with the connection it ran on
+    Work(Generation, Work),
+    /// the idle sweep closed these; not tied to any query
+    Closed(Vec<String>),
+}
+
+enum Work {
+    Databases(Vec<String>),
+    Tables(String, Vec<String>),
+    /// a query outcome, success or failure — the one thing that clears
+    /// `running`, so a catalog reply arriving mid-query cannot silently
+    /// discard the handle that would have cancelled it
+    Query(Box<Result<QueryResult, String>>),
+    Status(String),
+    Connected(String, Arc<Db>),
+    SwitchFailed(String, String),
+}
+
+struct App {
+    /// one per profile; there is no shared cache to leak between connections
+    catalogs: HashMap<String, Catalog>,
+    active: String,
+    /// snapshotted once: drawing a frame must never wait on the registry lock
+    profiles: Vec<ProfileRow>,
+    /// where `^B` goes back to
+    previous: Option<String>,
+    generation: Generation,
+    db: Arc<Db>,
+    /// what this connection may do; shown so the pane never has to be
+    /// trusted on faith
+    access: Access,
+    editor: EditorState,
+    events: EditorEventHandler,
+    result: QueryResult,
+    /// which profile produced `result`, so a stale grid is labelled rather
+    /// than silently attributed to the connection now selected
+    result_from: String,
+    widths: Vec<u16>,
+    col_offset: usize,
+    table: TableState,
+    status: String,
+    focus: Focus,
+    busy: bool,
+    /// set while a query is in flight: (`query_id`, cancel handle)
+    running: Option<(String, CancellationToken)>,
+    picker: Option<Picker>,
+}
+
+impl App {
+    fn sql(&self) -> String {
+        self.editor.lines.flatten(&Some('\n')).into_iter().collect()
+    }
+
+    fn catalog(&self) -> Option<&Catalog> {
+        self.catalogs.get(&self.active)
+    }
+
+    fn catalog_mut(&mut self) -> &mut Catalog {
+        self.catalogs.entry(self.active.clone()).or_default()
+    }
+}
+
+pub async fn run(reg: Registry, active: &str, db: Arc<Db>) -> Result<()> {
+    let profiles = reg.rows();
+    let reg = Arc::new(Mutex::new(reg));
+    let mut terminal = ratatui::init();
+    let (tx, mut rx) = mpsc::channel::<Msg>(32);
+
+    let mut app = App {
+        catalogs: HashMap::new(),
+        active: active.to_owned(),
+        profiles,
+        previous: None,
+        generation: Generation::FIRST,
+        access: db.access(),
+        db,
+        editor: EditorState::new(Lines::from("SELECT 1")),
+        events: EditorEventHandler::default(),
+        result: QueryResult::default(),
+        result_from: active.to_owned(),
+        widths: Vec::new(),
+        col_offset: 0,
+        table: TableState::default(),
+        status: "loading catalog…".into(),
+        focus: Focus::Catalog,
+        busy: true,
+        running: None,
+        picker: None,
+    };
+    app.catalog_mut().state.select(Some(0));
+
+    spawn_databases(&app.db, &tx, app.generation);
+
+    let mut term_events = EventStream::new();
+    let mut sweep = tokio::time::interval(SWEEP_EVERY);
+    loop {
+        terminal.draw(|f| draw::draw(f, &mut app))?;
+
+        // patterns here must be irrefutable: select! disables a branch whose
+        // pattern fails, so one resize event would kill input permanently
+        tokio::select! {
+            msg = rx.recv() => match msg {
+                Some(msg) => apply(&mut app, msg),
+                None => break, // all senders dropped
+            },
+            ev = term_events.next() => match ev {
+                Some(Ok(Event::Key(k))) => {
+                    if k.kind == KeyEventKind::Press {
+                        if keys::quits(&app, &k) { break; }
+                        keys::handle_key(&mut app, k, &reg, &tx);
+                    }
+                }
+                Some(Ok(_)) => {}        // resize, focus, mouse: redraw only
+                Some(Err(e)) => { app.status = format!("input error: {e}"); }
+                None => break,           // terminal closed
+            },
+            _ = sweep.tick() => sweep_idle(&reg, &tx),
+        }
+    }
+
+    ratatui::restore();
+
+    cancel_in_flight(&app.db, app.running.take()).await;
+    reg.lock().await.close_all().await;
+    Ok(())
+}
+
+/// Cancel and kill anything still running, bounded so shutdown cannot hang.
+/// Disconnecting is not cancelling: the server keeps executing without this.
+pub async fn cancel_in_flight(db: &Db, running: Option<(String, CancellationToken)>) {
+    let Some((id, tok)) = running else { return };
+    tok.cancel();
+    match tokio::time::timeout(SHUTDOWN_GRACE, db.kill(&id)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("adit: could not cancel {id} on exit: {e}"),
+        Err(_) => eprintln!("adit: cancel of {id} unconfirmed after {SHUTDOWN_GRACE:?}"),
+    }
+}
+
+fn apply(app: &mut App, msg: Msg) {
+    let (generation, work) = match msg {
+        Msg::Closed(names) => {
+            app.status = format!("closed idle: {}", names.join(", "));
+            return;
+        }
+        Msg::Work(g, work) => (g, work),
+    };
+    // a reply for a connection we have left
+    if generation != app.generation {
+        return;
+    }
+    match work {
+        Work::Query(r) => {
+            app.busy = false;
+            app.running = None;
+            match *r {
+                Ok(r) => {
+                    app.status = describe(&r);
+                    app.widths = draw::column_widths(&r);
+                    app.col_offset = 0;
+                    app.result = r;
+                    app.result_from = app.active.clone();
+                    app.table.select(Some(0));
+                }
+                Err(e) => app.status = e,
+            }
+        }
+        Work::Databases(names) => {
+            app.busy = app.running.is_some();
+            let n = names.len();
+            app.catalog_mut().set_databases(names);
+            app.status = format!("{n} databases");
+        }
+        Work::Tables(parent, names) => {
+            app.busy = app.running.is_some();
+            let cat = app.catalog_mut();
+            cat.tables.insert(parent.clone(), names.clone());
+            if let Some(i) = cat
+                .nodes
+                .iter()
+                .position(|n| matches!(n, catalog::Node::Database { name, .. } if *name == parent))
+            {
+                cat.expand_at(i, &parent, &names);
+            }
+            app.status = format!("{parent}: {} tables", names.len());
+        }
+        Work::Status(s) => {
+            app.busy = app.running.is_some();
+            app.status = s;
+        }
+        Work::Connected(name, db) => {
+            app.busy = false;
+            app.running = None;
+            app.previous = Some(std::mem::replace(&mut app.active, name));
+            app.access = db.access();
+            app.db = db;
+            // the grid belongs to the connection that produced it
+            app.result = QueryResult::default();
+            app.widths.clear();
+            app.col_offset = 0;
+            app.status = format!("switched to {}", app.active);
+            app.catalog_mut().state.select(Some(0));
+            if !app.catalog().is_some_and(|c| c.loaded) {
+                app.busy = true;
+            }
+        }
+        Work::SwitchFailed(name, why) => {
+            app.busy = false;
+            app.status = format!("could not switch to {name}: {why}");
+        }
+    }
+}
+
+fn describe(r: &QueryResult) -> String {
+    format!(
+        "{} rows × {} cols{}",
+        r.rows.len(),
+        r.columns.len(),
+        if let Some(why) = &r.cancel_error {
+            format!(" · cancel unconfirmed: {why}")
+        } else if r.cancelled {
+            " · cancelled".to_string()
+        } else if r.truncated {
+            " · truncated at cap".to_string()
+        } else {
+            String::new()
+        }
+    )
+}
+
+fn sweep_idle(reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
+    let (reg, tx) = (reg.clone(), tx.clone());
+    tokio::spawn(async move {
+        let closed = reg.lock().await.close_idle(IDLE_TIMEOUT).await;
+        if !closed.is_empty() {
+            let _ = tx.send(Msg::Closed(closed)).await;
+        }
+    });
+}
+
+fn spawn_databases(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, generation: Generation) {
+    let (db, tx) = (db.clone(), tx.clone());
+    tokio::spawn(async move {
+        let work = match db.databases().await {
+            Ok(v) => Work::Databases(v),
+            Err(e) => Work::Status(format!("catalog failed: {e}")),
+        };
+        let _ = tx.send(Msg::Work(generation, work)).await;
+    });
+}
+
+fn spawn_tables(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, name: String, generation: Generation) {
+    let (db, tx) = (db.clone(), tx.clone());
+    tokio::spawn(async move {
+        let work = match db.tables(&name).await {
+            Ok(v) => Work::Tables(name, v),
+            Err(e) => Work::Status(format!("{e}")),
+        };
+        let _ = tx.send(Msg::Work(generation, work)).await;
+    });
+}
+
+fn spawn_query(
+    db: &Arc<Db>,
+    tx: &mpsc::Sender<Msg>,
+    sql: String,
+    id: String,
+    cancel: CancellationToken,
+    generation: Generation,
+) {
+    let (db, tx) = (db.clone(), tx.clone());
+    tokio::spawn(async move {
+        let mut out = match db
+            .query_cancellable(&sql, &id, &cancel, QUERY_TIMEOUT)
+            .await
+        {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                cancel.cancel(); // a timeout leaves the server working
+                Err(format!("{e}"))
+            }
+        };
+        // stopping our read does not stop the server; kill it explicitly
+        if cancel.is_cancelled()
+            && let Err(e) = db.kill(&id).await
+        {
+            out = Err(format!(
+                "cancelled, but the server may still be running it: {e}"
+            ));
+        }
+        let _ = tx
+            .send(Msg::Work(generation, Work::Query(Box::new(out))))
+            .await;
+    });
+}
+
+fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
+    if let Some((_, tok)) = &app.running {
+        tok.cancel(); // supersede whatever is in flight
+    }
+    let id = new_query_id();
+    let cancel = CancellationToken::new();
+    app.running = Some((id.clone(), cancel.clone()));
+    app.busy = true;
+    app.status = "running… (esc cancels)".into();
+    spawn_query(&app.db, tx, sql, id, cancel, app.generation);
+}
+
+/// Move to another profile. The in-flight query is cancelled server-side
+/// first: leaving one running against a connection the user has navigated
+/// away from is the abandoned-query problem again.
+fn request_switch(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, name: String) {
+    app.picker = None;
+    if name == app.active {
+        app.status = format!("already on {name}");
+        return;
+    }
+
+    if let Some(running) = app.running.take() {
+        let db = app.db.clone();
+        tokio::spawn(async move { cancel_in_flight(&db, Some(running)).await });
+    }
+
+    // bumped before the task starts, so replies from the old connection are
+    // already stale by the time they arrive
+    app.generation = app.generation.next();
+    let generation = app.generation;
+    app.busy = true;
+    app.status = format!("opening {name}… (may prompt for a password)");
+
+    let (reg, tx) = (reg.clone(), tx.clone());
+    tokio::spawn(async move {
+        let mut guard = reg.lock().await;
+        let work = match guard.acquire(&name).await {
+            Ok(db) => {
+                guard.release_all_but(&name);
+                Work::Connected(name, db)
+            }
+            Err(e) => Work::SwitchFailed(name, format!("{e:#}")),
+        };
+        drop(guard);
+        let _ = tx.send(Msg::Work(generation, work)).await;
+    });
+}
+
+fn new_query_id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let n = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("adit-{n:x}")
+}
+
+#[cfg(test)]
+mod tests;

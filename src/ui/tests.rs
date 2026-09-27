@@ -1,0 +1,323 @@
+//! Tests that need a whole `App`. The narrower ones live next to their
+//! subject: tree shaping in `catalog`, selection in `picker`.
+
+use super::*;
+use crate::conn::ProfileRow;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use edtui::EditorMode;
+use ratatui::{Terminal, backend::TestBackend};
+
+/// One place to build an `App`, so adding a field does not mean finding every
+/// literal in the file — which is how a duplicate field got in here once.
+fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
+    let mut editor = EditorState::new(Lines::from("SELECT 1"));
+    editor.mode = mode;
+    let widths = draw::column_widths(&result);
+    App {
+        catalogs: HashMap::new(),
+        active: "ch-dev".into(),
+        profiles: vec![
+            ProfileRow {
+                name: "ch-dev".into(),
+                production: false,
+            },
+            ProfileRow {
+                name: "pg-prod".into(),
+                production: true,
+            },
+        ],
+        previous: None,
+        generation: Generation::FIRST,
+        db: test_db(),
+        access: Access::ReadOnly,
+        editor,
+        events: EditorEventHandler::default(),
+        result,
+        result_from: "ch-dev".into(),
+        widths,
+        col_offset: 0,
+        table: TableState::default(),
+        status: String::new(),
+        focus,
+        busy: false,
+        running: None,
+        picker: None,
+    }
+}
+
+fn app(focus: Focus, mode: EditorMode) -> App {
+    app_with(focus, mode, QueryResult::default())
+}
+
+/// A read-write `ClickHouse` client does no IO to build, so this never touches
+/// the network.
+fn test_db() -> Arc<Db> {
+    Arc::new(
+        futures::executor::block_on(Db::clickhouse("http://x", "u", "p", "", Access::ReadWrite))
+            .expect("building a ClickHouse client is offline"),
+    )
+}
+
+fn key(c: char, ctrl: bool) -> KeyEvent {
+    KeyEvent::new(
+        KeyCode::Char(c),
+        if ctrl {
+            KeyModifiers::CONTROL
+        } else {
+            KeyModifiers::NONE
+        },
+    )
+}
+
+#[test]
+fn focus_cycles_through_all_three_panes() {
+    let f = Focus::Catalog;
+    let f = keys::next_focus(f);
+    assert!(matches!(f, Focus::Editor));
+    let f = keys::next_focus(f);
+    assert!(matches!(f, Focus::Results));
+    assert!(matches!(keys::next_focus(f), Focus::Catalog));
+}
+
+/// Typing `q` in the query pane must not quit the application.
+#[test]
+fn q_does_not_quit_while_editing() {
+    assert!(!keys::quits(
+        &app(Focus::Editor, EditorMode::Insert),
+        &key('q', false)
+    ));
+    assert!(!keys::quits(
+        &app(Focus::Editor, EditorMode::Normal),
+        &key('q', false)
+    ));
+}
+
+#[test]
+fn q_quits_from_other_panes() {
+    assert!(keys::quits(
+        &app(Focus::Catalog, EditorMode::Normal),
+        &key('q', false)
+    ));
+    assert!(keys::quits(
+        &app(Focus::Results, EditorMode::Normal),
+        &key('q', false)
+    ));
+}
+
+/// `q` closes the picker rather than the application: an overlay that eats
+/// the key that would otherwise quit is the least surprising behaviour.
+#[test]
+fn q_does_not_quit_while_the_picker_is_open() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.picker = Some(Picker::open(&a.profiles, &a.active));
+    assert!(!keys::quits(&a, &key('q', false)));
+    // ctrl-c still does
+    assert!(keys::quits(&a, &key('c', true)));
+}
+
+/// Ctrl-C is the unconditional escape hatch, including mid-edit.
+#[test]
+fn ctrl_c_always_quits() {
+    for focus in [Focus::Catalog, Focus::Editor, Focus::Results] {
+        for mode in [EditorMode::Normal, EditorMode::Insert] {
+            assert!(keys::quits(&app(focus, mode), &key('c', true)));
+        }
+    }
+}
+
+#[test]
+fn sql_round_trips_through_the_editor_buffer() {
+    let a = app(Focus::Editor, EditorMode::Normal);
+    assert_eq!(a.sql(), "SELECT 1");
+}
+
+/// The reason generations exist. A catalog reply from the connection the user
+/// has left must not land in the connection they moved to.
+#[test]
+fn a_reply_from_the_previous_connection_is_dropped() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let stale = a.generation;
+    a.generation = a.generation.next();
+    a.active = "pg-dev".into();
+
+    apply(
+        &mut a,
+        Msg::Work(stale, Work::Databases(vec!["clickhouse_db".into()])),
+    );
+    assert!(
+        a.catalogs.get("pg-dev").is_none_or(|c| c.nodes.is_empty()),
+        "a reply from the old connection populated the new one's tree"
+    );
+
+    // the same reply at the current generation is accepted
+    let g = a.generation;
+    apply(&mut a, Msg::Work(g, Work::Databases(vec!["pg_db".into()])));
+    assert_eq!(a.catalogs["pg-dev"].nodes.len(), 1);
+}
+
+/// Each profile keeps its own tree, so switching back does not re-query and,
+/// more importantly, never shows the other engine's tables.
+#[test]
+fn catalogs_are_kept_per_profile() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let g = a.generation;
+    apply(
+        &mut a,
+        Msg::Work(g, Work::Databases(vec!["ch_only".into()])),
+    );
+    a.active = "pg-dev".into();
+    let g = a.generation;
+    apply(
+        &mut a,
+        Msg::Work(g, Work::Databases(vec!["pg_only".into()])),
+    );
+
+    assert_eq!(a.catalogs["ch-dev"].nodes.len(), 1);
+    assert_eq!(a.catalogs["pg-dev"].nodes.len(), 1);
+    let catalog::Node::Database { name, .. } = &a.catalogs["ch-dev"].nodes[0] else {
+        panic!("a database list must produce database nodes")
+    };
+    assert_eq!(name, "ch_only");
+}
+
+/// A grid belongs to the connection that produced it. Switching clears it
+/// rather than leaving the previous engine's rows under the new profile.
+#[test]
+fn switching_clears_the_result_grid() {
+    let result = QueryResult {
+        columns: vec![("c".into(), "String".into())],
+        rows: vec![vec!["v".into()]],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, result);
+    assert_eq!(a.result.rows.len(), 1);
+
+    a.generation = a.generation.next();
+    let g = a.generation;
+    apply(
+        &mut a,
+        Msg::Work(g, Work::Connected("pg-dev".into(), test_db())),
+    );
+
+    assert_eq!(a.active, "pg-dev");
+    assert_eq!(a.previous.as_deref(), Some("ch-dev"));
+    assert!(a.result.rows.is_empty(), "the old grid survived the switch");
+    assert!(a.widths.is_empty());
+}
+
+/// A catalog reply arriving mid-query used to clear `running`, after which
+/// `esc` reported "nothing running" while the query carried on server-side.
+#[test]
+fn a_catalog_reply_does_not_discard_the_cancel_handle() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.running = Some(("q1".into(), CancellationToken::new()));
+    a.busy = true;
+
+    let g = a.generation;
+    apply(
+        &mut a,
+        Msg::Work(g, Work::Tables("db".into(), vec!["t".into()])),
+    );
+    assert!(a.running.is_some(), "the cancel handle was thrown away");
+    assert!(
+        a.busy,
+        "the spinner stopped while a query was still running"
+    );
+
+    let g = a.generation;
+    apply(
+        &mut a,
+        Msg::Work(g, Work::Query(Box::new(Ok(QueryResult::default())))),
+    );
+    assert!(a.running.is_none());
+    assert!(!a.busy);
+}
+
+fn render(app: &mut App, w: u16, h: u16) -> String {
+    let mut t = Terminal::new(TestBackend::new(w, h)).expect("test backend");
+    t.draw(|f| draw::draw(f, app)).expect("draw");
+    let buf = t.backend().buffer().clone();
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Regression guard. A `Min` constraint per column made ratatui's layout
+/// solver superlinear: 30 columns took 808 ms per frame and 40 never
+/// returned, freezing the whole app inside a single `draw()`.
+#[test]
+fn wide_results_render_fast() {
+    use std::time::{Duration, Instant};
+    for cols in [10usize, 40, 120] {
+        let r = QueryResult {
+            columns: (0..cols)
+                .map(|i| (format!("col_{i}"), "String".into()))
+                .collect(),
+            rows: (0..200)
+                .map(|row| (0..cols).map(|c| format!("v{row}_{c}")).collect())
+                .collect(),
+            ..Default::default()
+        };
+        let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+        let t0 = Instant::now();
+        let _ = render(&mut a, 160, 40);
+        let took = t0.elapsed();
+        assert!(
+            took < Duration::from_millis(150),
+            "{cols} columns took {took:?}; layout has regressed"
+        );
+    }
+}
+
+#[test]
+fn wide_chars_are_clipped_to_the_column() {
+    // column is 6 cells; 日本語日本語 is 6 chars = 12 cells
+    let r = QueryResult {
+        columns: vec![("c".into(), String::new())],
+        rows: vec![vec!["日本語日本語".into()]],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    a.widths = vec![6];
+    let out = render(&mut a, 60, 20);
+    let line = out.lines().find(|l| l.contains('日')).unwrap_or("");
+    let cjk = line
+        .chars()
+        .filter(|c| *c == '日' || *c == '本' || *c == '語')
+        .count();
+    assert!(cjk <= 3, "wrote {cjk} wide glyphs into a 6-cell column");
+}
+
+#[test]
+fn long_ascii_is_clipped_to_the_column() {
+    let r = QueryResult {
+        columns: vec![("c".into(), String::new())],
+        rows: vec![vec!["x".repeat(500)]],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    a.widths = vec![10];
+    let out = render(&mut a, 60, 20);
+    let worst = out.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+    assert!(
+        worst <= 60,
+        "a line ran to {worst} cells in a 60-cell terminal"
+    );
+}
+
+/// A production profile has to be impossible to miss, in the picker and in
+/// the status bar.
+#[test]
+fn production_is_marked_in_both_places() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.active = "pg-prod".into();
+    assert!(render(&mut a, 100, 24).contains("PROD"));
+
+    a.picker = Some(Picker::open(&a.profiles, &a.active));
+    assert!(render(&mut a, 100, 24).contains("PROD"));
+}

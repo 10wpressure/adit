@@ -36,6 +36,10 @@ impl MySqlDb {
         self.access
     }
 
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
     /// `@@transaction_read_only` reports the session value, which is the one
     /// that refuses DDL; the transaction's own access mode is not readable
     /// this way, so do not be tempted to check it inside the transaction.

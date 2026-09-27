@@ -57,6 +57,11 @@ description = "Verify a read-only profile cannot write (dev fixtures only)"
 depends = ["up"]
 run = "cargo run -- --readonly-check"
 
+[tasks."switch-check"]
+description = "Verify the connection registry: reuse, idle close, reopen"
+depends = ["up"]
+run = "cargo run -- --switch-check"
+
 [tasks.seed]
 description = "Fill the dev databases with deterministic fake data"
 depends = ["up"]
@@ -89,6 +94,7 @@ run = [
   "cargo run --bin adit -- --dump",
   "cargo run --bin adit -- --cancel-check",
   "cargo run --bin adit -- --readonly-check",
+  "cargo run --bin adit -- --switch-check",
 ]
 
 [tasks.check]

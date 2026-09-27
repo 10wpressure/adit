@@ -59,6 +59,11 @@ pub struct Profile {
     /// confirm one.
     #[serde(default)]
     pub read_only: bool,
+    /// Mark this profile as production in the UI. Left unset, it is inferred
+    /// from the profile name, because the profile most likely to be
+    /// unmarked is the one somebody added in a hurry.
+    #[serde(default)]
+    pub production: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -126,6 +131,18 @@ impl Config {
 }
 
 impl Profile {
+    /// Whether to shout about this profile. The name heuristic is deliberately
+    /// broad: a false positive costs a red label, a false negative costs a
+    /// write to production.
+    pub fn is_production(&self, name: &str) -> bool {
+        self.production.unwrap_or_else(|| {
+            let haystack = format!("{name} {}", self.url).to_ascii_lowercase();
+            ["prod", "live", "master"]
+                .iter()
+                .any(|needle| haystack.contains(needle))
+        })
+    }
+
     /// Resolve the credential. Called when connecting, never when loading.
     pub fn resolve_password(&self) -> Result<Secret> {
         if let Some(var) = &self.password_env {
@@ -267,6 +284,7 @@ password_env = "ADIT_TEST_PW"
             password_command: Some("printf 'hunter2\\n'".into()),
             password_env: None,
             read_only: false,
+            production: None,
         };
         assert_eq!(p.resolve_password().unwrap().expose(), "hunter2");
     }
@@ -281,6 +299,7 @@ password_env = "ADIT_TEST_PW"
             password_command: Some("true".into()),
             password_env: None,
             read_only: false,
+            production: None,
         };
         assert!(p.resolve_password().is_err());
     }

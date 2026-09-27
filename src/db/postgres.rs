@@ -33,6 +33,10 @@ impl PgDb {
         self.access
     }
 
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
     /// Runs through the same guarded path the user's SQL takes, so it proves
     /// the guard rather than reading a setting on some other connection.
     pub async fn verify_read_only(&self) -> Result<()> {
