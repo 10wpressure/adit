@@ -20,6 +20,44 @@ use unicode_width::UnicodeWidthStr;
 const MIN_COL: u16 = 4;
 const MAX_COL: u16 = 40;
 
+/// Make a cell safe to put on a terminal.
+///
+/// A control character written straight through moves the terminal's cursor
+/// somewhere ratatui does not know about: a literal TAB jumps to the next tab
+/// stop, so everything after it on that line lands in the wrong cells. Since
+/// the diff only re-sends cells ratatui thinks have changed, the damage then
+/// survives every later frame until something forces a full repaint — which
+/// is why it looked like leftover glyphs that a resize cleaned up.
+///
+/// Escapes rather than the Control Pictures block: `␉` is one more glyph a
+/// font may not have, and the point here is to stop guessing what the
+/// terminal will do with a character. The stored value is untouched, so a
+/// copy still yields the exact cell.
+pub fn display(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.chars().any(needs_escaping) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if needs_escaping(c) => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn needs_escaping(c: char) -> bool {
+    // C0, DEL and C1. Everything else is the terminal's business.
+    c.is_control() || ('\u{80}'..='\u{9f}').contains(&c)
+}
+
 pub fn column_widths(r: &QueryResult) -> Vec<u16> {
     r.columns
         .iter()
@@ -27,12 +65,13 @@ pub fn column_widths(r: &QueryResult) -> Vec<u16> {
         .map(|(i, (name, ty))| {
             // display width, not char count: emoji and CJK take two cells,
             // and undercounting leaves stale glyphs behind on redraw
-            let header = name.width() + ty.width() + 1;
+            let header = display(name).width() + display(ty).width() + 1;
             let widest = r
                 .rows
                 .iter()
                 .filter_map(|row| row.get(i))
-                .map(|c| c.width())
+                // the escaped form is what gets drawn, so it is what has to fit
+                .map(|c| display(c).width())
                 .max()
                 .unwrap_or(0);
             // bounded by MAX_COL immediately below, so the cast cannot lose
@@ -120,11 +159,15 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
         .nodes
         .iter()
         .map(|n| match n {
+            // a table name is server-supplied text like any other
             Node::Database { name, expanded } => ListItem::new(Line::from(format!(
-                "{} {name}",
-                if *expanded { "▾" } else { "▸" }
+                "{} {}",
+                if *expanded { "▾" } else { "▸" },
+                display(name)
             ))),
-            Node::Table { name, .. } => ListItem::new(Line::from(format!("   {name}")).dim()),
+            Node::Table { name, .. } => {
+                ListItem::new(Line::from(format!("   {}", display(name))).dim())
+            }
         })
         .collect();
     f.render_stateful_widget(
@@ -173,8 +216,8 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
             .iter()
             .map(|(n, t)| {
                 Cell::from(Line::from(vec![
-                    Span::from(n.clone()).bold(),
-                    Span::from(format!(" {t}")).dim(),
+                    Span::from(display(n).into_owned()).bold(),
+                    Span::from(format!(" {}", display(t))).dim(),
                 ]))
             })
             .collect::<Vec<_>>(),
@@ -188,7 +231,7 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
                 r.get(lo..hi.min(r.len()))
                     .unwrap_or(&[])
                     .iter()
-                    .map(|c| Cell::from(c.clone()))
+                    .map(|c| Cell::from(display(c).into_owned()))
                     .collect::<Vec<_>>(),
             )
         })

@@ -447,56 +447,6 @@ fn q_does_not_quit_while_a_question_is_pending() {
     assert!(render(&mut a, 100, 24).contains("PRODUCTION"));
 }
 
-#[test]
-fn scratch_two_frames() {
-    use ratatui::{Terminal, backend::TestBackend};
-    let torture = QueryResult {
-        columns: vec![("name".into(), "String".into()), ("v".into(), "Int".into())],
-        rows: vec![
-            vec!["alpha".into(), "1".into()],
-            vec!["beta🙂🧪🚀".into(), "2".into()],
-        ],
-        ..Default::default()
-    };
-    let plain = QueryResult {
-        columns: vec![("name".into(), "String".into()), ("v".into(), "Int".into())],
-        rows: vec![
-            vec!["alpha".into(), "1".into()],
-            vec!["beta".into(), "2".into()],
-        ],
-        ..Default::default()
-    };
-
-    let mut t = Terminal::new(TestBackend::new(70, 16)).expect("backend");
-    let mut a = app_with(Focus::Results, EditorMode::Normal, torture);
-    t.draw(|f| draw::draw(f, &mut a)).expect("frame 1");
-
-    // second result, same terminal: this is the sequence that leaves glyphs
-    let widths = draw::column_widths(&plain);
-    a.result = plain;
-    a.widths = widths;
-    t.draw(|f| draw::draw(f, &mut a)).expect("frame 2");
-
-    let buf = t.backend().buffer().clone();
-    for y in 0..buf.area.height {
-        let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
-        if line.contains("beta") || line.contains('🙂') || line.contains('🧪') {
-            println!("y={y}: {line:?}");
-            for x in 0..buf.area.width {
-                let s = buf[(x, y)].symbol();
-                if !s.chars().all(|c| c.is_ascii_graphic() || c == ' ') || s.is_empty() {
-                    println!(
-                        "   x={x} symbol={s:?} codepoints={:?}",
-                        s.chars()
-                            .map(|c| format!("U+{:04X}", c as u32))
-                            .collect::<Vec<_>>()
-                    );
-                }
-            }
-        }
-    }
-}
-
 /// The regression that shipped in the first version of profile switching:
 /// `Connected` set `busy` but never started the fetch, so every profile
 /// after the first showed an empty tree for ever. Asserting the flag is not
@@ -553,4 +503,61 @@ async fn switching_back_reuses_a_loaded_catalog() {
 
     assert!(!a.busy, "a loaded catalog was fetched again");
     assert_eq!(a.catalogs["ch-dev"].nodes.len(), 1);
+}
+
+/// The bug behind the leftover glyphs. A raw TAB moves the terminal's cursor
+/// to the next tab stop, so the rest of the line lands in cells ratatui does
+/// not know it wrote; the diff never corrects them, and the mess survives
+/// until a resize forces a full repaint. No control character may reach the
+/// buffer.
+#[test]
+fn control_characters_never_reach_the_terminal() {
+    let hostile = QueryResult {
+        columns: vec![("na\tme".into(), "String".into())],
+        rows: vec![
+            vec!["line1\nline2\tline3".into()],
+            vec!["esc\x1b[31mred".into()],
+            vec!["cr\rback".into()],
+            vec!["nul\0byte".into()],
+        ],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, hostile);
+    let out = render(&mut a, 90, 20);
+    for (i, c) in out.chars().enumerate() {
+        assert!(
+            !c.is_control() || c == '\n',
+            "control U+{:04X} reached the buffer at {i}",
+            c as u32
+        );
+    }
+    assert!(out.contains(r"\t"), "the tab was dropped rather than shown");
+    assert!(
+        out.contains(r"\n"),
+        "the newline was dropped rather than shown"
+    );
+    assert!(
+        out.contains(r"\u{1b}"),
+        "the escape was dropped rather than shown"
+    );
+}
+
+/// Widths are measured on what is drawn, or an escaped cell overflows its
+/// column and the same desync happens a different way.
+#[test]
+fn widths_measure_the_escaped_form() {
+    let r = QueryResult {
+        columns: vec![("c".into(), String::new())],
+        rows: vec![vec!["a\tb".into()]],
+        ..Default::default()
+    };
+    // "a\tb" is 3 chars raw but renders as 4
+    assert!(draw::column_widths(&r)[0] >= 4);
+}
+
+#[test]
+fn ordinary_text_is_untouched_and_not_reallocated() {
+    let s = "Ünïcödé — 日本語 — عربى 🙂";
+    assert!(matches!(draw::display(s), std::borrow::Cow::Borrowed(_)));
+    assert_eq!(draw::display(s), s);
 }
