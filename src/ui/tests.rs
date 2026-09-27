@@ -59,6 +59,13 @@ fn test_db() -> Arc<Db> {
     )
 }
 
+/// `apply` with a channel nothing reads: these tests assert state, and a
+/// dropped receiver only makes the spawned sends no-ops.
+fn apply_t(app: &mut App, msg: Msg) {
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+    apply(app, msg, &tx);
+}
+
 fn key(c: char, ctrl: bool) -> KeyEvent {
     KeyEvent::new(
         KeyCode::Char(c),
@@ -141,7 +148,7 @@ fn a_reply_from_the_previous_connection_is_dropped() {
     a.generation = a.generation.next();
     a.active = "pg-dev".into();
 
-    apply(
+    apply_t(
         &mut a,
         Msg::Work(stale, Work::Databases(vec!["clickhouse_db".into()])),
     );
@@ -152,7 +159,7 @@ fn a_reply_from_the_previous_connection_is_dropped() {
 
     // the same reply at the current generation is accepted
     let g = a.generation;
-    apply(&mut a, Msg::Work(g, Work::Databases(vec!["pg_db".into()])));
+    apply_t(&mut a, Msg::Work(g, Work::Databases(vec!["pg_db".into()])));
     assert_eq!(a.catalogs["pg-dev"].nodes.len(), 1);
 }
 
@@ -162,13 +169,13 @@ fn a_reply_from_the_previous_connection_is_dropped() {
 fn catalogs_are_kept_per_profile() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
     let g = a.generation;
-    apply(
+    apply_t(
         &mut a,
         Msg::Work(g, Work::Databases(vec!["ch_only".into()])),
     );
     a.active = "pg-dev".into();
     let g = a.generation;
-    apply(
+    apply_t(
         &mut a,
         Msg::Work(g, Work::Databases(vec!["pg_only".into()])),
     );
@@ -183,8 +190,8 @@ fn catalogs_are_kept_per_profile() {
 
 /// A grid belongs to the connection that produced it. Switching clears it
 /// rather than leaving the previous engine's rows under the new profile.
-#[test]
-fn switching_clears_the_result_grid() {
+#[tokio::test]
+async fn switching_clears_the_result_grid() {
     let result = QueryResult {
         columns: vec![("c".into(), "String".into())],
         rows: vec![vec!["v".into()]],
@@ -195,7 +202,7 @@ fn switching_clears_the_result_grid() {
 
     a.generation = a.generation.next();
     let g = a.generation;
-    apply(
+    apply_t(
         &mut a,
         Msg::Work(g, Work::Connected("pg-dev".into(), test_db())),
     );
@@ -215,7 +222,7 @@ fn a_catalog_reply_does_not_discard_the_cancel_handle() {
     a.busy = true;
 
     let g = a.generation;
-    apply(
+    apply_t(
         &mut a,
         Msg::Work(g, Work::Tables("db".into(), vec!["t".into()])),
     );
@@ -226,7 +233,7 @@ fn a_catalog_reply_does_not_discard_the_cancel_handle() {
     );
 
     let g = a.generation;
-    apply(
+    apply_t(
         &mut a,
         Msg::Work(g, Work::Query(Box::new(Ok(QueryResult::default())))),
     );
@@ -357,7 +364,7 @@ fn a_failed_swap_leaves_the_old_level_showing() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
     a.access = Access::ReadWrite;
     let g = a.generation;
-    apply(
+    apply_t(
         &mut a,
         Msg::Work(
             g,
@@ -372,8 +379,8 @@ fn a_failed_swap_leaves_the_old_level_showing() {
     assert!(a.status.contains("still read-write"), "{}", a.status);
 }
 
-#[test]
-fn a_successful_swap_changes_the_level_and_clears_the_grid() {
+#[tokio::test]
+async fn a_successful_swap_changes_the_level_and_clears_the_grid() {
     let result = QueryResult {
         columns: vec![("c".into(), "String".into())],
         rows: vec![vec!["v".into()]],
@@ -382,7 +389,7 @@ fn a_successful_swap_changes_the_level_and_clears_the_grid() {
     let mut a = app_with(Focus::Results, EditorMode::Normal, result);
     a.access = Access::ReadWrite;
     let g = a.generation;
-    apply(
+    apply_t(
         &mut a,
         Msg::Work(g, Work::Reopened(Access::ReadOnly, test_db())),
     );
@@ -438,4 +445,112 @@ fn q_does_not_quit_while_a_question_is_pending() {
     assert!(!keys::quits(&a, &key('q', false)));
     assert!(keys::quits(&a, &key('c', true)));
     assert!(render(&mut a, 100, 24).contains("PRODUCTION"));
+}
+
+#[test]
+fn scratch_two_frames() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let torture = QueryResult {
+        columns: vec![("name".into(), "String".into()), ("v".into(), "Int".into())],
+        rows: vec![
+            vec!["alpha".into(), "1".into()],
+            vec!["beta🙂🧪🚀".into(), "2".into()],
+        ],
+        ..Default::default()
+    };
+    let plain = QueryResult {
+        columns: vec![("name".into(), "String".into()), ("v".into(), "Int".into())],
+        rows: vec![
+            vec!["alpha".into(), "1".into()],
+            vec!["beta".into(), "2".into()],
+        ],
+        ..Default::default()
+    };
+
+    let mut t = Terminal::new(TestBackend::new(70, 16)).expect("backend");
+    let mut a = app_with(Focus::Results, EditorMode::Normal, torture);
+    t.draw(|f| draw::draw(f, &mut a)).expect("frame 1");
+
+    // second result, same terminal: this is the sequence that leaves glyphs
+    let widths = draw::column_widths(&plain);
+    a.result = plain;
+    a.widths = widths;
+    t.draw(|f| draw::draw(f, &mut a)).expect("frame 2");
+
+    let buf = t.backend().buffer().clone();
+    for y in 0..buf.area.height {
+        let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+        if line.contains("beta") || line.contains('🙂') || line.contains('🧪') {
+            println!("y={y}: {line:?}");
+            for x in 0..buf.area.width {
+                let s = buf[(x, y)].symbol();
+                if !s.chars().all(|c| c.is_ascii_graphic() || c == ' ') || s.is_empty() {
+                    println!(
+                        "   x={x} symbol={s:?} codepoints={:?}",
+                        s.chars()
+                            .map(|c| format!("U+{:04X}", c as u32))
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The regression that shipped in the first version of profile switching:
+/// `Connected` set `busy` but never started the fetch, so every profile
+/// after the first showed an empty tree for ever. Asserting the flag is not
+/// enough — the proof is that a request actually goes out.
+#[tokio::test]
+async fn switching_starts_the_new_catalog_load() {
+    let (tx, mut rx) = mpsc::channel::<Msg>(8);
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.generation = a.generation.next();
+    let g = a.generation;
+
+    apply(
+        &mut a,
+        Msg::Work(g, Work::Connected("pg-dev".into(), test_db())),
+        &tx,
+    );
+    assert!(a.busy, "nothing is loading");
+
+    // the spawned fetch runs against an unroutable host and reports back;
+    // receiving anything at all is the evidence it was started
+    let got = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("no catalog request was ever made")
+        .expect("channel closed");
+    match got {
+        Msg::Work(at, Work::Databases(_) | Work::Status(_)) => assert_eq!(at, g),
+        _ => panic!("unexpected reply to the catalog request"),
+    }
+}
+
+/// Switching back must not re-query a tree that is already on screen.
+#[tokio::test]
+async fn switching_back_reuses_a_loaded_catalog() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let g = a.generation;
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Databases(vec!["ch_only".into()])),
+    );
+    assert!(a.catalogs["ch-dev"].loaded);
+
+    a.generation = a.generation.next();
+    let g = a.generation;
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Connected("pg-dev".into(), test_db())),
+    );
+    a.generation = a.generation.next();
+    let g = a.generation;
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Connected("ch-dev".into(), test_db())),
+    );
+
+    assert!(!a.busy, "a loaded catalog was fetched again");
+    assert_eq!(a.catalogs["ch-dev"].nodes.len(), 1);
 }

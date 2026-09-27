@@ -151,7 +151,7 @@ pub async fn run(reg: Registry, active: &str, db: Arc<Db>) -> Result<()> {
         // pattern fails, so one resize event would kill input permanently
         tokio::select! {
             msg = rx.recv() => match msg {
-                Some(msg) => apply(&mut app, msg),
+                Some(msg) => apply(&mut app, msg, &tx),
                 None => break, // all senders dropped
             },
             ev = term_events.next() => match ev {
@@ -188,7 +188,10 @@ pub async fn cancel_in_flight(db: &Db, running: Option<(String, CancellationToke
     }
 }
 
-fn apply(app: &mut App, msg: Msg) {
+/// `tx` is here because a switch has to schedule the new connection's
+/// catalog load. Without it this set `busy` and waited for a fetch nobody
+/// had started, so every profile after the first showed an empty tree.
+fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
     let (generation, work) = match msg {
         Msg::Closed(names) => {
             app.status = format!("closed idle: {}", names.join(", "));
@@ -251,9 +254,7 @@ fn apply(app: &mut App, msg: Msg) {
             app.col_offset = 0;
             app.status = format!("switched to {}", app.active);
             app.catalog_mut().state.select(Some(0));
-            if !app.catalog().is_some_and(|c| c.loaded) {
-                app.busy = true;
-            }
+            load_catalog_if_needed(app, tx);
         }
         Work::SwitchFailed(name, why) => {
             app.busy = false;
@@ -268,6 +269,8 @@ fn apply(app: &mut App, msg: Msg) {
             app.widths.clear();
             app.col_offset = 0;
             app.status = format!("{} is now {}", app.active, verbose(access));
+            // the swap replaced the connection the first fetch was made on
+            load_catalog_if_needed(app, tx);
         }
         Work::ReopenFailed(access, why) => {
             app.busy = false;
@@ -280,6 +283,17 @@ fn apply(app: &mut App, msg: Msg) {
             );
         }
     }
+}
+
+/// Fetch the active profile's databases unless they are already on screen.
+/// Switching back to a profile must not re-query what is already there.
+fn load_catalog_if_needed(app: &mut App, tx: &mpsc::Sender<Msg>) {
+    if app.catalog().is_some_and(|c| c.loaded) {
+        return;
+    }
+    app.busy = true;
+    app.status = format!("{} · loading catalog…", app.active);
+    spawn_databases(&app.db, tx, app.generation);
 }
 
 fn describe(r: &QueryResult) -> String {
