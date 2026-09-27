@@ -321,3 +321,31 @@ fn production_is_marked_in_both_places() {
     a.picker = Some(Picker::open(&a.profiles, &a.active));
     assert!(render(&mut a, 100, 24).contains("PROD"));
 }
+
+/// With one profile there is nothing to switch to, and the reason is almost
+/// always that there is no config file. The picker says where to put one
+/// rather than leaving a one-item list to explain itself.
+#[test]
+fn a_lone_profile_points_at_the_config_file() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.active = "dev".into();
+    a.profiles = vec![ProfileRow {
+        name: "dev".into(),
+        production: false,
+    }];
+    a.picker = Some(Picker::open(&a.profiles, &a.active));
+    let out = render(&mut a, 120, 30);
+    assert!(out.contains("no other profiles"), "no hint in:\n{out}");
+    assert!(
+        out.contains("config.toml"),
+        "the hint does not name the file"
+    );
+}
+
+/// With several, the hint would be noise.
+#[test]
+fn several_profiles_get_no_hint() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.picker = Some(Picker::open(&a.profiles, &a.active));
+    assert!(!render(&mut a, 120, 30).contains("no other profiles"));
+}

@@ -1,0 +1,40 @@
+# adit profiles. Copy to ~/.config/adit/config.toml.
+#
+# This file holds references to credentials, never credential values.
+# Passwords come from `password_command` (stdout) or `password_env`.
+#
+# The three below are the throwaway `mise run up` stack; their password is
+# literally "adit" and is already in dev/compose.yaml, so `printf` is fine
+# here and nowhere else.
+
+default_profile = "ch-dev"
+
+[profiles.ch-dev]
+backend = "clickhouse"
+url = "http://127.0.0.1:18123"
+user = "adit"
+database = "adit_dev"
+password_command = "printf adit"
+
+[profiles.pg-dev]
+backend = "postgres"
+url = "postgres://adit:adit@127.0.0.1:15432/adit_dev"
+
+[profiles.my-dev]
+backend = "mysql"
+# these servers require TLS but present a self-signed certificate that
+# Rust's TLS stack rejects, so: encrypt, do not verify
+url = "mysql://adit:adit@127.0.0.1:13306/adit_dev?ssl-mode=REQUIRED"
+
+# A real profile looks like this. read_only makes adit establish a
+# server-side guard and refuse to connect if the server will not confirm it;
+# production only changes how loudly the UI says so.
+#
+# [profiles.ch-prod]
+# backend = "clickhouse"
+# url = "https://clickhouse.example.internal:8443"
+# user = "reader"
+# database = "analytics"
+# password_command = "gopass show -o db/analytics-prod"
+# read_only = true
+# production = true

@@ -3,6 +3,7 @@
 //! never completed a single frame.
 
 use super::App;
+use crate::config::Config;
 use crate::db::{Access, QueryResult};
 use crate::ui::catalog::Node;
 use crate::ui::keys::Focus;
@@ -239,14 +240,26 @@ fn draw_picker(f: &mut Frame, app: &mut App) {
         return;
     };
     let rows = &picker.rows;
+    // with one profile there is nothing to switch to, and the reason is
+    // almost always that there is no config file yet — say so here rather
+    // than leaving a one-item list to explain itself
+    let hint = (rows.len() <= 1).then(|| {
+        format!(
+            "no other profiles — add them in {}",
+            Config::path().display()
+        )
+    });
     let width = rows
         .iter()
         .map(|r| r.name.width() + 12)
+        .chain(hint.iter().map(|h| h.width() + 4))
         .max()
         .unwrap_or(30)
-        .clamp(30, 60);
+        .clamp(30, 90);
     #[allow(clippy::cast_possible_truncation)]
-    let area = centred(f.area(), width as u16, rows.len() as u16 + 2);
+    let height = rows.len() as u16 + 2 + u16::from(hint.is_some());
+    #[allow(clippy::cast_possible_truncation)]
+    let area = centred(f.area(), width as u16, height);
 
     let items: Vec<ListItem> = rows
         .iter()
@@ -263,6 +276,25 @@ fn draw_picker(f: &mut Frame, app: &mut App) {
         .collect();
 
     f.render_widget(Clear, area);
+    if let Some(hint) = hint {
+        let [list, note] =
+            Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
+        f.render_widget(
+            Paragraph::new(Line::from(hint).dim()),
+            note.inner(ratatui::layout::Margin::new(1, 0)),
+        );
+        render_profiles(f, items, list, &mut picker.state);
+        return;
+    }
+    render_profiles(f, items, area, &mut picker.state);
+}
+
+fn render_profiles(
+    f: &mut Frame,
+    items: Vec<ListItem>,
+    area: Rect,
+    state: &mut ratatui::widgets::ListState,
+) {
     f.render_stateful_widget(
         List::new(items)
             .block(
@@ -273,7 +305,7 @@ fn draw_picker(f: &mut Frame, app: &mut App) {
             )
             .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
         area,
-        &mut picker.state,
+        state,
     );
 }
 
