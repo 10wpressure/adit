@@ -1,7 +1,10 @@
 //! Key handling. The picker, when open, takes every key before the panes do.
 
-use super::{App, Msg, request_switch, spawn_databases, spawn_tables, start_query};
+use super::{
+    App, Msg, answer, request_access, request_switch, spawn_databases, spawn_tables, start_query,
+};
 use crate::conn::Registry;
+use crate::db::Access;
 use crate::ui::catalog::Node;
 use crate::ui::picker::Picker;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -30,12 +33,25 @@ pub fn quits(app: &App, k: &KeyEvent) -> bool {
     }
     // the picker owns `q` while it is open, and `q` must not quit while typing
     let typing = app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal;
-    app.picker.is_none() && !typing && k.code == KeyCode::Char('q') && app.focus != Focus::Editor
+    app.picker.is_none()
+        && app.confirm.is_none()
+        && !typing
+        && k.code == KeyCode::Char('q')
+        && app.focus != Focus::Editor
 }
 
 pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
 
+    // a pending question owns the keyboard until it is answered
+    if app.confirm.is_some() {
+        match k.code {
+            KeyCode::Char('y' | 'Y') => answer(app, reg, tx, true),
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => answer(app, reg, tx, false),
+            _ => {}
+        }
+        return;
+    }
     if app.picker.is_some() {
         picker_key(app, k, reg, tx);
         return;
@@ -44,6 +60,15 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
     // ^P and ^B work from anywhere, in any mode, like ^E
     if ctrl && matches!(k.code, KeyCode::Char('p')) {
         app.picker = Some(Picker::open(&app.profiles, &app.active));
+        return;
+    }
+    // ^R swaps the connection for one at the other access level
+    if ctrl && matches!(k.code, KeyCode::Char('r')) {
+        let other = match app.access {
+            Access::ReadOnly => Access::ReadWrite,
+            Access::ReadWrite => Access::ReadOnly,
+        };
+        request_access(app, reg, tx, other);
         return;
     }
     if ctrl && matches!(k.code, KeyCode::Char('b')) {

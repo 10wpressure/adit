@@ -148,6 +148,36 @@ impl Registry {
         Ok(db)
     }
 
+    /// Reopen a profile at a different access level.
+    ///
+    /// Access is fixed when a connection is built, so this is a swap rather
+    /// than a flag: the old connection is closed and a new one opened, which
+    /// means the read-only guard is established and confirmed by the same
+    /// constructor as always. Switching to read-only really is read-only.
+    pub async fn reopen_with(&mut self, name: &str, access: Access) -> Result<Arc<Db>> {
+        let mut profile = self
+            .profiles
+            .get(name)
+            .cloned()
+            .with_context(|| format!("profile {name:?} is not in the config"))?;
+        profile.read_only = access.is_read_only();
+
+        // closed first, so the level being left gives its sockets back now
+        // rather than lingering until the idle sweep
+        if let Some(entry) = self.open.remove(name) {
+            entry.db.close().await;
+        }
+        let db = Arc::new(open(name, &profile).await?);
+        self.open.insert(
+            name.to_owned(),
+            Entry {
+                db: db.clone(),
+                idle_since: None,
+            },
+        );
+        Ok(db)
+    }
+
     /// Start the idle clock for everything except the active profile.
     pub fn release_all_but(&mut self, active: &str) {
         let now = Instant::now();

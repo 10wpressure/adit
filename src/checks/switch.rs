@@ -10,15 +10,10 @@
 //! the check never touches a real database. They go through the same
 //! `Registry::acquire` the TUI uses, `password_command` included.
 
-use adit::config::{Backend, Config, Profile};
 use adit::conn::Registry;
 use anyhow::Result;
 use std::sync::Arc;
 use std::time::Duration;
-
-const CH: &str = "http://127.0.0.1:18123";
-const PG: &str = "postgres://adit:adit@127.0.0.1:15432/adit_dev";
-const MY: &str = "mysql://adit:adit@127.0.0.1:13306/adit_dev?ssl-mode=REQUIRED";
 
 /// What each profile must look like if it really is the engine it claims.
 ///
@@ -60,34 +55,9 @@ const ENGINES: [Engine; 3] = [
     },
 ];
 
-fn profile(backend: Backend, url: &str) -> Profile {
-    Profile {
-        backend,
-        url: url.into(),
-        user: "adit".into(),
-        database: "adit_dev".into(),
-        // a real command, so the blocking-thread resolution path is exercised
-        password_command: Some("printf adit".into()),
-        password_env: None,
-        read_only: false,
-        production: None,
-    }
-}
-
-fn config() -> Config {
-    let mut cfg = Config::default();
-    cfg.profiles
-        .insert("ch-dev".into(), profile(Backend::ClickHouse, CH));
-    cfg.profiles
-        .insert("pg-dev".into(), profile(Backend::Postgres, PG));
-    cfg.profiles
-        .insert("my-dev".into(), profile(Backend::MySql, MY));
-    cfg
-}
-
 pub async fn switch_check() -> Result<()> {
     println!("switch check (dev fixtures only)\n");
-    let mut reg = Registry::new(config());
+    let mut reg = Registry::new(super::dev_config());
 
     let mut live = Vec::new();
     for e in &ENGINES {

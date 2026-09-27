@@ -6,3 +6,36 @@
 pub mod cancel;
 pub mod read_only;
 pub mod switch;
+
+use adit::config::{Backend, Config, Profile};
+
+pub const CH_URL: &str = "http://127.0.0.1:18123";
+pub const PG_URL: &str = "postgres://adit:adit@127.0.0.1:15432/adit_dev";
+pub const MY_URL: &str = "mysql://adit:adit@127.0.0.1:13306/adit_dev?ssl-mode=REQUIRED";
+
+fn profile(backend: Backend, url: &str) -> Profile {
+    Profile {
+        backend,
+        url: url.into(),
+        user: "adit".into(),
+        database: "adit_dev".into(),
+        // a real command, so the blocking-thread resolution path is exercised
+        password_command: Some("printf adit".into()),
+        password_env: None,
+        read_only: false,
+        production: None,
+    }
+}
+
+/// The `dev/compose.yaml` stack as profiles, built here rather than read from
+/// the user's config so a check can never reach a real database.
+pub fn dev_config() -> Config {
+    let mut cfg = Config::default();
+    cfg.profiles
+        .insert("ch-dev".into(), profile(Backend::ClickHouse, CH_URL));
+    cfg.profiles
+        .insert("pg-dev".into(), profile(Backend::Postgres, PG_URL));
+    cfg.profiles
+        .insert("my-dev".into(), profile(Backend::MySql, MY_URL));
+    cfg
+}

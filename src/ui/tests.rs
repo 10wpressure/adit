@@ -42,6 +42,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         busy: false,
         running: None,
         picker: None,
+        confirm: None,
     }
 }
 
@@ -348,4 +349,93 @@ fn several_profiles_get_no_hint() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
     a.picker = Some(Picker::open(&a.profiles, &a.active));
     assert!(!render(&mut a, 120, 30).contains("no other profiles"));
+}
+
+/// A swap is a new connection, so the badge only changes when one arrived.
+#[test]
+fn a_failed_swap_leaves_the_old_level_showing() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.access = Access::ReadWrite;
+    let g = a.generation;
+    apply(
+        &mut a,
+        Msg::Work(
+            g,
+            Work::ReopenFailed(Access::ReadOnly, "server said readonly=0".into()),
+        ),
+    );
+    assert_eq!(
+        a.access,
+        Access::ReadWrite,
+        "the badge changed on a failure"
+    );
+    assert!(a.status.contains("still read-write"), "{}", a.status);
+}
+
+#[test]
+fn a_successful_swap_changes_the_level_and_clears_the_grid() {
+    let result = QueryResult {
+        columns: vec![("c".into(), "String".into())],
+        rows: vec![vec!["v".into()]],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, result);
+    a.access = Access::ReadWrite;
+    let g = a.generation;
+    apply(
+        &mut a,
+        Msg::Work(g, Work::Reopened(Access::ReadOnly, test_db())),
+    );
+    assert_eq!(a.access, Access::ReadOnly);
+    assert!(a.result.rows.is_empty(), "the read-write grid survived");
+}
+
+/// Tightening is never interrupted; loosening production is.
+#[tokio::test]
+async fn only_loosening_production_asks_first() {
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+    let reg = Arc::new(Mutex::new(crate::conn::Registry::new(
+        crate::config::Config::default(),
+    )));
+
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.active = "pg-prod".into();
+    a.access = Access::ReadWrite;
+    request_access(&mut a, &reg, &tx, Access::ReadOnly);
+    assert!(a.confirm.is_none(), "tightening should not ask");
+
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.active = "pg-prod".into();
+    a.access = Access::ReadOnly;
+    request_access(&mut a, &reg, &tx, Access::ReadWrite);
+    let q = a
+        .confirm
+        .as_ref()
+        .map(|c| c.question.clone())
+        .unwrap_or_default();
+    assert!(q.contains("PRODUCTION"), "no production warning: {q:?}");
+
+    // answering no leaves it alone
+    answer(&mut a, &reg, &tx, false);
+    assert!(a.confirm.is_none());
+    assert_eq!(a.access, Access::ReadOnly);
+
+    // and a non-production profile is not interrupted at all
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.access = Access::ReadOnly;
+    request_access(&mut a, &reg, &tx, Access::ReadWrite);
+    assert!(a.confirm.is_none(), "a dev profile should not ask");
+}
+
+/// The prompt owns the keyboard: `q` must answer it, not quit the app.
+#[test]
+fn q_does_not_quit_while_a_question_is_pending() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.confirm = Some(Confirm {
+        question: "make PRODUCTION x writable?  y / n".into(),
+        access: Access::ReadWrite,
+    });
+    assert!(!keys::quits(&a, &key('q', false)));
+    assert!(keys::quits(&a, &key('c', true)));
+    assert!(render(&mut a, 100, 24).contains("PRODUCTION"));
 }

@@ -88,6 +88,28 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.picker.is_some() {
         draw_picker(f, app);
     }
+    // drawn last and over everything: while a question is pending it is the
+    // only thing the keyboard talks to
+    if let Some(c) = &app.confirm {
+        draw_confirm(f, &c.question);
+    }
+}
+
+fn draw_confirm(f: &mut Frame, question: &str) {
+    #[allow(clippy::cast_possible_truncation)]
+    let area = centred(f.area(), (question.width() + 4).clamp(24, 80) as u16, 3);
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(Line::from(question).bold())
+            .centered()
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Red))
+                    .title(" confirm "),
+            ),
+        area,
+    );
 }
 
 fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
@@ -197,12 +219,14 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let hints = match app.focus {
-        Focus::Catalog => "j/k move  ⏎ open  r reload  ^E run  ^P profile  ⇥ pane  q quit",
+        Focus::Catalog => {
+            "j/k move  ⏎ open  r reload  ^E run  ^P profile  ^R ro/rw  ⇥ pane  q quit"
+        }
         Focus::Editor => match app.editor.mode {
-            EditorMode::Insert => "esc normal  ^E run  ^P profile  ⇥ pane",
-            _ => "i insert  hjkl move  ^E run  ^P profile  ⇥ pane",
+            EditorMode::Insert => "esc normal  ^E run  ^P profile  ^R ro/rw  ⇥ pane",
+            _ => "i insert  hjkl move  ^E run  ^P profile  ^R ro/rw  ⇥ pane",
         },
-        Focus::Results => "j/k row  h/l column  0 first  ^E run  ^P profile  ⇥ pane  q quit",
+        Focus::Results => "j/k row  h/l column  ^E run  ^P profile  ^R ro/rw  ⇥ pane  q quit",
     };
     let left = if app.busy {
         Span::from(" ⟳ ").fg(Color::Yellow)

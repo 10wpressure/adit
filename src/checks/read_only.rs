@@ -129,6 +129,7 @@ pub async fn read_only_check() -> Result<()> {
         };
         ok &= engine_phase(e, &rw).await;
         ok &= restricted_can_cancel(e).await;
+        ok &= a_swap_to_read_only_really_is(e).await;
     }
     println!("\n  readonly-check: {}", verdict(ok));
     anyhow::ensure!(ok, "read-only enforcement is not established");
@@ -441,6 +442,61 @@ async fn refusal(db: &Db, sql: &str, want: &str) -> Refusal {
     }
 }
 
+/// `^R` in the TUI reopens the profile at the other access level. This is the
+/// claim that has to hold: after the swap, writes are refused by the server,
+/// not merely by a relabelled connection. It goes through `Registry`, the
+/// same path the keypress takes.
+async fn a_swap_to_read_only_really_is(e: &Engine) -> bool {
+    use adit::conn::Registry;
+    let name = match e.name {
+        "clickhouse" => "ch-dev",
+        "postgres" => "pg-dev",
+        _ => "my-dev",
+    };
+    let mut reg = Registry::new(super::dev_config());
+
+    // start read-write, and prove it: without this the refusal below could
+    // just mean the profile was read-only all along
+    let Ok(rw) = reg.acquire(name).await else {
+        println!("  {:<12} FAIL swap (could not open read-write)", e.name);
+        return false;
+    };
+    let wrote = rw.query(e.writes[0]).await.is_ok();
+    if wrote {
+        let _ = rw.query(cleanup_sql(e.name)).await;
+    }
+
+    let Ok(ro) = reg.reopen_with(name, Access::ReadOnly).await else {
+        println!("  {:<12} FAIL swap (could not reopen read-only)", e.name);
+        return false;
+    };
+    let level = ro.access() == Access::ReadOnly;
+    let refused = matches!(refusal(&ro, e.writes[0], e.refusal).await, Refusal::Guard);
+    let reads = ro.query(e.count).await.is_ok();
+
+    // and back again, because a toggle nobody can undo is a trap
+    let back = reg
+        .reopen_with(name, Access::ReadWrite)
+        .await
+        .is_ok_and(|d| d.access() == Access::ReadWrite);
+
+    let ok = wrote && level && refused && reads && back;
+    println!(
+        "  {:<12} {} swap (wrote-before={wrote} level={level} refused-after={refused} still-reads={reads} back-to-rw={back})",
+        e.name,
+        verdict(ok)
+    );
+    ok
+}
+
+fn cleanup_sql(name: &str) -> &'static str {
+    if name == "clickhouse" {
+        "TRUNCATE TABLE adit_dev.write_probe"
+    } else {
+        "DELETE FROM write_probe"
+    }
+}
+
 async fn open(name: &str, read_only: bool) -> Result<Db> {
     let access = Access::read_only(read_only);
     match name {
@@ -453,12 +509,7 @@ async fn open(name: &str, read_only: bool) -> Result<Db> {
 /// Undo the control write. `ClickHouse` has no cheap DELETE, so use the
 /// mutation and wait for it.
 async fn cleanup(rw: &Db, name: &str) {
-    let sql = if name == "clickhouse" {
-        "TRUNCATE TABLE adit_dev.write_probe"
-    } else {
-        "DELETE FROM write_probe"
-    };
-    if let Err(e) = rw.query(sql).await {
+    if let Err(e) = rw.query(cleanup_sql(name)).await {
         eprintln!("adit: could not reset write_probe on {name}: {e}");
     }
 }

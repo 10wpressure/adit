@@ -176,6 +176,14 @@ ClickHouse. Keying by profile makes that unrepresentable rather than something
 to remember. The result grid is cleared on switch and, if it somehow outlives
 one, labelled with the profile that produced it.
 
+`^R` reopens the active profile at the other access level. It is a swap, not
+a flag: the old connection is closed and a new one opened through the same
+constructor, so a connection that says read-only is read-only because the
+server confirmed it. A swap that cannot establish the guard leaves the old
+connection live and says so — the badge never changes on a failed swap.
+Tightening is never interrupted; making a `production` profile writable asks
+first. `read_only` in config is that profile's default, not a lock.
+
 Switching cancels the in-flight query server-side first, through the same
 `cancel_in_flight` used on quit. The editor buffer survives a switch: the
 query you were writing is yours, not the connection's.

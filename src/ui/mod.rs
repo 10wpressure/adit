@@ -46,6 +46,15 @@ enum Work {
     Status(String),
     Connected(String, Arc<Db>),
     SwitchFailed(String, String),
+    Reopened(Access, Arc<Db>),
+    ReopenFailed(Access, String),
+}
+
+fn verbose(a: Access) -> &'static str {
+    match a {
+        Access::ReadOnly => "read-only",
+        Access::ReadWrite => "read-write",
+    }
 }
 
 struct App {
@@ -76,6 +85,15 @@ struct App {
     /// set while a query is in flight: (`query_id`, cancel handle)
     running: Option<(String, CancellationToken)>,
     picker: Option<Picker>,
+    /// a question the next keypress answers
+    confirm: Option<Confirm>,
+}
+
+/// Making a production connection writable is one keystroke away from a
+/// mistake, so it asks first. Tightening never does.
+pub(crate) struct Confirm {
+    pub question: String,
+    pub(crate) access: Access,
 }
 
 impl App {
@@ -118,6 +136,7 @@ pub async fn run(reg: Registry, active: &str, db: Arc<Db>) -> Result<()> {
         busy: true,
         running: None,
         picker: None,
+        confirm: None,
     };
     app.catalog_mut().state.select(Some(0));
 
@@ -239,6 +258,26 @@ fn apply(app: &mut App, msg: Msg) {
         Work::SwitchFailed(name, why) => {
             app.busy = false;
             app.status = format!("could not switch to {name}: {why}");
+        }
+        Work::Reopened(access, db) => {
+            app.busy = false;
+            app.running = None;
+            app.access = access;
+            app.db = db;
+            app.result = QueryResult::default();
+            app.widths.clear();
+            app.col_offset = 0;
+            app.status = format!("{} is now {}", app.active, verbose(access));
+        }
+        Work::ReopenFailed(access, why) => {
+            app.busy = false;
+            // the old connection is still the live one: a failed swap must
+            // never leave the badge claiming a level nobody established
+            app.status = format!(
+                "still {}; could not switch to {}: {why}",
+                verbose(app.access),
+                verbose(access)
+            );
         }
     }
 }
@@ -371,6 +410,66 @@ fn request_switch(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<M
             Err(e) => Work::SwitchFailed(name, format!("{e:#}")),
         };
         drop(guard);
+        let _ = tx.send(Msg::Work(generation, work)).await;
+    });
+}
+
+/// Reopen the active profile at the other access level. A swap, not a flag:
+/// the new connection goes through the same constructor as any other, so a
+/// read-only one is read-only because the server confirmed it.
+fn request_access(
+    app: &mut App,
+    reg: &Arc<Mutex<Registry>>,
+    tx: &mpsc::Sender<Msg>,
+    access: Access,
+) {
+    app.confirm = None;
+    if access == app.access {
+        app.status = format!("already {}", verbose(access));
+        return;
+    }
+    // loosening a production profile is the one case worth interrupting for;
+    // tightening never is
+    let production = app
+        .profiles
+        .iter()
+        .any(|r| r.name == app.active && r.production);
+    if production && access == Access::ReadWrite {
+        app.confirm = Some(Confirm {
+            question: format!("make PRODUCTION {} writable?  y / n", app.active),
+            access,
+        });
+        return;
+    }
+    reopen(app, reg, tx, access);
+}
+
+/// Answer a pending question. `yes` runs the action it was guarding.
+fn answer(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, yes: bool) {
+    let Some(c) = app.confirm.take() else { return };
+    if yes {
+        reopen(app, reg, tx, c.access);
+    } else {
+        app.status = format!("left {}", verbose(app.access));
+    }
+}
+
+fn reopen(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, access: Access) {
+    if let Some(running) = app.running.take() {
+        let db = app.db.clone();
+        tokio::spawn(async move { cancel_in_flight(&db, Some(running)).await });
+    }
+    app.generation = app.generation.next();
+    let generation = app.generation;
+    app.busy = true;
+    app.status = format!("reopening {} as {}…", app.active, verbose(access));
+
+    let (reg, tx, name) = (reg.clone(), tx.clone(), app.active.clone());
+    tokio::spawn(async move {
+        let work = match reg.lock().await.reopen_with(&name, access).await {
+            Ok(db) => Work::Reopened(access, db),
+            Err(e) => Work::ReopenFailed(access, format!("{e:#}")),
+        };
         let _ = tx.send(Msg::Work(generation, work)).await;
     });
 }
