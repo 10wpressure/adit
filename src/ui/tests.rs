@@ -561,3 +561,24 @@ fn ordinary_text_is_untouched_and_not_reallocated() {
     assert!(matches!(draw::display(s), std::borrow::Cow::Borrowed(_)));
     assert_eq!(draw::display(s), s);
 }
+
+/// An error message comes from the server too. The cells were escaped; the
+/// status line rendered whatever the server said, straight through.
+#[test]
+fn an_error_message_cannot_write_escape_sequences() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let g = a.generation;
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Status("boom \x1b[2J\x07 and a \ttab".into())),
+    );
+    let out = render(&mut a, 120, 24);
+    for c in out.chars() {
+        assert!(
+            !c.is_control() || c == '\n',
+            "control U+{:04X} reached the buffer from an error message",
+            c as u32
+        );
+    }
+    assert!(out.contains(r"\u{1b}"), "the escape was dropped, not shown");
+}

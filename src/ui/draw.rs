@@ -296,7 +296,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     }
     spans.extend([
         access,
-        Span::from(app.status.clone()),
+        Span::from(display(&app.status).into_owned()),
         Span::from("   "),
         Span::from(hints).dim(),
     ]);

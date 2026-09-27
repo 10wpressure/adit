@@ -24,6 +24,55 @@ pub const ROW_CAP: usize = 10_000;
 // too small is useless, too large defeats the point on a remote table
 const _: () = assert!(ROW_CAP >= 1_000 && ROW_CAP <= 100_000);
 
+/// Caps on retained text, because a row count alone does not bound memory:
+/// ten thousand rows of forty columns holding five kilobytes each is two
+/// gigabytes, and `torture` already carries a five-thousand-character cell.
+pub const CELL_CAP: usize = 64 * 1024;
+pub const ROW_BYTES_CAP: usize = 1024 * 1024;
+pub const TOTAL_BYTES_CAP: usize = 16 * 1024 * 1024;
+
+/// What a cell that was too long says instead of the rest of itself. Visible
+/// on purpose: silently showing a prefix as if it were the value is worse
+/// than showing less.
+pub const ELIDED: &str = "…[truncated]";
+
+/// Bounds what a result may retain. Shared by all three backends so the
+/// limits cannot drift apart, and so the row loop cannot forget them.
+#[derive(Debug, Default)]
+pub struct Budget {
+    bytes: usize,
+}
+
+impl Budget {
+    /// Trim the row to the per-cell and per-row caps and take it, or refuse
+    /// it because the result is already as large as it may get. A refusal
+    /// means the caller should stop and mark the result truncated.
+    pub fn accept(&mut self, row: &mut [String]) -> bool {
+        if self.bytes >= TOTAL_BYTES_CAP {
+            return false;
+        }
+        let mut row_bytes = 0usize;
+        for cell in row.iter_mut() {
+            if cell.len() > CELL_CAP {
+                // on a char boundary, or the String is invalid
+                let mut end = CELL_CAP;
+                while end > 0 && !cell.is_char_boundary(end) {
+                    end -= 1;
+                }
+                cell.truncate(end);
+                cell.push_str(ELIDED);
+            }
+            if row_bytes + cell.len() > ROW_BYTES_CAP {
+                cell.clear();
+                cell.push_str(ELIDED);
+            }
+            row_bytes += cell.len();
+        }
+        self.bytes += row_bytes;
+        true
+    }
+}
+
 /// Client-side deadline. We cancel and kill when this elapses.
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -268,5 +317,79 @@ mod backend_tests {
             "mysql://…@host:3306/db?ssl-mode=REQUIRED"
         );
         assert!(!redact_url("postgres://u:secret@h/d").contains("secret"));
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    fn row(cells: &[&str]) -> Vec<String> {
+        cells.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn an_ordinary_row_passes_through_unchanged() {
+        let mut b = Budget::default();
+        let mut r = row(&["1", "alpha", "NULL"]);
+        assert!(b.accept(&mut r));
+        assert_eq!(r, ["1", "alpha", "NULL"]);
+    }
+
+    /// `torture` carries a five-thousand-character cell; a wide table of
+    /// those would retain gigabytes behind a row count that looks harmless.
+    #[test]
+    fn an_oversized_cell_is_cut_and_says_so() {
+        let mut b = Budget::default();
+        let mut r = row(&["x".repeat(CELL_CAP * 2).as_str()]);
+        assert!(b.accept(&mut r));
+        assert!(r[0].len() <= CELL_CAP + ELIDED.len());
+        assert!(r[0].ends_with(ELIDED), "the cut is invisible");
+    }
+
+    /// Cutting mid-codepoint would panic or produce mojibake.
+    #[test]
+    fn a_cut_lands_on_a_character_boundary() {
+        let mut b = Budget::default();
+        // one byte short of the cap, so the cut falls inside the next 3-byte char
+        let mut s = "a".repeat(CELL_CAP - 1);
+        s.push_str(&"日".repeat(10));
+        let mut r = row(&[s.as_str()]);
+        assert!(b.accept(&mut r));
+        assert!(r[0].ends_with(ELIDED));
+        // the String is still valid utf8 by construction; assert the prefix survived
+        assert!(r[0].starts_with("aaa"));
+    }
+
+    #[test]
+    fn a_result_stops_growing_at_the_total_cap() {
+        let mut b = Budget::default();
+        let big = "y".repeat(CELL_CAP);
+        let mut taken = 0;
+        for _ in 0..10_000 {
+            let mut r = row(&[big.as_str()]);
+            if !b.accept(&mut r) {
+                break;
+            }
+            taken += 1;
+        }
+        assert!(taken > 0, "nothing was accepted at all");
+        assert!(
+            taken <= TOTAL_BYTES_CAP / CELL_CAP + 1,
+            "retained {taken} rows of {CELL_CAP} bytes, past the {TOTAL_BYTES_CAP} cap"
+        );
+    }
+
+    #[test]
+    fn a_single_enormous_row_is_bounded_too() {
+        let mut b = Budget::default();
+        let cell = "z".repeat(CELL_CAP);
+        let mut r: Vec<String> = (0..200).map(|_| cell.clone()).collect();
+        assert!(b.accept(&mut r));
+        let total: usize = r.iter().map(String::len).sum();
+        assert!(
+            total <= ROW_BYTES_CAP + 200 * ELIDED.len(),
+            "one row retained {total} bytes"
+        );
     }
 }

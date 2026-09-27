@@ -155,12 +155,16 @@ impl MySqlDb {
                 .collect();
         }
         out.truncated = rows.len() > ROW_CAP;
+        let mut budget = super::Budget::default();
         for row in rows.iter().take(ROW_CAP) {
-            out.rows.push(
-                (0..out.columns.len())
-                    .map(|i| cell_to_string(row, i, &out.columns[i].1))
-                    .collect(),
-            );
+            let mut cells: Vec<String> = (0..out.columns.len())
+                .map(|i| cell_to_string(row, i, &out.columns[i].1))
+                .collect();
+            if !budget.accept(&mut cells) {
+                out.truncated = true;
+                break;
+            }
+            out.rows.push(cells);
         }
         Ok(out)
     }

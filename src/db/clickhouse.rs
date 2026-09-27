@@ -107,6 +107,7 @@ impl ClickHouseDb {
             .context("submitting query")?;
 
         let mut out = QueryResult::default();
+        let mut budget = super::Budget::default();
         let mut pending = String::new();
         let mut header = 0usize;
 
@@ -152,7 +153,12 @@ impl ClickHouseDb {
                         }
                         let vals: Vec<serde_json::Value> =
                             serde_json::from_str(line).context("parsing result row")?;
-                        out.rows.push(vals.iter().map(render_cell).collect());
+                        let mut cells: Vec<String> = vals.iter().map(render_cell).collect();
+                        if !budget.accept(&mut cells) {
+                            out.truncated = true;
+                            break;
+                        }
+                        out.rows.push(cells);
                     }
                 }
             }
