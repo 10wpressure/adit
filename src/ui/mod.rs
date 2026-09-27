@@ -272,7 +272,11 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             app.widths.clear();
             app.col_offset = 0;
             app.status = format!("switched to {}", app.active);
-            app.catalog_mut().state.select(Some(0));
+            // only a tree that has never been looked at starts at the top;
+            // coming back to a connection should land where you left it
+            if app.catalog_mut().state.selected().is_none() {
+                app.catalog_mut().state.select(Some(0));
+            }
             load_catalog_if_needed(app, tx);
         }
         Work::SwitchFailed(name, why) => {

@@ -627,3 +627,78 @@ fn an_empty_result_keeps_its_columns() {
     assert_eq!(a.widths.len(), 1);
     assert!(render(&mut a, 60, 12).contains("id"));
 }
+
+/// Each pane owns its cursor, and coming back to a connection lands where
+/// you left it — the thing nvim windows give for free and a single-process
+/// TUI has to keep on purpose.
+#[tokio::test]
+async fn a_catalog_cursor_survives_leaving_and_returning() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let g = a.generation;
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Databases(vec!["a".into(), "b".into(), "c".into()])),
+    );
+    a.catalog_mut().state.select(Some(2));
+
+    // away to another profile and back
+    a.generation = a.generation.next();
+    let g = a.generation;
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Connected("pg-dev".into(), test_db())),
+    );
+    assert_eq!(
+        a.catalog().and_then(|c| c.state.selected()),
+        Some(0),
+        "a tree never looked at should start at the top"
+    );
+
+    a.generation = a.generation.next();
+    let g = a.generation;
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Connected("ch-dev".into(), test_db())),
+    );
+    assert_eq!(
+        a.catalog().and_then(|c| c.state.selected()),
+        Some(2),
+        "the catalog cursor was reset on return"
+    );
+}
+
+/// The results cursor is separate from the catalog's: moving in one must
+/// not move the other.
+#[test]
+fn the_two_panes_do_not_share_a_cursor() {
+    let r = QueryResult {
+        columns: vec![("c".into(), "Int".into())],
+        rows: (0..5).map(|i| vec![i.to_string()]).collect(),
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    let g = a.generation;
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Databases(vec!["a".into(), "b".into()])),
+    );
+    a.catalog_mut().state.select(Some(1));
+    a.table.select(Some(4));
+
+    assert_eq!(a.catalog().and_then(|c| c.state.selected()), Some(1));
+    assert_eq!(a.table.selected(), Some(4));
+}
+
+/// An unfocused pane still shows where its cursor is, but differently, or
+/// the chosen row and the focused row are indistinguishable.
+#[test]
+fn an_unfocused_cursor_is_drawn_more_quietly() {
+    let focused = draw::selection(true);
+    let idle = draw::selection(false);
+    assert_ne!(focused, idle, "both panes claim the keyboard equally");
+    assert_ne!(
+        idle,
+        ratatui::style::Style::default(),
+        "the unfocused pane forgot where it was"
+    );
+}

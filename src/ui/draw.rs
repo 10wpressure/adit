@@ -106,6 +106,18 @@ fn border(focused: bool) -> Style {
     }
 }
 
+/// Each pane keeps its own cursor, and an unfocused one stays visible but
+/// quieter — otherwise the catalog row you chose and the row your cursor
+/// happens to be on look identical, and neither tells you which pane the
+/// keyboard is talking to. Windows in nvim get this free; here it is drawn.
+pub fn selection(focused: bool) -> Style {
+    if focused {
+        Style::default().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::default().bg(Color::DarkGray)
+    }
+}
+
 pub fn draw(f: &mut Frame, app: &mut App) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -182,7 +194,7 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
                     .border_style(border(focused))
                     .title(title),
             )
-            .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
+            .highlight_style(selection(focused)),
         area,
         &mut cat.state,
     );
@@ -252,7 +264,7 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_stateful_widget(
         Table::new(rows, widths)
             .header(header)
-            .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+            .row_highlight_style(selection(app.focus == Focus::Results))
             .block(
                 Block::default()
                     .borders(Borders::ALL)
