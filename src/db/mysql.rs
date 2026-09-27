@@ -51,13 +51,29 @@ impl MySqlDb {
             });
         }
 
-        let rows: Vec<MySqlRow> = tokio::time::timeout(
-            deadline,
-            sqlx::query(AssertSqlSafe(sql.to_owned())).fetch_all(&mut *conn),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out after {}s", deadline.as_secs()))?
-        .context("running query")?;
+        // MySQL kills by connection id, so read it from the connection we
+        // are about to run on
+        let conn_id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
+            .fetch_one(&mut *conn)
+            .await
+            .context("reading connection id")?;
+
+        let run = sqlx::query(AssertSqlSafe(sql.to_owned())).fetch_all(&mut *conn);
+        let rows: Vec<MySqlRow> = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                self.kill_conn(conn_id).await;
+                return Ok(QueryResult { cancelled: true, ..Default::default() });
+            }
+            r = tokio::time::timeout(deadline, run) => {
+                let Ok(rows) = r else {
+                    // a timeout leaves the statement running server-side
+                    self.kill_conn(conn_id).await;
+                    anyhow::bail!("timed out after {}s", deadline.as_secs())
+                };
+                rows.context("running query")?
+            },
+        };
 
         let mut out = QueryResult::default();
         if let Some(first) = rows.first() {
@@ -78,11 +94,20 @@ impl MySqlDb {
         Ok(out)
     }
 
-    /// Not implemented: needs `KILL QUERY <id>` on a second connection.
-    /// `Capabilities::can_cancel` is false for MySQL.
+    /// Cancellation happens inside `query_cancellable`, which knows the
+    /// connection id. Nothing to do from the outside.
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn kill(&self, _query_id: &str) -> Result<()> {
         Ok(())
+    }
+
+    /// `KILL QUERY` stops the statement but leaves the session, which is
+    /// what we want: the pooled connection stays usable.
+    async fn kill_conn(&self, conn_id: u64) {
+        let sql = format!("KILL QUERY {conn_id}");
+        if let Err(e) = sqlx::query(AssertSqlSafe(sql)).execute(&self.pool).await {
+            eprintln!("adit: could not kill mysql query on {conn_id}: {e}");
+        }
     }
 
     pub async fn databases(&self) -> Result<Vec<String>> {

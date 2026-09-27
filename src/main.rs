@@ -144,10 +144,24 @@ async fn cancel_check(db: &Db) -> Result<()> {
 
     let exit_ok = exit_phase(db).await?;
     let timeout_ok = timeout_phase().await;
+    let pg_ok = sql_cancel_phase(
+        "postgres",
+        "postgres://adit:adit@127.0.0.1:15432/adit_dev",
+        "SELECT pg_sleep(5)",
+        "SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep%'",
+    )
+    .await;
+    let my_ok = sql_cancel_phase(
+        "mysql",
+        "mysql://adit:adit@127.0.0.1:13306/adit_dev?ssl-mode=REQUIRED",
+        "SELECT SLEEP(5)",
+        "SELECT count(*) FROM information_schema.processlist WHERE info LIKE 'SELECT SLEEP%'",
+    )
+    .await;
 
     println!(
         "\n  cancel-check: {}",
-        if ok && exit_ok && timeout_ok {
+        if ok && exit_ok && timeout_ok && pg_ok && my_ok {
             "PASS"
         } else {
             "FAIL"
@@ -190,6 +204,75 @@ async fn exit_phase(db: &Db) -> Result<bool> {
         if ok { "PASS" } else { "FAIL" }
     );
     Ok(ok)
+}
+
+/// Postgres and MySQL cancel by connection, not by a client-supplied id.
+/// Proves the statement is gone from the server, not merely that we stopped
+/// reading it.
+async fn sql_cancel_phase(name: &str, url: &str, slow: &str, count: &str) -> bool {
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    let db = match if name == "postgres" {
+        Db::postgres(url).await
+    } else {
+        Db::mysql(url).await
+    } {
+        Ok(d) => d,
+        Err(e) => {
+            println!("  {name:<12} SKIP ({e})");
+            return true;
+        }
+    };
+
+    let cancel = CancellationToken::new();
+    let running = {
+        let (slow, tok) = (slow.to_owned(), cancel.clone());
+        let url = url.to_owned();
+        let is_pg = name == "postgres";
+        tokio::spawn(async move {
+            let d = if is_pg {
+                Db::postgres(&url).await
+            } else {
+                Db::mysql(&url).await
+            };
+            match d {
+                Ok(d) => d
+                    .query_cancellable(&slow, "", &tok, Duration::from_secs(30))
+                    .await
+                    .is_ok_and(|r| r.cancelled),
+                Err(_) => false,
+            }
+        })
+    };
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let before = count_rows(&db, count).await;
+
+    // elapsed is the real evidence: a 5s statement that returns promptly was
+    // cancelled, one that returns at 5s merely finished
+    let t0 = std::time::Instant::now();
+    cancel.cancel();
+    let reported = running.await.unwrap_or(false);
+    let elapsed = t0.elapsed();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let after = count_rows(&db, count).await;
+
+    let ok = before >= 1 && after == 0 && reported && elapsed < Duration::from_secs(2);
+    println!(
+        "  {name:<12} {} (before={before} after={after}, reported={reported}, returned in {elapsed:?})",
+        if ok { "PASS" } else { "FAIL" }
+    );
+    ok
+}
+
+async fn count_rows(db: &Db, sql: &str) -> usize {
+    db.query(sql)
+        .await
+        .ok()
+        .and_then(|r| r.rows.first().and_then(|c| c.first()).cloned())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }
 
 /// A black-holed endpoint must fail with a timeout, not hang forever.

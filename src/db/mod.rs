@@ -89,6 +89,9 @@ impl Db {
         Ok(Db::MySql(MySqlDb::connect(url, QUERY_TIMEOUT).await?))
     }
 
+    // ClickHouse and MySQL happen to agree today; keeping the arms apart
+    // so they can diverge without restructuring
+    #[allow(clippy::match_same_arms)]
     pub fn capabilities(&self) -> Capabilities {
         match self {
             Db::ClickHouse(_) => Capabilities {
@@ -97,11 +100,11 @@ impl Db {
             },
             Db::Postgres(_) => Capabilities {
                 has_schemas: true,
-                can_cancel: false,
+                can_cancel: true,
             },
             Db::MySql(_) => Capabilities {
                 has_schemas: false,
-                can_cancel: false,
+                can_cancel: true,
             },
         }
     }

@@ -50,19 +50,31 @@ impl PgDb {
             });
         }
 
-        // no mid-query cancellation yet: stopping a running Postgres query
-        // needs pg_cancel_backend on a second connection, and Capabilities
-        // reports can_cancel = false until that exists
-        // sqlx 0.9 only accepts &'static str by default, to make accidental
-        // injection hard. A SQL client is all dynamic SQL by definition, and
-        // the text here is the user's own editor buffer.
-        let rows: Vec<PgRow> = tokio::time::timeout(
-            deadline,
-            sqlx::query(AssertSqlSafe(sql.to_owned())).fetch_all(&mut *conn),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out after {}s", deadline.as_secs()))?
-        .context("running query")?;
+        // Postgres identifies a query by the backend serving it, so the id
+        // comes from this connection rather than from the caller
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *conn)
+            .await
+            .context("reading backend pid")?;
+
+        // sqlx 0.9 accepts only &'static str by default to discourage
+        // injection; this text is the user's own editor buffer
+        let run = sqlx::query(AssertSqlSafe(sql.to_owned())).fetch_all(&mut *conn);
+        let rows: Vec<PgRow> = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                self.cancel_backend(pid).await;
+                return Ok(QueryResult { cancelled: true, ..Default::default() });
+            }
+            r = tokio::time::timeout(deadline, run) => {
+                let Ok(rows) = r else {
+                    // a timeout leaves the statement running server-side
+                    self.cancel_backend(pid).await;
+                    anyhow::bail!("timed out after {}s", deadline.as_secs())
+                };
+                rows.context("running query")?
+            },
+        };
 
         let mut out = QueryResult::default();
         if let Some(first) = rows.first() {
@@ -83,14 +95,23 @@ impl PgDb {
         Ok(out)
     }
 
-    /// Not implemented: needs `pg_cancel_backend` on a second connection.
-    /// `Capabilities::can_cancel` is false for Postgres so the UI does not
-    /// offer what we cannot deliver.
-    // the signature matches the other backends; it will await once
-    // pg_cancel_backend lands
+    /// Cancellation happens inside `query_cancellable`, which knows the
+    /// backend pid. Nothing to do from the outside.
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn kill(&self, _query_id: &str) -> Result<()> {
         Ok(())
+    }
+
+    /// Best effort on a second connection; a failure here must not mask the
+    /// cancellation the user asked for.
+    async fn cancel_backend(&self, pid: i32) {
+        let r = sqlx::query("SELECT pg_cancel_backend($1)")
+            .bind(pid)
+            .execute(&self.pool)
+            .await;
+        if let Err(e) = r {
+            eprintln!("adit: could not cancel postgres backend {pid}: {e}");
+        }
     }
 
     pub async fn databases(&self) -> Result<Vec<String>> {
