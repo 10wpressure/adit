@@ -209,6 +209,17 @@ Switching cancels the in-flight query server-side first, through the same
 `cancel_in_flight` used on quit. The editor buffer survives a switch: the
 query you were writing is yours, not the connection's.
 
+The picker is **scaffolding, not the design.** The intended shape is a tree
+of every connection in the left pane: move the cursor to one, press `⏎`, it
+opens; move to another, press `⏎`, that one opens too, and both stay open.
+There is no *switch* verb — navigating is the interface, and connecting is a
+side effect of opening a node. `^P`, `^B` and the `switched to X` status all
+exist because there is one active connection and a way to change which;
+under a tree there is only a cursor, and they should be removed rather than
+kept alongside it. The registry already holds several
+connections at once, so the code is not in the way — the global `Generation`
+counter is, and becomes per-profile when the tree lands.
+
 `--switch-check` proves the registry end to end against the dev stack: each
 profile answers with a catalog only its own engine could produce, a second
 acquire returns the same connection rather than reopening, and an idle
