@@ -214,12 +214,35 @@ Writes are attempted as the *writable* fixture user with `read_only = true`, so
 the guard is the only thing that can be refusing them. Each refusal must carry
 the engine's own read-only error text, not merely fail: a run that had been
 allowed to `DROP` the probe table would otherwise score its own damage as a
-pass, because the next `INSERT` fails for a missing table. The check also
-covers relax-then-write across two statements on one pool, eight concurrent
-writes, multi-statement submission, a stray-table sweep, a write control on a
-read-write connection, and cancellation as the restricted identity. Removing
-the guard takes every counter to zero and exits non-zero — verified, not
-assumed.
+pass, because the next `INSERT` fails for a missing table. Alongside that:
+
+- relax-then-write across two statements on one pool, which is where a guard
+  applied once per connection leaks;
+- eight concurrent writes, more than the pool has connections;
+- the two-statement escapes (`COMMIT; INSERT`, and the MySQL variant that also
+  clears the session setting), with a control proving the drivers refuse
+  `SELECT 1; SELECT 2` even unguarded — otherwise "the batch was refused" only
+  means the guard refused the write inside it;
+- a forced reconnect: every one of the read-only pool's server-side
+  connections is terminated from the read-write connection, and the next write
+  must still be refused with the guard's own error. ClickHouse is exempt
+  because HTTP has no session to drop, which is the reason its setting rides
+  on the client;
+- a stray-table sweep, and a write control on a read-write connection;
+- cancellation as the restricted identity, asserted from `system.processes`,
+  `pg_stat_activity` and `information_schema.processlist` read by that same
+  identity. Client-side evidence is not enough here: `Db::kill` returns `Ok`
+  for Postgres and MySQL whichever way it goes, and a cancelled read returns
+  promptly whether or not the server stopped. Disabling the server-side kill
+  turns ClickHouse red on the row count (1→1) and the other two on elapsed
+  time (3.8s) — each assertion catches a case the other misses.
+
+Removing the guard takes every write counter to zero and exits non-zero. Both
+negative controls were run, not reasoned about.
+
+An unconfirmed cancel reaches the status bar through `QueryResult::cancel_error`
+rather than `stderr`, which goes nowhere while the TUI owns the screen. A
+missing cancel privilege would otherwise be indistinguishable from success.
 
 TLS verification is the default; support custom CAs. An explicit per-profile
 skip-verification option needs a visible warning and must never be an automatic

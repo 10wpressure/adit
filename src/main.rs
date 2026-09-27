@@ -13,7 +13,7 @@ const PASS: &str = "adit";
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let profile = flag(&args, "--profile").or_else(|| flag(&args, "-p"));
-    let db = open(profile.as_deref()).await?;
+    let (db, label) = open(profile.as_deref()).await?;
 
     // `adit --dump` prints catalog and a sample query without a TTY, so the
     // data path can be exercised in CI and from scripts.
@@ -30,7 +30,7 @@ async fn main() -> Result<()> {
         return checks::read_only::read_only_check().await;
     }
 
-    adit::ui::run(db).await
+    adit::ui::run(db, &label).await
 }
 
 /// Value of `--name value`, if present.
@@ -41,7 +41,7 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 
 /// Build a connection from config. The password resolves here, at connect
 /// time, not when the config was parsed.
-async fn open(profile: Option<&str>) -> Result<Db> {
+async fn open(profile: Option<&str>) -> Result<(Db, String)> {
     let path = Config::path();
     if !path.exists() {
         if profile.is_some() {
@@ -51,7 +51,10 @@ async fn open(profile: Option<&str>) -> Result<Db> {
             "adit: no config at {}, using the local dev stack",
             path.display()
         );
-        return Ok(Db::clickhouse(URL, USER, PASS, "", Access::ReadWrite));
+        return Ok((
+            Db::clickhouse(URL, USER, PASS, "", Access::ReadWrite),
+            "dev".to_string(),
+        ));
     }
 
     let cfg = Config::load(&path)?;
@@ -73,7 +76,7 @@ async fn open(profile: Option<&str>) -> Result<Db> {
     db.verify_access().await.with_context(|| {
         format!("profile {name:?} is configured read_only but the server did not confirm it")
     })?;
-    Ok(db)
+    Ok((db, name.to_string()))
 }
 
 async fn dump(db: &Db) -> Result<()> {

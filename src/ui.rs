@@ -55,6 +55,9 @@ struct App {
     /// what this connection may do; shown so the pane never has to be
     /// trusted on faith
     access: Access,
+    /// which profile this is, because "the wrong database" is the mistake
+    /// read-only exists to survive
+    profile: String,
     focus: Focus,
     busy: bool,
     /// set while a query is in flight: (`query_id`, cancel handle)
@@ -67,7 +70,7 @@ impl App {
     }
 }
 
-pub async fn run(db: Db) -> Result<()> {
+pub async fn run(db: Db, profile: &str) -> Result<()> {
     let db = Arc::new(db);
     let mut terminal = ratatui::init();
     let (tx, mut rx) = mpsc::channel::<Msg>(32);
@@ -84,6 +87,7 @@ pub async fn run(db: Db) -> Result<()> {
         table: TableState::default(),
         status: "loading catalog…".into(),
         access: db.access(),
+        profile: profile.to_owned(),
         focus: Focus::Catalog,
         busy: true,
         running: None,
@@ -210,12 +214,14 @@ fn apply(app: &mut App, msg: Msg) {
                 "{} rows × {} cols{}",
                 r.rows.len(),
                 r.columns.len(),
-                if r.cancelled {
-                    " · cancelled"
+                if let Some(why) = &r.cancel_error {
+                    format!(" · cancel unconfirmed: {why}")
+                } else if r.cancelled {
+                    " · cancelled".to_string()
                 } else if r.truncated {
-                    " · truncated at cap"
+                    " · truncated at cap".to_string()
                 } else {
-                    ""
+                    String::new()
                 }
             );
             app.widths = column_widths(&r);
@@ -356,8 +362,13 @@ fn spawn_query(
             }
         };
         // stopping our read does not stop the server; kill it explicitly
-        if cancel.is_cancelled() {
-            let _ = db.kill(&id).await;
+        let mut msg = msg;
+        if cancel.is_cancelled()
+            && let Err(e) = db.kill(&id).await
+        {
+            msg = Msg::Status(format!(
+                "cancelled, but the server may still be running it: {e}"
+            ));
         }
         let _ = tx.send(msg).await;
     });
@@ -566,6 +577,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     f.render_widget(
         Paragraph::new(Line::from(vec![
             left,
+            Span::from(format!("{} ", app.profile)).bold(),
             access,
             Span::from(app.status.clone()),
             Span::from("   "),
@@ -595,6 +607,7 @@ mod tests {
             table: TableState::default(),
             status: String::new(),
             access: Access::ReadOnly,
+            profile: "test".into(),
             focus,
             busy: false,
             running: None,
@@ -701,6 +714,7 @@ mod render_perf {
                 table: TableState::default(),
                 status: String::new(),
                 access: Access::ReadOnly,
+                profile: "test".into(),
                 focus: Focus::Results,
                 busy: false,
                 running: None,
@@ -844,6 +858,7 @@ mod truncation_tests {
             table: TableState::default(),
             status: String::new(),
             access: Access::ReadOnly,
+            profile: "test".into(),
             focus: Focus::Results,
             busy: false,
             running: None,

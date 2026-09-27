@@ -39,6 +39,10 @@ pub struct QueryResult {
     pub truncated: bool,
     /// true when the caller cancelled mid-stream
     pub cancelled: bool,
+    /// why a cancel could not be confirmed, when it could not. The statement
+    /// may still be running server-side, which the user has to be told: a
+    /// missing privilege looks exactly like a successful cancel from here.
+    pub cancel_error: Option<String>,
 }
 
 /// What an engine can and cannot do, so the UI never branches on engine.

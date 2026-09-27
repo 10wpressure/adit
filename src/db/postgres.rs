@@ -121,14 +121,18 @@ impl PgDb {
         let rows: Vec<PgRow> = tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                self.cancel_backend(pid).await;
-                return Ok(QueryResult { cancelled: true, ..Default::default() });
+                let cancel_error = self.cancel_backend(pid).await;
+                return Ok(QueryResult { cancelled: true, cancel_error, ..Default::default() });
             }
             r = tokio::time::timeout(deadline, run) => {
                 let Ok(rows) = r else {
                     // a timeout leaves the statement running server-side
-                    self.cancel_backend(pid).await;
-                    anyhow::bail!("timed out after {}s", deadline.as_secs())
+                    let why = self.cancel_backend(pid).await;
+                    anyhow::bail!(
+                        "timed out after {}s{}",
+                        deadline.as_secs(),
+                        why.map_or_else(String::new, |w| format!("; {w}"))
+                    )
                 };
                 rows.context("running query")?
             },
@@ -160,16 +164,17 @@ impl PgDb {
         Ok(())
     }
 
-    /// Best effort on a second connection; a failure here must not mask the
-    /// cancellation the user asked for.
-    async fn cancel_backend(&self, pid: i32) {
-        let r = sqlx::query("SELECT pg_cancel_backend($1)")
+    /// On a second connection, because the first one is busy. Returns the
+    /// reason rather than printing it: while the TUI owns the screen, a
+    /// message written to stderr is lost, and an unconfirmed cancel is
+    /// exactly what the user needs to see.
+    async fn cancel_backend(&self, pid: i32) -> Option<String> {
+        sqlx::query("SELECT pg_cancel_backend($1)")
             .bind(pid)
             .execute(&self.pool)
-            .await;
-        if let Err(e) = r {
-            eprintln!("adit: could not cancel postgres backend {pid}: {e}");
-        }
+            .await
+            .err()
+            .map(|e| format!("could not cancel backend {pid}: {e}"))
     }
 
     pub async fn databases(&self) -> Result<Vec<String>> {

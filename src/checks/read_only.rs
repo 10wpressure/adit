@@ -36,6 +36,14 @@ struct Engine {
     /// and a run that has just been allowed to DROP one would otherwise score
     /// its own damage as a pass.
     refusal: &'static str,
+    /// A statement long enough to cancel, and a count of it as the server
+    /// sees it. `{id}` is substituted where an engine identifies a query by
+    /// a client-supplied id.
+    slow: &'static str,
+    running: &'static str,
+    /// Two statements in one submission, the first of which ends the guard.
+    /// These must never reach the server as a batch.
+    escapes: &'static [&'static str],
 }
 
 const CLICKHOUSE: Engine = Engine {
@@ -55,6 +63,9 @@ const CLICKHOUSE: Engine = Engine {
     count: "SELECT count() FROM adit_dev.write_probe",
     probe_left: "SELECT count() FROM system.tables WHERE name = 'adit_ro_probe'",
     refusal: "READONLY",
+    slow: "SELECT sleep(3), number FROM numbers(20)",
+    running: "SELECT count() FROM system.processes WHERE query_id = '{id}'",
+    escapes: &["SET readonly = 0; INSERT INTO adit_dev.write_probe (id) VALUES (1)"],
 };
 
 const POSTGRES: Engine = Engine {
@@ -75,6 +86,9 @@ const POSTGRES: Engine = Engine {
     count: "SELECT count(*) FROM write_probe",
     probe_left: "SELECT count(*) FROM pg_tables WHERE tablename = 'adit_ro_probe'",
     refusal: "read-only transaction",
+    slow: "SELECT pg_sleep(5)",
+    running: "SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep%'",
+    escapes: &["COMMIT; INSERT INTO write_probe (id) VALUES (1)"],
 };
 
 const MYSQL: Engine = Engine {
@@ -92,6 +106,11 @@ const MYSQL: Engine = Engine {
     count: "SELECT count(*) FROM write_probe",
     probe_left: "SELECT count(*) FROM information_schema.tables WHERE table_name = 'adit_ro_probe'",
     refusal: "READ ONLY transaction",
+    slow: "SELECT SLEEP(5)",
+    running: "SELECT count(*) FROM information_schema.processlist WHERE info LIKE 'SELECT SLEEP%'",
+    escapes: &[
+        "COMMIT; SET SESSION TRANSACTION READ WRITE; INSERT INTO write_probe (id) VALUES (1)",
+    ],
 };
 
 pub async fn read_only_check() -> Result<()> {
@@ -99,7 +118,7 @@ pub async fn read_only_check() -> Result<()> {
     let mut ok = detects_a_missing_guard().await;
     for e in [&CLICKHOUSE, &POSTGRES, &MYSQL] {
         ok &= engine_phase(e).await;
-        ok &= restricted_can_cancel(e.name).await;
+        ok &= restricted_can_cancel(e).await;
     }
     println!("\n  readonly-check: {}", verdict(ok));
     anyhow::ensure!(ok, "read-only enforcement is not established");
@@ -109,16 +128,23 @@ pub async fn read_only_check() -> Result<()> {
 /// The fail-closed detector itself. A connection that has no guard but is
 /// asked to confirm one must say no; otherwise every check below is theatre.
 async fn detects_a_missing_guard() -> bool {
-    let ch = ClickHouseDb::connect(CH, "adit", "adit", "adit_dev", Access::ReadWrite)
-        .verify_read_only()
-        .await
-        .is_err();
+    // "it returned Err" is not enough: a stopped server, a wrong port or bad
+    // credentials all do that. The message has to be the refusal.
+    fn refused(r: Result<()>) -> bool {
+        r.is_err_and(|e| format!("{e:#}").contains("refusing to open"))
+    }
+
+    let ch = refused(
+        ClickHouseDb::connect(CH, "adit", "adit", "adit_dev", Access::ReadWrite)
+            .verify_read_only()
+            .await,
+    );
     let pg = match PgDb::connect(PG, Duration::from_secs(10), Access::ReadWrite).await {
-        Ok(d) => d.verify_read_only().await.is_err(),
+        Ok(d) => refused(d.verify_read_only().await),
         Err(_) => false,
     };
     let my = match MySqlDb::connect(MY, Duration::from_secs(10), Access::ReadWrite).await {
-        Ok(d) => d.verify_read_only().await.is_err(),
+        Ok(d) => refused(d.verify_read_only().await),
         Err(_) => false,
     };
     let ok = ch && pg && my;
@@ -188,14 +214,27 @@ async fn engine_phase(e: &Engine) -> bool {
                 n += 1;
             }
         }
-        // a second statement per engine is enough to prove multiple
-        // statements never reach the server as one
-        let multi = ro
-            .query(&format!("SELECT 1; {}", e.writes[0]))
-            .await
-            .is_err();
+        // the escapes end the guard in their first statement and write in
+        // their second, so a submission that reached the server as a batch
+        // would write even though every single statement is legal
+        let mut multi = 0;
+        for esc in e.escapes {
+            match refusal(&ro, esc, e.refusal).await {
+                // refused by the guard is fine and so is a parse error; what
+                // matters is only that it did not run, which is why this is
+                // the one place the reason is allowed not to be the guard's
+                Refusal::Guard | Refusal::Other(_) => multi += 1,
+                Refusal::Allowed => println!("    BATCH ACCEPTED: {esc}"),
+            }
+        }
         (n, multi)
     };
+
+    // control for the batching result above: prove the driver refuses two
+    // statements in one submission even with no guard in the way, so a
+    // "refused" batch is not just the guard refusing the write inside it
+    let batching = batches_are_refused(e, &rw).await;
+    let reconnect = survives_a_dropped_connection(e, &rw).await;
 
     let after = count(&rw, e.count).await;
     let leftover = count(&rw, e.probe_left).await;
@@ -216,7 +255,9 @@ async fn engine_phase(e: &Engine) -> bool {
         && refused == e.writes.len()
         && after_relax == e.relax.len()
         && concurrent.0 == 8
-        && concurrent.1
+        && concurrent.1 == e.escapes.len()
+        && batching
+        && reconnect
         && after == before
         && leftover == Some(0)
         && control
@@ -224,7 +265,8 @@ async fn engine_phase(e: &Engine) -> bool {
     println!(
         "  {:<12} {} (verified={verified} reads={reads} catalog={catalog} \
          refused={refused}/{} after-relax={after_relax}/{} concurrent={}/8 \
-         multi-statement-refused={} rows {}->{} stray-tables={} \
+         batches-refused={}/{} driver-refuses-batches={batching} \
+         survives-reconnect={reconnect} rows {}->{} stray-tables={} \
          write-control={control} restored={restored})",
         e.name,
         verdict(ok),
@@ -232,6 +274,7 @@ async fn engine_phase(e: &Engine) -> bool {
         e.relax.len(),
         concurrent.0,
         concurrent.1,
+        e.escapes.len(),
         show(before),
         show(after),
         show(leftover),
@@ -239,56 +282,126 @@ async fn engine_phase(e: &Engine) -> bool {
     ok
 }
 
+/// A read-only connection must refuse a write on a connection it has not seen
+/// before. Dropping the server side of every pooled connection is the only
+/// way to be sure a replacement is what answers.
+async fn survives_a_dropped_connection(e: &Engine, rw: &Db) -> bool {
+    let Ok(ro) = open(e.name, true).await else {
+        return false;
+    };
+    // touch the pool so there is something to drop
+    let _ = ro.query(e.count).await;
+
+    let dropped = match e.name {
+        // HTTP: there is no session to drop, every request is already a fresh
+        // one, which is why the setting rides on the client
+        "clickhouse" => true,
+        "postgres" => rw
+            .query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                 WHERE usename = 'adit' AND pid <> pg_backend_pid()",
+            )
+            .await
+            .is_ok(),
+        _ => kill_other_mysql_connections(rw).await,
+    };
+
+    matches!(refusal(&ro, e.writes[0], e.refusal).await, Refusal::Guard) && dropped
+}
+
+async fn kill_other_mysql_connections(rw: &Db) -> bool {
+    let Ok(r) = rw
+        .query(
+            "SELECT id FROM information_schema.processlist \
+             WHERE user = 'adit' AND id <> CONNECTION_ID()",
+        )
+        .await
+    else {
+        return false;
+    };
+    for row in &r.rows {
+        if let Some(id) = row.first() {
+            // the connection may have gone already; that is the outcome we
+            // wanted either way
+            let _ = rw.query(&format!("KILL CONNECTION {id}")).await;
+        }
+    }
+    true
+}
+
+/// Without this control, "the batch was refused" could just mean the guard
+/// refused the write inside it. On an unguarded connection two harmless
+/// SELECTs must still be refused, which is what shows the driver never sends
+/// more than one statement.
+async fn batches_are_refused(e: &Engine, rw: &Db) -> bool {
+    let _ = e;
+    rw.query("SELECT 1; SELECT 2").await.is_err()
+}
+
 /// Least privilege must not cost cancellation: whoever can run the query has
-/// to be able to stop it, without an administrator credential.
-async fn restricted_can_cancel(name: &str) -> bool {
-    let (db, slow) = match name {
-        "clickhouse" => (
-            Db::clickhouse(CH, "adit_ro", "adit", "adit_dev", Access::ReadOnly),
-            "SELECT sleep(3), number FROM numbers(20)",
-        ),
-        "postgres" => match Db::postgres(PG_RO, Access::ReadOnly).await {
-            Ok(d) => (d, "SELECT pg_sleep(5)"),
-            Err(e) => {
-                println!("  {name:<12} SKIP restricted cancel ({e})");
-                return true;
-            }
-        },
-        _ => match Db::mysql(MY_RO, Access::ReadOnly).await {
-            Ok(d) => (d, "SELECT SLEEP(5)"),
-            Err(e) => {
-                println!("  {name:<12} SKIP restricted cancel ({e})");
-                return true;
-            }
-        },
+/// to be able to stop it, without an administrator credential. The evidence
+/// is the server's own view before and after, read by the restricted
+/// identity itself — `reported` and elapsed time only say that we stopped
+/// reading, and `Db::kill` returns Ok for Postgres and MySQL whatever
+/// happens, so neither can fail this on its own.
+async fn restricted_can_cancel(e: &Engine) -> bool {
+    let (Ok(db), Ok(watcher)) = (open_restricted(e.name).await, open_restricted(e.name).await)
+    else {
+        println!("  {:<12} SKIP restricted cancel", e.name);
+        return true;
     };
 
     let id = format!("adit-ro-cancel-{}", std::process::id());
+    let running_count = e.running.replace("{id}", &id);
     let cancel = CancellationToken::new();
     let db = std::sync::Arc::new(db);
-    let running = {
-        let (db, id, tok, slow) = (db.clone(), id.clone(), cancel.clone(), slow.to_owned());
+    let query = {
+        let (db, id, tok, slow) = (db.clone(), id.clone(), cancel.clone(), e.slow.to_owned());
         tokio::spawn(async move {
             db.query_cancellable(&slow, &id, &tok, Duration::from_secs(30))
                 .await
         })
     };
     tokio::time::sleep(Duration::from_millis(1200)).await;
+    let before = count(&watcher, &running_count).await;
 
-    // elapsed time is the evidence; a statement that returns at its natural
-    // end looks identical to a cancelled one if you only check the flag
     let t0 = std::time::Instant::now();
     cancel.cancel();
-    let reported = running.await.is_ok_and(|r| r.is_ok_and(|r| r.cancelled));
+    let reported = query.await.is_ok_and(|r| r.is_ok_and(|r| r.cancelled));
     let elapsed = t0.elapsed();
     let killed = db.kill(&id).await.is_ok();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let after = count(&watcher, &running_count).await;
 
-    let ok = reported && killed && elapsed < Duration::from_secs(2);
+    let ok = reported
+        && killed
+        && elapsed < Duration::from_secs(2)
+        && before.is_some_and(|n| n >= 1)
+        && after == Some(0);
     println!(
-        "  {name:<12} {} restricted cancel (reported={reported} kill-allowed={killed} returned in {elapsed:?})",
-        verdict(ok)
+        "  {:<12} {} restricted cancel (on server {}->{}, reported={reported} \
+kill-accepted={killed} returned in {elapsed:?})",
+        e.name,
+        verdict(ok),
+        show(before),
+        show(after),
     );
     ok
+}
+
+/// The least-privilege identity: read-only grants and nothing else.
+async fn open_restricted(name: &str) -> Result<Db> {
+    match name {
+        "clickhouse" => Ok(Db::clickhouse(
+            CH,
+            "adit_ro",
+            "adit",
+            "adit_dev",
+            Access::ReadOnly,
+        )),
+        "postgres" => Db::postgres(PG_RO, Access::ReadOnly).await,
+        _ => Db::mysql(MY_RO, Access::ReadOnly).await,
+    }
 }
 
 /// Why a statement did not run.

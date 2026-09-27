@@ -125,14 +125,18 @@ impl MySqlDb {
         let rows: Vec<MySqlRow> = tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                self.kill_conn(conn_id).await;
-                return Ok(QueryResult { cancelled: true, ..Default::default() });
+                let cancel_error = self.kill_conn(conn_id).await;
+                return Ok(QueryResult { cancelled: true, cancel_error, ..Default::default() });
             }
             r = tokio::time::timeout(deadline, run) => {
                 let Ok(rows) = r else {
                     // a timeout leaves the statement running server-side
-                    self.kill_conn(conn_id).await;
-                    anyhow::bail!("timed out after {}s", deadline.as_secs())
+                    let why = self.kill_conn(conn_id).await;
+                    anyhow::bail!(
+                        "timed out after {}s{}",
+                        deadline.as_secs(),
+                        why.map_or_else(String::new, |w| format!("; {w}"))
+                    )
                 };
                 rows.context("running query")?
             },
@@ -165,12 +169,16 @@ impl MySqlDb {
     }
 
     /// `KILL QUERY` stops the statement but leaves the session, which is
-    /// what we want: the pooled connection stays usable.
-    async fn kill_conn(&self, conn_id: u64) {
+    /// what we want: the pooled connection stays usable. Returns the reason
+    /// on failure rather than printing it, because stderr goes nowhere while
+    /// the TUI owns the screen.
+    async fn kill_conn(&self, conn_id: u64) -> Option<String> {
         let sql = format!("KILL QUERY {conn_id}");
-        if let Err(e) = sqlx::query(AssertSqlSafe(sql)).execute(&self.pool).await {
-            eprintln!("adit: could not kill mysql query on {conn_id}: {e}");
-        }
+        sqlx::query(AssertSqlSafe(sql))
+            .execute(&self.pool)
+            .await
+            .err()
+            .map(|e| format!("could not kill the query on connection {conn_id}: {e}"))
     }
 
     pub async fn databases(&self) -> Result<Vec<String>> {
