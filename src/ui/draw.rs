@@ -124,6 +124,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_editor(f, app, right[0]);
     draw_results(f, app, right[1]);
     draw_status(f, app, right[2]);
+    // both panes below draw server-supplied text, which may be wide
+    always_redraw(f, cols[0]);
+    always_redraw(f, right[1]);
+
     if app.picker.is_some() {
         draw_picker(f, app);
     }
@@ -376,6 +380,44 @@ fn render_profiles(
     );
 }
 
+/// Mark an area to be re-sent every frame instead of diffed.
+///
+/// Ratatui writes a wide grapheme into one cell and marks the next as
+/// `skip`, with the symbol left as a space. When the next frame puts narrow
+/// content there, the diff compares that trailing cell — space, skip — with
+/// a plain space and calls them equal, so it never emits anything for it.
+/// Terminals that do not clear both halves themselves keep showing the right
+/// half of the old glyph, and because the diff believes the cell is already
+/// correct it never repairs it: the fragment survives every later frame,
+/// even after the query that produced it is gone. Only a resize, which
+/// forces a full repaint, clears it.
+///
+/// Reproduced in eight lines of plain ratatui, no adit involved:
+/// `"🙂🧪🚀"` then `"1"` into two 12x1 buffers diffs to x = [0, 2, 4] — the
+/// three trailing columns are never mentioned.
+///
+/// Cells that are themselves a wide glyph's trailing half are left alone:
+/// forcing those would write a space over the right half of a live emoji.
+fn always_redraw(f: &mut Frame, area: Rect) {
+    force_area(f.buffer_mut(), area);
+}
+
+fn force_area(buf: &mut ratatui::buffer::Buffer, area: Rect) {
+    for y in area.top()..area.bottom() {
+        let mut trailing = false;
+        for x in area.left()..area.right() {
+            let Some(cell) = buf.cell_mut((x, y)) else {
+                continue;
+            };
+            let wide = cell.symbol().width() > 1;
+            if !trailing {
+                cell.diff_option = ratatui::buffer::CellDiffOption::AlwaysUpdate;
+            }
+            trailing = wide;
+        }
+    }
+}
+
 fn centred(area: Rect, w: u16, h: u16) -> Rect {
     let [row] = Layout::horizontal([Constraint::Length(w.min(area.width))])
         .flex(Flex::Center)
@@ -426,5 +468,55 @@ mod tests {
         };
         // "name" + " " + "String" = 11
         assert_eq!(column_widths(&r)[0], 11);
+    }
+}
+
+#[cfg(test)]
+mod redraw_tests {
+    use super::*;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::widgets::{Paragraph, Widget};
+
+    fn buffer(text: &str, area: Rect) -> Buffer {
+        let mut b = Buffer::empty(area);
+        Paragraph::new(text).render(area, &mut b);
+        b
+    }
+
+    /// Plain ratatui, for the record: replacing three emoji with `1` never
+    /// mentions the trailing columns, so a terminal that does not clear both
+    /// halves itself keeps showing the right half of each glyph for ever.
+    #[test]
+    fn the_diff_alone_leaves_the_trailing_columns_untouched() {
+        let area = Rect::new(0, 0, 12, 1);
+        let before = buffer("🙂🧪🚀", area);
+        let after = buffer("1", area);
+        let emitted: Vec<u16> = before.diff(&after).iter().map(|(x, _, _)| *x).collect();
+        assert_eq!(emitted, vec![0, 2, 4], "ratatui's behaviour has changed");
+    }
+
+    /// With the area forced, every column is re-sent and nothing can survive.
+    #[test]
+    fn forcing_the_area_covers_every_column() {
+        let area = Rect::new(0, 0, 12, 1);
+        let before = buffer("🙂🧪🚀", area);
+        let mut after = buffer("1", area);
+        force_area(&mut after, area);
+        let emitted: Vec<u16> = before.diff(&after).iter().map(|(x, _, _)| *x).collect();
+        assert_eq!(emitted, (0..12).collect::<Vec<_>>());
+    }
+
+    /// The one cell that must not be forced: the right half of a live wide
+    /// glyph. Writing a space there would cut the emoji in two.
+    #[test]
+    fn a_live_wide_glyph_keeps_its_trailing_cell() {
+        let area = Rect::new(0, 0, 6, 1);
+        let before = buffer("ab", area);
+        let mut after = buffer("🙂b", area);
+        force_area(&mut after, area);
+        let emitted: Vec<u16> = before.diff(&after).iter().map(|(x, _, _)| *x).collect();
+        assert!(!emitted.contains(&1), "wrote over the emoji's second half");
+        assert!(emitted.contains(&0) && emitted.contains(&2));
     }
 }
