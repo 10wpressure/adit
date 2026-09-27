@@ -1,7 +1,8 @@
 //! Key handling. The picker, when open, takes every key before the panes do.
 
 use super::{
-    App, Msg, answer, request_access, request_switch, spawn_databases, spawn_tables, start_query,
+    App, Msg, answer, copy_to_clipboard, request_access, request_switch, selected_cell,
+    selected_row, spawn_databases, spawn_tables, start_query,
 };
 use crate::conn::Registry;
 use crate::db::Access;
@@ -79,6 +80,14 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
         return;
     }
 
+    // the last message, wherever you are: an error you cannot copy is an
+    // error you retype into a bug report by hand
+    if ctrl && matches!(k.code, KeyCode::Char('y')) {
+        let status = app.status.clone();
+        copy_to_clipboard(app, "message", &status);
+        return;
+    }
+
     // execute works from anywhere, in any mode
     if ctrl && matches!(k.code, KeyCode::Char('e')) {
         let sql = app.sql();
@@ -113,6 +122,16 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
         }
         Focus::Catalog => catalog_key(app, k, tx),
         Focus::Results => match k.code {
+            // y and Y where vim puts them; the editor keeps its own, since
+            // edtui owns yank in that pane
+            KeyCode::Char('y') => match selected_cell(app).map(str::to_owned) {
+                Some(cell) => copy_to_clipboard(app, "cell", &cell),
+                None => app.status = "no cell selected".into(),
+            },
+            KeyCode::Char('Y') => match selected_row(app) {
+                Some(row) => copy_to_clipboard(app, "row", &row),
+                None => app.status = "no row selected".into(),
+            },
             KeyCode::Char('j') | KeyCode::Down => app.table.select_next(),
             KeyCode::Char('k') | KeyCode::Up => app.table.select_previous(),
             KeyCode::Char('g') => app.table.select_first(),
@@ -154,6 +173,19 @@ fn catalog_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) {
         KeyCode::Char('k') | KeyCode::Up => app.catalog_mut().state.select_previous(),
         KeyCode::Char('g') => app.catalog_mut().state.select_first(),
         KeyCode::Char('G') => app.catalog_mut().state.select_last(),
+        // the qualified name, which is what you want in a query elsewhere
+        KeyCode::Char('y') => {
+            let idx = app.catalog_mut().selected();
+            let name = match app.catalog_mut().nodes.get(idx).cloned() {
+                Some(Node::Database { name, .. }) => Some(app.db.quote(&[&name])),
+                Some(Node::Table { database, name }) => Some(app.db.quote(&[&database, &name])),
+                None => None,
+            };
+            match name {
+                Some(n) => copy_to_clipboard(app, "name", &n),
+                None => app.status = "nothing selected".into(),
+            }
+        }
         KeyCode::Char('r') => {
             // an explicit refetch, for a catalog that changed under us
             app.catalog_mut().loaded = false;

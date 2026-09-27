@@ -704,3 +704,58 @@ fn an_unfocused_cursor_is_drawn_more_quietly() {
         "the unfocused pane forgot where it was"
     );
 }
+
+/// The point of sanitising at render time: what is drawn is escaped, what
+/// is copied is the value. A clipboard full of `\t` would be useless.
+#[test]
+fn a_copied_cell_is_the_value_not_what_was_drawn() {
+    let raw = "line1\nline2\tline3";
+    let r = QueryResult {
+        columns: vec![("c".into(), "String".into())],
+        rows: vec![vec![raw.to_string()]],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    a.table.select(Some(0));
+
+    assert_eq!(selected_cell(&a), Some(raw), "the escaped form was copied");
+    // and the drawn form is still escaped
+    assert!(render(&mut a, 80, 12).contains(r"\t"));
+}
+
+#[test]
+fn copying_follows_the_horizontal_position() {
+    let r = QueryResult {
+        columns: vec![("a".into(), "T".into()), ("b".into(), "T".into())],
+        rows: vec![vec!["first".into(), "second".into()]],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    a.table.select(Some(0));
+    assert_eq!(selected_cell(&a), Some("first"));
+    a.col_offset = 1;
+    assert_eq!(selected_cell(&a), Some("second"));
+}
+
+/// Tab separated so it pastes into a spreadsheet and survives commas in the
+/// data, which `torture` has.
+#[test]
+fn a_copied_row_is_tab_separated() {
+    let r = QueryResult {
+        columns: vec![("a".into(), "T".into()), ("b".into(), "T".into())],
+        rows: vec![vec!["x,y".into(), "z".into()]],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    a.table.select(Some(0));
+    assert_eq!(selected_row(&a).as_deref(), Some("x,y\tz"));
+}
+
+#[test]
+fn copying_an_empty_result_says_so_rather_than_panicking() {
+    let mut a = app(Focus::Results, EditorMode::Normal);
+    assert_eq!(selected_cell(&a), None);
+    assert_eq!(selected_row(&a), None);
+    a.table.select(Some(5));
+    assert_eq!(selected_cell(&a), None, "an out-of-range row was accepted");
+}

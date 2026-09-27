@@ -154,6 +154,29 @@ Test server process disappearance for confirmed cancellation, denied/timeout
 cancellation, reconnect races, unreachable hosts, slow consumers and oversized
 rows. Future PostgreSQL/MySQL cancellation mechanisms need their own validation.
 
+## Copying
+
+`y` copies the cell, `Y` the row tab-separated, `y` in the catalog the
+qualified name, and `^Y` the last message — an error you cannot copy is an
+error you retype into a bug report by hand.
+
+What is copied is the **stored** value, never the escaped form that is
+drawn. That is the whole reason cells are sanitised at render time rather
+than on the way in. If the retention budget cut the cell, the confirmation
+says so, because handing over a prefix silently is the same lie as showing
+one.
+
+The native clipboard, not OSC52. OSC52 would also work over SSH but fails
+silently where the terminal does not support it or strips it, and a copy
+that claims success while doing nothing is worse than one that reports
+failure. Worth adding as a fallback when adit is actually used over SSH.
+
+Nothing a server returns reaches the clipboard on its own; every copy is a
+keystroke.
+
+Known gap: there is no column cursor, so the cell `y` copies is the one in
+the leftmost visible column, which `h` and `l` move.
+
 ## Colour
 
 Widgets ask for meaning — a focused border, a production badge, a writable

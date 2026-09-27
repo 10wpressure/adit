@@ -8,6 +8,7 @@
 //! the wrong server.
 
 mod catalog;
+mod clip;
 mod draw;
 mod keys;
 mod picker;
@@ -323,6 +324,28 @@ fn load_catalog_if_needed(app: &mut App, tx: &mpsc::Sender<Msg>) {
     app.busy = true;
     app.status = format!("{} · loading catalog…", app.active);
     spawn_databases(&app.db, tx, app.generation);
+}
+
+/// The exact stored value under the results cursor, not the escaped form
+/// that is drawn. Keeping the two apart is the reason cells are sanitised
+/// at render time rather than on the way in.
+fn selected_cell(app: &App) -> Option<&str> {
+    let row = app.result.rows.get(app.table.selected()?)?;
+    row.get(app.col_offset).map(String::as_str)
+}
+
+fn selected_row(app: &App) -> Option<String> {
+    // tab separated, so it pastes into a spreadsheet and survives commas
+    Some(app.result.rows.get(app.table.selected()?)?.join("\t"))
+}
+
+/// Copy, and say what happened either way. A silent copy is indistinguishable
+/// from a failed one.
+fn copy_to_clipboard(app: &mut App, what: &str, text: &str) {
+    app.status = match clip::copy(text) {
+        Ok(()) => clip::describe(what, text),
+        Err(e) => format!("could not copy: {e:#}"),
+    };
 }
 
 fn describe(r: &QueryResult) -> String {
