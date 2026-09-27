@@ -154,6 +154,22 @@ Test server process disappearance for confirmed cancellation, denied/timeout
 cancellation, reconnect races, unreachable hosts, slow consumers and oversized
 rows. Future PostgreSQL/MySQL cancellation mechanisms need their own validation.
 
+## Colour
+
+Widgets ask for meaning — a focused border, a production badge, a writable
+connection — never for a colour. `ui::theme::Palette` holds the roles and
+returns `Style`, and a test refuses to compile-and-pass if `Color::` appears
+anywhere in widget code, because raw colours arrive one at a time and each
+is a corner no theme can reach.
+
+The default is terminal ANSI, so adit inherits whatever scheme the terminal
+is already right in, including light ones, with no configuration. Concrete
+themes are later work: mapping base16/base24 onto this struct buys
+Catppuccin, Tokyo Night and the rest wholesale, rather than hand-porting
+each. Roles for editor highlighting (`keyword`, `string`, `number`,
+`comment`) are already in the struct and unused — adding roles later means
+revisiting every theme that exists by then.
+
 ## Startup cost
 
 `ADIT_TIMING=1` prints two splits to stderr: `connected`, and `first frame`.

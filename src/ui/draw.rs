@@ -4,14 +4,15 @@
 
 use super::App;
 use crate::config::Config;
-use crate::db::{Access, QueryResult};
+use crate::db::QueryResult;
 use crate::ui::catalog::Node;
 use crate::ui::keys::Focus;
+use crate::ui::theme::Palette;
 use edtui::{EditorMode, EditorView};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Flex, Layout, Rect},
-    style::{Color, Modifier, Style, Stylize},
+    style::Stylize,
     text::{Line, Span},
     widgets::{Block, Borders, Cell, Clear, List, ListItem, Paragraph, Row, Table},
 };
@@ -98,26 +99,6 @@ pub fn visible_cols(widths: &[u16], offset: usize, avail: u16) -> usize {
     n.max(1)
 }
 
-fn border(focused: bool) -> Style {
-    if focused {
-        Style::default().fg(Color::Cyan)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    }
-}
-
-/// Each pane keeps its own cursor, and an unfocused one stays visible but
-/// quieter — otherwise the catalog row you chose and the row your cursor
-/// happens to be on look identical, and neither tells you which pane the
-/// keyboard is talking to. Windows in nvim get this free; here it is drawn.
-pub fn selection(focused: bool) -> Style {
-    if focused {
-        Style::default().add_modifier(Modifier::REVERSED)
-    } else {
-        Style::default().bg(Color::DarkGray)
-    }
-}
-
 pub fn draw(f: &mut Frame, app: &mut App) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -146,11 +127,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     // drawn last and over everything: while a question is pending it is the
     // only thing the keyboard talks to
     if let Some(c) = &app.confirm {
-        draw_confirm(f, &c.question);
+        draw_confirm(f, &c.question, app.theme);
     }
 }
 
-fn draw_confirm(f: &mut Frame, question: &str) {
+fn draw_confirm(f: &mut Frame, question: &str, theme: Palette) {
     #[allow(clippy::cast_possible_truncation)]
     let area = centred(f.area(), (question.width() + 4).clamp(24, 80) as u16, 3);
     f.render_widget(Clear, area);
@@ -160,7 +141,7 @@ fn draw_confirm(f: &mut Frame, question: &str) {
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Red))
+                    .border_style(theme.alert())
                     .title(" confirm "),
             ),
         area,
@@ -170,6 +151,7 @@ fn draw_confirm(f: &mut Frame, question: &str) {
 fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Catalog;
     let title = format!(" catalog · {} ", app.active);
+    let theme = app.theme;
     let cat = app.catalog_mut();
     let items: Vec<ListItem> = cat
         .nodes
@@ -191,10 +173,10 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(border(focused))
+                    .border_style(theme.border(focused))
                     .title(title),
             )
-            .highlight_style(selection(focused)),
+            .highlight_style(theme.selection(focused)),
         area,
         &mut cat.state,
     );
@@ -209,7 +191,7 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
     };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(border(app.focus == Focus::Editor))
+        .border_style(app.theme.border(app.focus == Focus::Editor))
         .title(format!(" query · {mode} "));
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -264,11 +246,11 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_stateful_widget(
         Table::new(rows, widths)
             .header(header)
-            .row_highlight_style(selection(app.focus == Focus::Results))
+            .row_highlight_style(app.theme.selection(app.focus == Focus::Results))
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(border(app.focus == Focus::Results))
+                    .border_style(app.theme.border(app.focus == Focus::Results))
                     .title(title),
             ),
         area,
@@ -287,30 +269,27 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         },
         Focus::Results => "j/k row  h/l column  ^E run  ^P profile  ^R ro/rw  ⇥ pane  q quit",
     };
-    let left = if app.busy {
-        Span::from(" ⟳ ").fg(Color::Yellow)
-    } else {
-        Span::from(" • ").fg(Color::Green)
-    };
-    // read-only is the state worth trusting, so it is the one drawn calmly;
-    // a connection that can write says so in a colour that stops the eye
-    let access = Span::from(format!("{} ", app.access.label())).fg(match app.access {
-        Access::ReadOnly => Color::Cyan,
-        Access::ReadWrite => Color::Red,
-    });
+    let left = Span::styled(
+        if app.busy { " ⟳ " } else { " • " },
+        app.theme.activity(app.busy),
+    );
+    let access = Span::styled(
+        format!("{} ", app.access.label()),
+        app.theme.access(app.access),
+    );
     let mut spans = vec![left, Span::from(format!("{} ", app.active)).bold()];
     if app
         .profiles
         .iter()
         .any(|r| r.name == app.active && r.production)
     {
-        spans.push(Span::from("PROD ").bg(Color::Red).fg(Color::White).bold());
+        spans.push(Span::styled("PROD ", app.theme.production_badge()));
     }
     spans.extend([
         access,
         Span::from(display(&app.status).into_owned()),
         Span::from("   "),
-        Span::from(hints).dim(),
+        Span::styled(hints, app.theme.hint()),
     ]);
     f.render_widget(
         Paragraph::new(Line::from(spans)).block(Block::default().borders(Borders::ALL)),
@@ -319,6 +298,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_picker(f: &mut Frame, app: &mut App) {
+    let theme = app.theme;
     let Some(picker) = app.picker.as_mut() else {
         return;
     };
@@ -352,7 +332,7 @@ fn draw_picker(f: &mut Frame, app: &mut App) {
                 Span::from(r.name.clone()),
             ];
             if r.production {
-                spans.push(Span::from("  PROD").fg(Color::Red).bold());
+                spans.push(Span::styled("  PROD", theme.production_mark()));
             }
             ListItem::new(Line::from(spans))
         })
@@ -366,10 +346,10 @@ fn draw_picker(f: &mut Frame, app: &mut App) {
             Paragraph::new(Line::from(hint).dim()),
             note.inner(ratatui::layout::Margin::new(1, 0)),
         );
-        render_profiles(f, items, list, &mut picker.state);
+        render_profiles(f, items, list, &mut picker.state, theme);
         return;
     }
-    render_profiles(f, items, area, &mut picker.state);
+    render_profiles(f, items, area, &mut picker.state, theme);
 }
 
 fn render_profiles(
@@ -377,16 +357,17 @@ fn render_profiles(
     items: Vec<ListItem>,
     area: Rect,
     state: &mut ratatui::widgets::ListState,
+    theme: Palette,
 ) {
     f.render_stateful_widget(
         List::new(items)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Cyan))
+                    .border_style(theme.border(true))
                     .title(" profiles · ⏎ switch  esc close "),
             )
-            .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
+            .highlight_style(theme.selection(true)),
         area,
         state,
     );

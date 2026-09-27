@@ -30,6 +30,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         generation: Generation::FIRST,
         db: test_db(),
         access: Access::ReadOnly,
+        theme: theme::Palette::default(),
         editor,
         events: EditorEventHandler::default(),
         result,
@@ -693,8 +694,9 @@ fn the_two_panes_do_not_share_a_cursor() {
 /// the chosen row and the focused row are indistinguishable.
 #[test]
 fn an_unfocused_cursor_is_drawn_more_quietly() {
-    let focused = draw::selection(true);
-    let idle = draw::selection(false);
+    let p = theme::Palette::default();
+    let focused = p.selection(true);
+    let idle = p.selection(false);
     assert_ne!(focused, idle, "both panes claim the keyboard equally");
     assert_ne!(
         idle,

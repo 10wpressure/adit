@@ -12,6 +12,7 @@ mod draw;
 mod keys;
 mod picker;
 mod restore;
+pub mod theme;
 
 use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyEventKind};
@@ -71,6 +72,8 @@ struct App {
     /// what this connection may do; shown so the pane never has to be
     /// trusted on faith
     access: Access,
+    /// every colour in the UI, by role. Widgets ask for meaning.
+    theme: theme::Palette,
     editor: EditorState,
     events: EditorEventHandler,
     result: QueryResult,
@@ -132,6 +135,7 @@ pub async fn run(
         previous: None,
         generation: Generation::FIRST,
         access: db.access(),
+        theme: theme::Palette::default(),
         db,
         editor: EditorState::new(Lines::from("SELECT 1")),
         events: EditorEventHandler::default(),
