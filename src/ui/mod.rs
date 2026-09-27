@@ -11,6 +11,7 @@ mod catalog;
 mod draw;
 mod keys;
 mod picker;
+mod restore;
 
 use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyEventKind};
@@ -113,6 +114,9 @@ impl App {
 pub async fn run(reg: Registry, active: &str, db: Arc<Db>) -> Result<()> {
     let profiles = reg.rows();
     let reg = Arc::new(Mutex::new(reg));
+    // installed before init, so a panic between here and the first frame is
+    // still cleaned up
+    let restore = restore::Restore::install();
     let mut terminal = ratatui::init();
     let (tx, mut rx) = mpsc::channel::<Msg>(32);
 
@@ -169,7 +173,9 @@ pub async fn run(reg: Registry, active: &str, db: Arc<Db>) -> Result<()> {
         }
     }
 
-    ratatui::restore();
+    // explicit, so the messages below are not written to a screen that is
+    // about to be torn down; the guard covers the paths that never get here
+    restore.now();
 
     cancel_in_flight(&app.db, app.running.take()).await;
     reg.lock().await.close_all().await;
