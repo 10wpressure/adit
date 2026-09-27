@@ -103,7 +103,11 @@ run = "cargo fmt --all --check"
 description = "Prove the binary actually launches and talks to a database"
 depends = ["up"]
 run = [
-  "cargo run --bin adit -- --dump",
+  # every engine, because the decimal check only covers the profile it runs
+  # against and it is the one assertion that must never quietly drift
+  "cargo run --bin adit -- -p ch-dev --dump",
+  "cargo run --bin adit -- -p pg-dev --dump",
+  "cargo run --bin adit -- -p my-dev --dump",
   "cargo run --bin adit -- --cancel-check",
   "cargo run --bin adit -- --readonly-check",
   "cargo run --bin adit -- --switch-check",

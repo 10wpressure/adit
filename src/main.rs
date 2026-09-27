@@ -123,6 +123,12 @@ async fn dump(db: &Db) -> Result<()> {
             "\nprecision check: {} (expected {EXPECT}, got {got})",
             if got == EXPECT { "PASS" } else { "FAIL" }
         );
+        // printing FAIL and exiting 0 is how a regression ships: `mise run
+        // smoke` succeeded either way until this was here
+        anyhow::ensure!(
+            got == EXPECT,
+            "decimal precision lost: expected {EXPECT}, got {got}"
+        );
     }
     Ok(())
 }
