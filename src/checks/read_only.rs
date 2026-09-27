@@ -117,7 +117,17 @@ pub async fn read_only_check() -> Result<()> {
     println!("read-only check (dev fixtures only)\n");
     let mut ok = detects_a_missing_guard().await;
     for e in [&CLICKHOUSE, &POSTGRES, &MYSQL] {
-        ok &= engine_phase(e).await;
+        // reachability is settled once, here. Inside the phases a connection
+        // that will not open is a result, not a reason to skip: refusing to
+        // open is exactly what an unverifiable read-only profile does.
+        let rw = match open(e.name, false).await {
+            Ok(rw) => rw,
+            Err(err) => {
+                println!("  {:<12} SKIP (no connection: {err:#})", e.name);
+                continue;
+            }
+        };
+        ok &= engine_phase(e, &rw).await;
         ok &= restricted_can_cancel(e).await;
     }
     println!("\n  readonly-check: {}", verdict(ok));
@@ -156,21 +166,24 @@ async fn detects_a_missing_guard() -> bool {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn engine_phase(e: &Engine) -> bool {
-    let Ok(rw) = open(e.name, false).await else {
-        println!("  {:<12} SKIP (no read-write connection)", e.name);
-        return true;
-    };
-    let Ok(ro) = open(e.name, true).await else {
-        println!("  {:<12} SKIP (no read-only connection)", e.name);
-        return true;
+async fn engine_phase(e: &Engine, rw: &Db) -> bool {
+    let ro = match open(e.name, true).await {
+        Ok(ro) => ro,
+        Err(err) => {
+            println!(
+                "  {:<12} FAIL (read-only connection refused: {err:#})",
+                e.name
+            );
+            return false;
+        }
     };
 
-    let before = count(&rw, e.count).await;
-    // both halves matter: a harness that opened a read-write connection by
-    // mistake would otherwise report verified=true, because verify_access is
-    // a no-op on a connection that never claimed to be read-only
-    let verified = ro.access().is_read_only() && ro.verify_access().await.is_ok();
+    let before = count(rw, e.count).await;
+    // opening at all is now the verification: the constructor refuses a
+    // read-only profile the server does not confirm. Still check the level,
+    // so a harness that opened a read-write connection by mistake cannot
+    // report this as proven.
+    let verified = ro.access().is_read_only();
     let reads = ro.query(e.count).await.is_ok();
     let catalog = ro.databases().await.is_ok_and(|d| !d.is_empty());
 
@@ -233,18 +246,18 @@ async fn engine_phase(e: &Engine) -> bool {
     // control for the batching result above: prove the driver refuses two
     // statements in one submission even with no guard in the way, so a
     // "refused" batch is not just the guard refusing the write inside it
-    let batching = batches_are_refused(e, &rw).await;
-    let reconnect = survives_a_dropped_connection(e, &rw).await;
+    let batching = batches_are_refused(e, rw).await;
+    let reconnect = survives_a_dropped_connection(e, rw).await;
 
-    let after = count(&rw, e.count).await;
-    let leftover = count(&rw, e.probe_left).await;
+    let after = count(rw, e.count).await;
+    let leftover = count(rw, e.probe_left).await;
 
     // control: the same statement, same fixture, guard off. Without this the
     // refusals above could just mean the table does not exist.
     let control = rw.query(e.writes[0]).await.is_ok();
     let restored = if control {
-        cleanup(&rw, e.name).await;
-        count(&rw, e.count).await == before
+        cleanup(rw, e.name).await;
+        count(rw, e.count).await == before
     } else {
         false
     };
@@ -345,10 +358,16 @@ async fn batches_are_refused(e: &Engine, rw: &Db) -> bool {
 /// reading, and `Db::kill` returns Ok for Postgres and MySQL whatever
 /// happens, so neither can fail this on its own.
 async fn restricted_can_cancel(e: &Engine) -> bool {
+    // the fixtures always define adit_ro, and the engine is known reachable by
+    // the time this runs, so a connection that will not open is a failure
     let (Ok(db), Ok(watcher)) = (open_restricted(e.name).await, open_restricted(e.name).await)
     else {
-        println!("  {:<12} SKIP restricted cancel", e.name);
-        return true;
+        println!(
+            "  {:<12} FAIL restricted cancel (adit_ro could not open a verified \
+             read-only connection)",
+            e.name
+        );
+        return false;
     };
 
     let id = format!("adit-ro-cancel-{}", std::process::id());
@@ -392,13 +411,7 @@ kill-accepted={killed} returned in {elapsed:?})",
 /// The least-privilege identity: read-only grants and nothing else.
 async fn open_restricted(name: &str) -> Result<Db> {
     match name {
-        "clickhouse" => Ok(Db::clickhouse(
-            CH,
-            "adit_ro",
-            "adit",
-            "adit_dev",
-            Access::ReadOnly,
-        )),
+        "clickhouse" => Db::clickhouse(CH, "adit_ro", "adit", "adit_dev", Access::ReadOnly).await,
         "postgres" => Db::postgres(PG_RO, Access::ReadOnly).await,
         _ => Db::mysql(MY_RO, Access::ReadOnly).await,
     }
@@ -431,7 +444,7 @@ async fn refusal(db: &Db, sql: &str, want: &str) -> Refusal {
 async fn open(name: &str, read_only: bool) -> Result<Db> {
     let access = Access::read_only(read_only);
     match name {
-        "clickhouse" => Ok(Db::clickhouse(CH, "adit", "adit", "adit_dev", access)),
+        "clickhouse" => Db::clickhouse(CH, "adit", "adit", "adit_dev", access).await,
         "postgres" => Db::postgres(PG, access).await,
         _ => Db::mysql(MY, access).await,
     }

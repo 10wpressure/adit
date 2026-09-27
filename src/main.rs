@@ -23,7 +23,7 @@ async fn main() -> Result<()> {
     if std::env::args().any(|a| a == "--cancel-check") {
         // starts from ClickHouse because the first phases read
         // system.processes; the Postgres and MySQL phases connect themselves
-        let ch = Db::clickhouse(URL, USER, PASS, "", Access::ReadWrite);
+        let ch = Db::clickhouse(URL, USER, PASS, "", Access::ReadWrite).await?;
         return checks::cancel::cancel_check(&ch).await;
     }
     if std::env::args().any(|a| a == "--readonly-check") {
@@ -52,7 +52,7 @@ async fn open(profile: Option<&str>) -> Result<(Db, String)> {
             path.display()
         );
         return Ok((
-            Db::clickhouse(URL, USER, PASS, "", Access::ReadWrite),
+            Db::clickhouse(URL, USER, PASS, "", Access::ReadWrite).await?,
             "dev".to_string(),
         ));
     }
@@ -62,20 +62,17 @@ async fn open(profile: Option<&str>) -> Result<(Db, String)> {
     let pw = p
         .resolve_password()
         .with_context(|| format!("resolving the password for profile {name:?}"))?;
+    // the constructors verify a read-only guard themselves, so a profile that
+    // asked for read-only and did not get it fails here rather than opening
     let access = Access::read_only(p.read_only);
     let db = match p.backend {
         adit::config::Backend::ClickHouse => {
-            Db::clickhouse(&p.url, &p.user, pw.expose(), &p.database, access)
+            Db::clickhouse(&p.url, &p.user, pw.expose(), &p.database, access).await
         }
-        adit::config::Backend::Postgres => Db::postgres(&p.url, access).await?,
-        adit::config::Backend::MySql => Db::mysql(&p.url, access).await?,
-    };
-
-    // before any user SQL can run: a profile that asked for read-only and did
-    // not get it must not open at all
-    db.verify_access().await.with_context(|| {
-        format!("profile {name:?} is configured read_only but the server did not confirm it")
-    })?;
+        adit::config::Backend::Postgres => Db::postgres(&p.url, access).await,
+        adit::config::Backend::MySql => Db::mysql(&p.url, access).await,
+    }
+    .with_context(|| format!("opening profile {name:?}"))?;
     Ok((db, name.to_string()))
 }
 

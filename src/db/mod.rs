@@ -80,29 +80,43 @@ pub(crate) fn redact_url(url: &str) -> String {
     }
 }
 
+/// Every constructor below verifies a read-only guard before returning, which
+/// is why they are all async and fallible even where connecting itself is not.
+/// The alternative — a separate `verify` the caller is trusted to remember —
+/// held for exactly as long as there was one call site: the UI draws its badge
+/// from `access()`, so an unverified read-only `Db` would claim a protection
+/// nobody established. The per-engine `connect` functions stay public and
+/// unverified for `--readonly-check`, which needs to build that exact
+/// connection on purpose.
 impl Db {
-    pub fn clickhouse(
+    pub async fn clickhouse(
         url: &str,
         user: &str,
         password: &str,
         database: &str,
         access: Access,
-    ) -> Self {
-        Db::ClickHouse(Box::new(ClickHouseDb::connect(
-            url, user, password, database, access,
-        )))
+    ) -> Result<Self> {
+        let db = ClickHouseDb::connect(url, user, password, database, access);
+        if access.is_read_only() {
+            db.verify_read_only().await?;
+        }
+        Ok(Db::ClickHouse(Box::new(db)))
     }
 
     pub async fn postgres(url: &str, access: Access) -> Result<Self> {
-        Ok(Db::Postgres(
-            PgDb::connect(url, QUERY_TIMEOUT, access).await?,
-        ))
+        let db = PgDb::connect(url, QUERY_TIMEOUT, access).await?;
+        if access.is_read_only() {
+            db.verify_read_only().await?;
+        }
+        Ok(Db::Postgres(db))
     }
 
     pub async fn mysql(url: &str, access: Access) -> Result<Self> {
-        Ok(Db::MySql(
-            MySqlDb::connect(url, QUERY_TIMEOUT, access).await?,
-        ))
+        let db = MySqlDb::connect(url, QUERY_TIMEOUT, access).await?;
+        if access.is_read_only() {
+            db.verify_read_only().await?;
+        }
+        Ok(Db::MySql(db))
     }
 
     pub fn access(&self) -> Access {
@@ -110,21 +124,6 @@ impl Db {
             Db::ClickHouse(c) => c.access(),
             Db::Postgres(p) => p.access(),
             Db::MySql(m) => m.access(),
-        }
-    }
-
-    /// Ask the server what it actually applied, and fail the connection when
-    /// the answer is not what a read-only profile promised. Called once,
-    /// before any user SQL can run, so a profile that cannot be enforced
-    /// never reaches the editor.
-    pub async fn verify_access(&self) -> Result<()> {
-        if !self.access().is_read_only() {
-            return Ok(());
-        }
-        match self {
-            Db::ClickHouse(c) => c.verify_read_only().await,
-            Db::Postgres(p) => p.verify_read_only().await,
-            Db::MySql(m) => m.verify_read_only().await,
         }
     }
 
@@ -218,16 +217,20 @@ impl Db {
 mod tests {
     use super::*;
 
-    #[test]
-    fn identifiers_are_quoted_per_engine() {
-        let ch = Db::clickhouse("http://x", "u", "p", "", Access::ReadWrite);
+    #[tokio::test]
+    async fn identifiers_are_quoted_per_engine() {
+        let ch = Db::clickhouse("http://x", "u", "p", "", Access::ReadWrite)
+            .await
+            .expect("a read-write ClickHouse client does no IO to build");
         assert_eq!(ch.quote(&["db", "tbl"]), "`db`.`tbl`");
         assert_eq!(ch.quote(&["we`ird"]), "`we``ird`");
     }
 
-    #[test]
-    fn only_postgres_reports_schemas() {
-        let ch = Db::clickhouse("http://x", "u", "p", "", Access::ReadWrite);
+    #[tokio::test]
+    async fn only_postgres_reports_schemas() {
+        let ch = Db::clickhouse("http://x", "u", "p", "", Access::ReadWrite)
+            .await
+            .expect("a read-write ClickHouse client does no IO to build");
         assert!(!ch.capabilities().has_schemas);
     }
 }
@@ -236,9 +239,11 @@ mod tests {
 mod backend_tests {
     use super::*;
 
-    #[test]
-    fn identifier_quoting_differs_by_engine() {
-        let ch = Db::clickhouse("http://x", "u", "p", "", Access::ReadWrite);
+    #[tokio::test]
+    async fn identifier_quoting_differs_by_engine() {
+        let ch = Db::clickhouse("http://x", "u", "p", "", Access::ReadWrite)
+            .await
+            .expect("a read-write ClickHouse client does no IO to build");
         assert_eq!(ch.quote(&["db", "t"]), "`db`.`t`");
         // postgres and mysql are covered once a connection can be built
         // without a server; quoting itself is pure and shares these rules

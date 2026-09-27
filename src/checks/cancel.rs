@@ -22,8 +22,8 @@ pub async fn cancel_check(db: &Db) -> Result<()> {
 
     let running = {
         let (id, cancel) = (id.clone(), cancel.clone());
-        let db2 = Db::clickhouse(URL, USER, PASS, "", Access::ReadWrite);
         tokio::spawn(async move {
+            let db2 = Db::clickhouse(URL, USER, PASS, "", Access::ReadWrite).await?;
             db2.query_cancellable(sql, &id, &cancel, std::time::Duration::from_secs(30))
                 .await
         })
@@ -81,8 +81,10 @@ async fn exit_phase(db: &Db) -> Result<bool> {
     let cancel = CancellationToken::new();
     {
         let (id, cancel) = (id.clone(), cancel.clone());
-        let db2 = Db::clickhouse(URL, USER, PASS, "", Access::ReadWrite);
         tokio::spawn(async move {
+            let Ok(db2) = Db::clickhouse(URL, USER, PASS, "", Access::ReadWrite).await else {
+                return;
+            };
             let _ = db2
                 .query_cancellable(
                     "SELECT sleep(3), number FROM numbers(20)",
@@ -186,7 +188,10 @@ async fn timeout_phase() -> bool {
     // 192.0.2.1 is TEST-NET-1: it black-holes rather than refusing, which is
     // what a dropped VPN route looks like. A 2s deadline here, with no outer
     // guard, so only our own timeout can end this.
-    let db = Db::clickhouse("http://192.0.2.1:8123", USER, PASS, "", Access::ReadWrite);
+    let Ok(db) = Db::clickhouse("http://192.0.2.1:8123", USER, PASS, "", Access::ReadWrite).await
+    else {
+        return false;
+    };
     let deadline = Duration::from_secs(2);
     let t0 = Instant::now();
     let r = db

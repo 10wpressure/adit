@@ -200,10 +200,19 @@ For PostgreSQL the backend pid is read *inside* the transaction on purpose:
 once a statement has run, `SET TRANSACTION READ WRITE` is refused, so that one
 read closes the last relax path.
 
-`Db::verify_access` asks the server what it actually applied — `readonly`,
-`transaction_read_only`, `@@transaction_read_only` — and `open()` calls it
-before the UI starts. A profile that asked for read-only and did not get it
-does not open, so no user SQL can run against an unguarded connection.
+Every `Db` constructor asks the server what it actually applied — `readonly`,
+`transaction_read_only`, `@@transaction_read_only` — and refuses to return a
+read-only connection the server does not confirm. This is why they are all
+`async` and fallible even where connecting itself is neither.
+
+Verification used to be a separate `Db::verify_access` that `main::open` was
+trusted to call. That held for exactly as long as there was one call site. The
+status bar draws its badge from `access()`, so a `Db` built anywhere else would
+have claimed a protection nobody established — and the connection registry
+is a second construction path, inside the UI, far from
+`main::open`. The invariant now lives in the constructor, where it cannot be
+forgotten. The per-engine `connect` functions stay public and unverified
+because `--readonly-check` builds that connection deliberately.
 
 There is deliberately no SQL keyword filter. It would be a text match
 presented as a permission, and the task this came from rules it out.
@@ -237,8 +246,13 @@ pass, because the next `INSERT` fails for a missing table. Alongside that:
   turns ClickHouse red on the row count (1→1) and the other two on elapsed
   time (3.8s) — each assertion catches a case the other misses.
 
-Removing the guard takes every write counter to zero and exits non-zero. Both
-negative controls were run, not reasoned about.
+Removing the guard now stops the read-only connections opening at all, so the
+check reports the refusal and its measured value (`readonly="0"`,
+`transaction_read_only="off"`, `@@transaction_read_only="0"`) and exits
+non-zero. Reachability is decided once per engine before the phases run:
+inside them, a connection that will not open is a result, never a skip. An
+earlier version skipped, which turned the failure this whole task is about
+into a pass. All three negative controls were run, not reasoned about.
 
 An unconfirmed cancel reaches the status bar through `QueryResult::cancel_error`
 rather than `stderr`, which goes nowhere while the TUI owns the screen. A
