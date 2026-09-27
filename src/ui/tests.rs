@@ -582,3 +582,40 @@ fn an_error_message_cannot_write_escape_sequences() {
     }
     assert!(out.contains(r"\u{1b}"), "the escape was dropped, not shown");
 }
+
+/// `SELECT 1, 1` and `SELECT 1 AS "", 2 AS ""` are legal. Columns are
+/// positional here, so duplicates must stay distinct rather than collapsing.
+#[test]
+fn duplicate_and_empty_column_names_stay_separate() {
+    let r = QueryResult {
+        columns: vec![
+            ("n".into(), "Int64".into()),
+            ("n".into(), "Int64".into()),
+            (String::new(), "Int64".into()),
+        ],
+        rows: vec![vec!["1".into(), "2".into(), "3".into()]],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    assert_eq!(a.widths.len(), 3, "a column was lost");
+    let out = render(&mut a, 100, 16);
+    let row = out
+        .lines()
+        .find(|l| l.contains('1') && l.contains('2') && l.contains('3'))
+        .unwrap_or_default();
+    assert!(!row.is_empty(), "the row did not render:\n{out}");
+}
+
+/// An empty result still has to describe its shape, or "no rows" and
+/// "no columns" become indistinguishable.
+#[test]
+fn an_empty_result_keeps_its_columns() {
+    let r = QueryResult {
+        columns: vec![("id".into(), "Int64".into())],
+        rows: Vec::new(),
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    assert_eq!(a.widths.len(), 1);
+    assert!(render(&mut a, 60, 12).contains("id"));
+}
