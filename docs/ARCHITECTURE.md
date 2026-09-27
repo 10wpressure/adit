@@ -154,6 +154,27 @@ Test server process disappearance for confirmed cancellation, denied/timeout
 cancellation, reconnect races, unreachable hosts, slow consumers and oversized
 rows. Future PostgreSQL/MySQL cancellation mechanisms need their own validation.
 
+## Startup cost
+
+`ADIT_TIMING=1` prints two splits to stderr: `connected`, and `first frame`.
+They are separate because only the second is ours — connecting is network,
+and over a tunnel to a remote database it will dominate.
+
+Release build, this Mac, against `dev/compose.yaml`, five runs per engine
+(`mise run timing`):
+
+| engine | connected | first frame | ours |
+| --- | --- | --- | --- |
+| ClickHouse | 3.6–5.8 ms | 4.8–7.7 ms | 1.2–1.9 ms |
+| PostgreSQL | 4.1–9.2 ms | 5.6–10.8 ms | 1.5–1.7 ms |
+| MySQL | 2.8–4.7 ms | 4.1–6.0 ms | 1.3–1.4 ms |
+
+Against the 100 ms target in the MVP, with about thirteen times the
+budget spare. These are localhost connections; the `connected` column is the
+one that will grow on a real endpoint, which is why it is reported apart.
+Measured rather than inherited — no comparison against another tool's
+published numbers.
+
 ## Connections and switching
 
 Profiles are opened on first use and kept in a `conn::Registry`. Reconnecting

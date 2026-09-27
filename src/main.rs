@@ -13,9 +13,13 @@ const PASS: &str = "adit";
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let started = std::time::Instant::now();
     let args: Vec<String> = std::env::args().collect();
     let profile = flag(&args, "--profile").or_else(|| flag(&args, "-p"));
     let (reg, active, db) = open(profile.as_deref()).await?;
+    // connecting is network and possibly a GPG prompt, so it is reported
+    // apart from the frame: the 100 ms target is ours, not the server's
+    adit::timing("connected", started.elapsed());
 
     // `adit --dump` prints catalog and a sample query without a TTY, so the
     // data path can be exercised in CI and from scripts.
@@ -35,7 +39,7 @@ async fn main() -> Result<()> {
         return checks::read_only::read_only_check().await;
     }
 
-    adit::ui::run(reg, &active, db).await
+    adit::ui::run(reg, &active, db, started).await
 }
 
 /// Value of `--name value`, if present.

@@ -111,7 +111,12 @@ impl App {
     }
 }
 
-pub async fn run(reg: Registry, active: &str, db: Arc<Db>) -> Result<()> {
+pub async fn run(
+    reg: Registry,
+    active: &str,
+    db: Arc<Db>,
+    started: std::time::Instant,
+) -> Result<()> {
     let profiles = reg.rows();
     let reg = Arc::new(Mutex::new(reg));
     // installed before init, so a panic between here and the first frame is
@@ -148,8 +153,13 @@ pub async fn run(reg: Registry, active: &str, db: Arc<Db>) -> Result<()> {
 
     let mut term_events = EventStream::new();
     let mut sweep = tokio::time::interval(SWEEP_EVERY);
+    let mut first_frame = None;
     loop {
         terminal.draw(|f| draw::draw(f, &mut app))?;
+        // the frame the user actually waits for; the catalog fills in later
+        if first_frame.is_none() {
+            first_frame = Some(started.elapsed());
+        }
 
         // patterns here must be irrefutable: select! disables a branch whose
         // pattern fails, so one resize event would kill input permanently
@@ -176,6 +186,9 @@ pub async fn run(reg: Registry, active: &str, db: Arc<Db>) -> Result<()> {
     // explicit, so the messages below are not written to a screen that is
     // about to be torn down; the guard covers the paths that never get here
     restore.now();
+    if let Some(at) = first_frame {
+        crate::timing("first frame", at);
+    }
 
     cancel_in_flight(&app.db, app.running.take()).await;
     reg.lock().await.close_all().await;

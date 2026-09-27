@@ -62,6 +62,18 @@ description = "Verify the connection registry: reuse, idle close, reopen"
 depends = ["up"]
 run = "cargo run -- --switch-check"
 
+[tasks.timing]
+description = "Measure startup on a release build (needs a tty, so via script)"
+depends = ["up"]
+run = """
+cargo build --release
+for i in 1 2 3 4 5; do
+  printf 'q' | script -q /dev/null env ADIT_TIMING=1 ./target/release/adit -p ch-dev 2>&1 \
+    | sed -e 's/\r//g' | grep -oE '(connected|first frame) at [0-9.]+m?s' | tr '\n' ' '
+  echo
+done
+"""
+
 [tasks.seed]
 description = "Fill the dev databases with deterministic fake data"
 depends = ["up"]
