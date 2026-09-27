@@ -3,28 +3,62 @@
 //! Shares the typed-row shape with Postgres but differs in catalog depth,
 //! identifier quoting and TLS handling.
 
+use super::access::{Access, MYSQL_SESSION_READ_ONLY};
 use super::{QueryResult, ROW_CAP};
 use anyhow::{Context, Result};
-use sqlx::{AssertSqlSafe, Column, Row, TypeInfo, mysql::MySqlPoolOptions, mysql::MySqlRow};
+use sqlx::{
+    AssertSqlSafe, Column, Connection, MySqlConnection, Row, TypeInfo, mysql::MySqlPoolOptions,
+    mysql::MySqlRow,
+};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub struct MySqlDb {
     pool: sqlx::MySqlPool,
+    access: Access,
 }
 
 impl MySqlDb {
     /// These servers commonly require TLS while presenting a self-signed
     /// certificate that Rust's TLS stack rejects, so callers usually want
     /// `?ssl-mode=REQUIRED`: encrypt, do not verify.
-    pub async fn connect(url: &str, deadline: Duration) -> Result<Self> {
+    pub async fn connect(url: &str, deadline: Duration, access: Access) -> Result<Self> {
         let pool = MySqlPoolOptions::new()
             .max_connections(4)
             .acquire_timeout(deadline)
             .connect(url)
             .await
             .with_context(|| format!("connecting to {}", super::redact_url(url)))?;
-        Ok(Self { pool })
+        Ok(Self { pool, access })
+    }
+
+    pub fn access(&self) -> Access {
+        self.access
+    }
+
+    /// `@@transaction_read_only` reports the session value, which is the one
+    /// that refuses DDL; the transaction's own access mode is not readable
+    /// this way, so do not be tempted to check it inside the transaction.
+    pub async fn verify_read_only(&self) -> Result<()> {
+        let r = self
+            .query_cancellable(
+                "SELECT @@transaction_read_only",
+                "",
+                &CancellationToken::new(),
+                super::QUERY_TIMEOUT,
+            )
+            .await
+            .context("checking that statements run read-only")?;
+        let got = r
+            .rows
+            .first()
+            .and_then(|c| c.first())
+            .map_or("", String::as_str);
+        anyhow::ensure!(
+            got == "1",
+            "statements run with @@transaction_read_only={got:?}; refusing to open a read-only connection"
+        );
+        Ok(())
     }
 
     pub async fn query_cancellable(
@@ -51,6 +85,35 @@ impl MySqlDb {
             });
         }
 
+        if !self.access.is_read_only() {
+            return self.run(&mut conn, sql, cancel, deadline).await;
+        }
+
+        // re-sent for every statement rather than once per connection: the
+        // user's own SQL may run SET SESSION TRANSACTION READ WRITE, and
+        // that would otherwise stay on this pooled connection
+        sqlx::raw_sql(MYSQL_SESSION_READ_ONLY)
+            .execute(&mut *conn)
+            .await
+            .context("entering read-only mode")?;
+        // the plain BEGIN inherits the session's access mode; it adds the
+        // refusal of SET TRANSACTION READ WRITE while a statement is in
+        // flight, which the session setting alone does not give
+        let mut tx = conn.begin().await.context("starting a transaction")?;
+        let out = self.run(&mut tx, sql, cancel, deadline).await;
+        // nothing was written, so a failed rollback is not worth replacing
+        // the query's own error with; dropping tx queues one too
+        let _ = tx.rollback().await;
+        out
+    }
+
+    async fn run(
+        &self,
+        conn: &mut MySqlConnection,
+        sql: &str,
+        cancel: &CancellationToken,
+        deadline: Duration,
+    ) -> Result<QueryResult> {
         // MySQL kills by connection id, so read it from the connection we
         // are about to run on
         let conn_id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")

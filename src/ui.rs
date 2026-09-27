@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use unicode_width::UnicodeWidthStr;
 
-use crate::db::{Db, QUERY_TIMEOUT, QueryResult, SHUTDOWN_GRACE};
+use crate::db::{Access, Db, QUERY_TIMEOUT, QueryResult, SHUTDOWN_GRACE};
 
 #[derive(Clone)]
 enum Node {
@@ -52,6 +52,9 @@ struct App {
     col_offset: usize,
     table: TableState,
     status: String,
+    /// what this connection may do; shown so the pane never has to be
+    /// trusted on faith
+    access: Access,
     focus: Focus,
     busy: bool,
     /// set while a query is in flight: (`query_id`, cancel handle)
@@ -80,6 +83,7 @@ pub async fn run(db: Db) -> Result<()> {
         col_offset: 0,
         table: TableState::default(),
         status: "loading catalog…".into(),
+        access: db.access(),
         focus: Focus::Catalog,
         busy: true,
         running: None,
@@ -553,9 +557,16 @@ fn draw(f: &mut Frame, app: &mut App) {
     } else {
         Span::from(" • ").fg(Color::Green)
     };
+    // read-only is the state worth trusting, so it is the one drawn calmly;
+    // a connection that can write says so in a colour that stops the eye
+    let access = Span::from(format!("{} ", app.access.label())).fg(match app.access {
+        Access::ReadOnly => Color::Cyan,
+        Access::ReadWrite => Color::Red,
+    });
     f.render_widget(
         Paragraph::new(Line::from(vec![
             left,
+            access,
             Span::from(app.status.clone()),
             Span::from("   "),
             Span::from(hints).dim(),
@@ -583,6 +594,7 @@ mod tests {
             col_offset: 0,
             table: TableState::default(),
             status: String::new(),
+            access: Access::ReadOnly,
             focus,
             busy: false,
             running: None,
@@ -688,6 +700,7 @@ mod render_perf {
                 result: r,
                 table: TableState::default(),
                 status: String::new(),
+                access: Access::ReadOnly,
                 focus: Focus::Results,
                 busy: false,
                 running: None,
@@ -830,6 +843,7 @@ mod truncation_tests {
             result: r,
             table: TableState::default(),
             status: String::new(),
+            access: Access::ReadOnly,
             focus: Focus::Results,
             busy: false,
             running: None,

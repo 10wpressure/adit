@@ -3,7 +3,7 @@
 //! `ClickHouse` is seeded directly. Postgres and `MySQL` have no backend in
 //! adit yet, so they are not seeded here.
 
-use adit::db::Db;
+use adit::db::{Access, Db};
 use adit::seed;
 use anyhow::{Context, Result};
 
@@ -22,7 +22,7 @@ async fn main() -> Result<()> {
         seed::SEED
     );
 
-    let db = Db::clickhouse(URL, USER, PASS, "");
+    let db = Db::clickhouse(URL, USER, PASS, "", Access::ReadWrite);
     let sql = data.clickhouse_sql();
     let mut applied = 0usize;
     for stmt in sql.split(";\n").filter(|s| !s.trim().is_empty()) {

@@ -36,3 +36,16 @@ INSERT INTO adit_dev.types_precision VALUES
 CREATE TABLE IF NOT EXISTS adit_dev.wide_rows ENGINE = MergeTree ORDER BY n AS
 SELECT number AS n, toString(number) AS s, number / 7 AS ratio
 FROM numbers(200000);
+
+-- Disposable target for the write-refusal probes in `adit --readonly-check`.
+-- One unconstrained column, so an INSERT can only fail for the reason under
+-- test, and TRUNCATE is a safe reset.
+CREATE TABLE IF NOT EXISTS adit_dev.write_probe (id Int64) ENGINE = MergeTree ORDER BY id;
+
+-- Least-privilege identity. The read-only checks run as `adit` (which can
+-- write) to prove the client-side guard refuses; they run as `adit_ro` to
+-- prove a restricted identity can still cancel its own query.
+CREATE USER IF NOT EXISTS adit_ro IDENTIFIED WITH plaintext_password BY 'adit';
+GRANT SELECT ON adit_dev.* TO adit_ro;
+GRANT SELECT ON system.* TO adit_ro;
+GRANT KILL QUERY ON *.* TO adit_ro;

@@ -28,6 +28,10 @@ CREATE TABLE types_precision (
 INSERT INTO types_precision VALUES
  (9223372036854775807, 18446744073709551615, 123456789.123456789012345678, 0.1);
 
+-- Disposable target for the write-refusal probes in `adit --readonly-check`.
+-- No primary key, so an INSERT can only fail for the reason under test.
+CREATE TABLE write_probe (id BIGINT);
+
 -- Read-only test user: proves enforcement without relying on client-side SET.
 CREATE USER IF NOT EXISTS 'adit_ro'@'%' IDENTIFIED BY 'adit';
 GRANT SELECT ON adit_dev.* TO 'adit_ro'@'%';

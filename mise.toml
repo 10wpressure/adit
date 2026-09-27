@@ -52,6 +52,11 @@ description = "Verify cancellation kills the query server-side"
 depends = ["up"]
 run = "cargo run -- --cancel-check"
 
+[tasks."readonly-check"]
+description = "Verify a read-only profile cannot write (dev fixtures only)"
+depends = ["up"]
+run = "cargo run -- --readonly-check"
+
 [tasks.seed]
 description = "Fill the dev databases with deterministic fake data"
 depends = ["up"]
@@ -83,6 +88,7 @@ depends = ["up"]
 run = [
   "cargo run --bin adit -- --dump",
   "cargo run --bin adit -- --cancel-check",
+  "cargo run --bin adit -- --readonly-check",
 ]
 
 [tasks.check]

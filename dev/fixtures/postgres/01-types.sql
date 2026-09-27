@@ -31,6 +31,10 @@ INSERT INTO types_precision VALUES
 CREATE SCHEMA reporting;
 CREATE TABLE reporting.daily AS SELECT g AS n, g * 1.5 AS v FROM generate_series(1, 1000) g;
 
+-- Disposable target for the write-refusal probes in `adit --readonly-check`.
+-- No primary key, so an INSERT can only fail for the reason under test.
+CREATE TABLE write_probe (id BIGINT);
+
 CREATE ROLE adit_ro LOGIN PASSWORD 'adit';
 GRANT CONNECT ON DATABASE adit_dev TO adit_ro;
 GRANT USAGE ON SCHEMA public, reporting TO adit_ro;

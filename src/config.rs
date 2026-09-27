@@ -40,9 +40,6 @@ pub enum Backend {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-// backend and read_only are parsed now and consumed when the second engine
-// and read-only enforcement land; allow until then
-#[allow(dead_code)]
 pub struct Profile {
     pub backend: Backend,
     pub url: String,
@@ -57,7 +54,9 @@ pub struct Profile {
     /// Environment variable holding the password.
     #[serde(default)]
     pub password_env: Option<String>,
-    /// Refuse writes. Enforcement is the backend's job; this is intent.
+    /// Refuse writes. This is the intent; `db::Access` turns it into a
+    /// server-side guard and refuses to connect if the server does not
+    /// confirm one.
     #[serde(default)]
     pub read_only: bool,
 }

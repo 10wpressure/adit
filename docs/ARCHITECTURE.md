@@ -167,6 +167,60 @@ to relax readonly through SET or per-query settings, including concurrent
 requests and reconnects. Verify that the restricted identity can cancel its own
 query. Never run write-refusal probes against real work databases.
 
+### What is implemented
+
+`read_only = true` in a profile becomes `db::Access::ReadOnly`, and each engine
+holds it differently. The mechanisms below were chosen by measurement against
+`dev/compose.yaml` — ClickHouse 25.8.33.6, PostgreSQL 17.11, MySQL 8.4.11 —
+and `adit --readonly-check` re-runs those measurements.
+
+| engine | guard | scope |
+| --- | --- | --- |
+| ClickHouse | `readonly=2` as a client setting | every request, including the catalog and `KILL QUERY` |
+| PostgreSQL | `START TRANSACTION READ ONLY` | one transaction per statement |
+| MySQL | `SET SESSION TRANSACTION READ ONLY` plus a transaction | re-sent before every statement |
+
+Three findings shaped that table:
+
+- ClickHouse `readonly=1` also refuses the *client's own* settings, so
+  `output_format_json_quote_decimals` stops arriving and decimals silently lose
+  precision. Level 2 accepts settings, refuses every write, and refuses to
+  lower itself: `SET readonly=0` and a trailing `SETTINGS readonly=0` both come
+  back as code 164. `KILL QUERY` is still permitted, so cancellation survives.
+- MySQL DDL **escapes a read-only transaction**. `CREATE TABLE` inside
+  `START TRANSACTION READ ONLY` succeeds, because MySQL commits the surrounding
+  transaction before running DDL. The session setting is what refuses it, which
+  is why MySQL needs both.
+- A session setting alone is not enough either, on any engine: it lives on one
+  pooled connection, is lost on reconnect, and the user's own SQL can undo it.
+  So the session setting is re-sent immediately before every statement, and the
+  transaction is opened per statement. This is the leak measured in dblab.
+
+For PostgreSQL the backend pid is read *inside* the transaction on purpose:
+once a statement has run, `SET TRANSACTION READ WRITE` is refused, so that one
+read closes the last relax path.
+
+`Db::verify_access` asks the server what it actually applied — `readonly`,
+`transaction_read_only`, `@@transaction_read_only` — and `open()` calls it
+before the UI starts. A profile that asked for read-only and did not get it
+does not open, so no user SQL can run against an unguarded connection.
+
+There is deliberately no SQL keyword filter. It would be a text match
+presented as a permission, and the task this came from rules it out.
+
+### What `--readonly-check` asserts
+
+Writes are attempted as the *writable* fixture user with `read_only = true`, so
+the guard is the only thing that can be refusing them. Each refusal must carry
+the engine's own read-only error text, not merely fail: a run that had been
+allowed to `DROP` the probe table would otherwise score its own damage as a
+pass, because the next `INSERT` fails for a missing table. The check also
+covers relax-then-write across two statements on one pool, eight concurrent
+writes, multi-statement submission, a stray-table sweep, a write control on a
+read-write connection, and cancellation as the restricted identity. Removing
+the guard takes every counter to zero and exits non-zero — verified, not
+assumed.
+
 TLS verification is the default; support custom CAs. An explicit per-profile
 skip-verification option needs a visible warning and must never be an automatic
 fallback. Verify compatibility against the selected endpoint and driver rather

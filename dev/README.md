@@ -51,9 +51,20 @@ Each engine seeds on first start from `fixtures/<engine>/`:
   turns `123456789.123456789012345678` into `123456789.1234568`.
 - **`wide_rows`** / **`reporting.daily`** — enough rows to exercise paging and
   virtualised rendering.
-- **read-only roles** (`adit_ro`) on MySQL and PostgreSQL, so read-only
+- **`write_probe`** — one unconstrained `BIGINT` column on all three engines.
+  The write-refusal probes aim here, so a refused `INSERT` can only have been
+  refused for the reason under test.
+- **read-only identities** (`adit_ro`) on all three engines, so read-only
   enforcement can be tested against real server-side permissions rather than
-  a client-side `SET` that leaks under concurrency.
+  a client-side `SET` that leaks under concurrency. The ClickHouse one also
+  holds `KILL QUERY`, which is what proves a least-privilege identity can stop
+  its own query without an administrator credential.
+
+`adit --readonly-check` (or `mise run readonly-check`) exercises all of this.
+It writes only to `write_probe` and cleans up after itself, but it is still a
+write-refusal probe: never point it at anything but this stack. If a run is
+interrupted mid-way it can leave an `adit_ro_probe` table behind, which the
+next run reports as `stray-tables`; `mise run reset` clears it.
 
 PostgreSQL also gets a `reporting` schema — it is the only target engine with
 a three-level catalog, so the tree model needs it.

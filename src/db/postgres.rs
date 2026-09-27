@@ -3,25 +3,58 @@
 //! Unlike `ClickHouse`, sqlx gives typed rows with runtime metadata, so
 //! values are converted to text here rather than parsed out of a stream.
 
+use super::access::{Access, PG_BEGIN_READ_ONLY};
 use super::{QueryResult, ROW_CAP};
 use anyhow::{Context, Result};
-use sqlx::{AssertSqlSafe, Column, Row, TypeInfo, postgres::PgPoolOptions, postgres::PgRow};
+use sqlx::{
+    AssertSqlSafe, Column, Connection, PgConnection, Row, TypeInfo, postgres::PgPoolOptions,
+    postgres::PgRow,
+};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub struct PgDb {
     pool: sqlx::PgPool,
+    access: Access,
 }
 
 impl PgDb {
-    pub async fn connect(url: &str, deadline: Duration) -> Result<Self> {
+    pub async fn connect(url: &str, deadline: Duration, access: Access) -> Result<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .acquire_timeout(deadline)
             .connect(url)
             .await
             .with_context(|| format!("connecting to {}", super::redact_url(url)))?;
-        Ok(Self { pool })
+        Ok(Self { pool, access })
+    }
+
+    pub fn access(&self) -> Access {
+        self.access
+    }
+
+    /// Runs through the same guarded path the user's SQL takes, so it proves
+    /// the guard rather than reading a setting on some other connection.
+    pub async fn verify_read_only(&self) -> Result<()> {
+        let r = self
+            .query_cancellable(
+                "SELECT current_setting('transaction_read_only')",
+                "",
+                &CancellationToken::new(),
+                super::QUERY_TIMEOUT,
+            )
+            .await
+            .context("checking that statements run read-only")?;
+        let got = r
+            .rows
+            .first()
+            .and_then(|c| c.first())
+            .map_or("", String::as_str);
+        anyhow::ensure!(
+            got == "on",
+            "statements run with transaction_read_only={got:?}; refusing to open a read-only connection"
+        );
+        Ok(())
     }
 
     pub async fn query_cancellable(
@@ -50,8 +83,33 @@ impl PgDb {
             });
         }
 
+        if !self.access.is_read_only() {
+            return self.run(&mut conn, sql, cancel, deadline).await;
+        }
+
+        let mut tx = conn
+            .begin_with(PG_BEGIN_READ_ONLY)
+            .await
+            .context("starting a read-only transaction")?;
+        let out = self.run(&mut tx, sql, cancel, deadline).await;
+        // nothing was written, so a failure to roll back is not worth
+        // replacing the query's own error with; dropping tx queues one too
+        let _ = tx.rollback().await;
+        out
+    }
+
+    async fn run(
+        &self,
+        conn: &mut PgConnection,
+        sql: &str,
+        cancel: &CancellationToken,
+        deadline: Duration,
+    ) -> Result<QueryResult> {
         // Postgres identifies a query by the backend serving it, so the id
-        // comes from this connection rather than from the caller
+        // comes from this connection rather than from the caller. Under the
+        // read-only guard this doubles as the first statement of the
+        // transaction, which is what freezes its access mode: after it,
+        // SET TRANSACTION READ WRITE is refused.
         let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *conn)
             .await

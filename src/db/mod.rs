@@ -3,6 +3,7 @@
 //! One enum rather than a trait object: the set of engines is known to this
 //! binary, so exhaustive matching is worth more than open extensibility.
 
+pub mod access;
 pub mod clickhouse;
 pub mod mysql;
 pub mod postgres;
@@ -11,6 +12,7 @@ use anyhow::Result;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+pub use access::Access;
 pub use clickhouse::ClickHouseDb;
 pub use mysql::MySqlDb;
 pub use postgres::PgDb;
@@ -75,18 +77,51 @@ pub(crate) fn redact_url(url: &str) -> String {
 }
 
 impl Db {
-    pub fn clickhouse(url: &str, user: &str, password: &str, database: &str) -> Self {
+    pub fn clickhouse(
+        url: &str,
+        user: &str,
+        password: &str,
+        database: &str,
+        access: Access,
+    ) -> Self {
         Db::ClickHouse(Box::new(ClickHouseDb::connect(
-            url, user, password, database,
+            url, user, password, database, access,
         )))
     }
 
-    pub async fn postgres(url: &str) -> Result<Self> {
-        Ok(Db::Postgres(PgDb::connect(url, QUERY_TIMEOUT).await?))
+    pub async fn postgres(url: &str, access: Access) -> Result<Self> {
+        Ok(Db::Postgres(
+            PgDb::connect(url, QUERY_TIMEOUT, access).await?,
+        ))
     }
 
-    pub async fn mysql(url: &str) -> Result<Self> {
-        Ok(Db::MySql(MySqlDb::connect(url, QUERY_TIMEOUT).await?))
+    pub async fn mysql(url: &str, access: Access) -> Result<Self> {
+        Ok(Db::MySql(
+            MySqlDb::connect(url, QUERY_TIMEOUT, access).await?,
+        ))
+    }
+
+    pub fn access(&self) -> Access {
+        match self {
+            Db::ClickHouse(c) => c.access(),
+            Db::Postgres(p) => p.access(),
+            Db::MySql(m) => m.access(),
+        }
+    }
+
+    /// Ask the server what it actually applied, and fail the connection when
+    /// the answer is not what a read-only profile promised. Called once,
+    /// before any user SQL can run, so a profile that cannot be enforced
+    /// never reaches the editor.
+    pub async fn verify_access(&self) -> Result<()> {
+        if !self.access().is_read_only() {
+            return Ok(());
+        }
+        match self {
+            Db::ClickHouse(c) => c.verify_read_only().await,
+            Db::Postgres(p) => p.verify_read_only().await,
+            Db::MySql(m) => m.verify_read_only().await,
+        }
     }
 
     // ClickHouse and MySQL happen to agree today; keeping the arms apart
@@ -181,14 +216,14 @@ mod tests {
 
     #[test]
     fn identifiers_are_quoted_per_engine() {
-        let ch = Db::clickhouse("http://x", "u", "p", "");
+        let ch = Db::clickhouse("http://x", "u", "p", "", Access::ReadWrite);
         assert_eq!(ch.quote(&["db", "tbl"]), "`db`.`tbl`");
         assert_eq!(ch.quote(&["we`ird"]), "`we``ird`");
     }
 
     #[test]
     fn only_postgres_reports_schemas() {
-        let ch = Db::clickhouse("http://x", "u", "p", "");
+        let ch = Db::clickhouse("http://x", "u", "p", "", Access::ReadWrite);
         assert!(!ch.capabilities().has_schemas);
     }
 }
@@ -199,7 +234,7 @@ mod backend_tests {
 
     #[test]
     fn identifier_quoting_differs_by_engine() {
-        let ch = Db::clickhouse("http://x", "u", "p", "");
+        let ch = Db::clickhouse("http://x", "u", "p", "", Access::ReadWrite);
         assert_eq!(ch.quote(&["db", "t"]), "`db`.`t`");
         // postgres and mysql are covered once a connection can be built
         // without a server; quoting itself is pure and shares these rules

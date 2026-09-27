@@ -1,6 +1,7 @@
 //! `ClickHouse` over HTTP. Results arrive as a text byte stream, not typed
 //! rows, so every value is rendered to `String` here.
 
+use super::access::{Access, CLICKHOUSE_READONLY};
 use super::{QUERY_TIMEOUT, QueryResult, ROW_CAP, render_cell};
 use anyhow::{Context, Result};
 use clickhouse::{Client, Compression};
@@ -9,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 pub struct ClickHouseDb {
     client: Client,
+    access: Access,
 }
 
 /// Longer than `QUERY_TIMEOUT` so the client normally kills first; this only
@@ -16,7 +18,7 @@ pub struct ClickHouseDb {
 const MAX_EXECUTION_TIME: &str = "60";
 
 impl ClickHouseDb {
-    pub fn connect(url: &str, user: &str, password: &str, database: &str) -> Self {
+    pub fn connect(url: &str, user: &str, password: &str, database: &str, access: Access) -> Self {
         let mut client = Client::default()
             .with_url(url)
             .with_user(user)
@@ -31,7 +33,37 @@ impl ClickHouseDb {
         if !database.is_empty() {
             client = client.with_database(database);
         }
-        Self { client }
+        // on the client, not per query, so the catalog, the kill path and
+        // anything added later inherit it without remembering to
+        if access.is_read_only() {
+            client = client.with_setting(CLICKHOUSE_READONLY.0, CLICKHOUSE_READONLY.1);
+        }
+        Self { client, access }
+    }
+
+    pub fn access(&self) -> Access {
+        self.access
+    }
+
+    /// Read back the setting the server applied to a request of ours. The
+    /// value cannot be lowered by the SQL we go on to send, so seeing `2`
+    /// here is enough.
+    pub async fn verify_read_only(&self) -> Result<()> {
+        let r = self
+            .query("SELECT value FROM system.settings WHERE name = 'readonly'")
+            .await
+            .context("asking the server which readonly level it applied")?;
+        let got = r
+            .rows
+            .first()
+            .and_then(|c| c.first())
+            .map_or("", String::as_str);
+        anyhow::ensure!(
+            got == CLICKHOUSE_READONLY.1,
+            "server applied readonly={got:?}, expected {:?}; refusing to open a read-only connection",
+            CLICKHOUSE_READONLY.1
+        );
+        Ok(())
     }
 
     /// the crate reads `?` as a bind placeholder; we never bind, so escape it
