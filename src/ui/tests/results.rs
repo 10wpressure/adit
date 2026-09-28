@@ -1,0 +1,198 @@
+//! The results grid: widths, clipping, escaping and copying.
+
+use super::*;
+
+#[test]
+fn wide_chars_are_clipped_to_the_column() {
+    // column is 6 cells; 日本語日本語 is 6 chars = 12 cells
+    let r = QueryResult {
+        columns: vec![("c".into(), String::new())],
+        rows: vec![vec!["日本語日本語".into()]],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    a.widths = vec![6];
+    let out = render(&mut a, 60, 20);
+    let line = out.lines().find(|l| l.contains('日')).unwrap_or("");
+    let cjk = line
+        .chars()
+        .filter(|c| *c == '日' || *c == '本' || *c == '語')
+        .count();
+    assert!(cjk <= 3, "wrote {cjk} wide glyphs into a 6-cell column");
+}
+#[test]
+fn long_ascii_is_clipped_to_the_column() {
+    let r = QueryResult {
+        columns: vec![("c".into(), String::new())],
+        rows: vec![vec!["x".repeat(500)]],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    a.widths = vec![10];
+    let out = render(&mut a, 60, 20);
+    let worst = out.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+    assert!(
+        worst <= 60,
+        "a line ran to {worst} cells in a 60-cell terminal"
+    );
+}
+/// The bug behind the leftover glyphs. A raw TAB moves the terminal's cursor
+/// to the next tab stop, so the rest of the line lands in cells ratatui does
+/// not know it wrote; the diff never corrects them, and the mess survives
+/// until a resize forces a full repaint. No control character may reach the
+/// buffer.
+#[test]
+fn control_characters_never_reach_the_terminal() {
+    let hostile = QueryResult {
+        columns: vec![("na\tme".into(), "String".into())],
+        rows: vec![
+            vec!["line1\nline2\tline3".into()],
+            vec!["esc\x1b[31mred".into()],
+            vec!["cr\rback".into()],
+            vec!["nul\0byte".into()],
+        ],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, hostile);
+    let out = render(&mut a, 90, 20);
+    for (i, c) in out.chars().enumerate() {
+        assert!(
+            !c.is_control() || c == '\n',
+            "control U+{:04X} reached the buffer at {i}",
+            c as u32
+        );
+    }
+    assert!(out.contains(r"\t"), "the tab was dropped rather than shown");
+    assert!(
+        out.contains(r"\n"),
+        "the newline was dropped rather than shown"
+    );
+    assert!(
+        out.contains(r"\u{1b}"),
+        "the escape was dropped rather than shown"
+    );
+}
+/// Widths are measured on what is drawn, or an escaped cell overflows its
+/// column and the same desync happens a different way.
+#[test]
+fn widths_measure_the_escaped_form() {
+    let r = QueryResult {
+        columns: vec![("c".into(), String::new())],
+        rows: vec![vec!["a\tb".into()]],
+        ..Default::default()
+    };
+    // "a\tb" is 3 chars raw but renders as 4
+    assert!(draw::column_widths(&r)[0] >= 4);
+}
+#[test]
+fn ordinary_text_is_untouched_and_not_reallocated() {
+    let s = "Ünïcödé — 日本語 — عربى 🙂";
+    assert!(matches!(draw::display(s), std::borrow::Cow::Borrowed(_)));
+    assert_eq!(draw::display(s), s);
+}
+/// An error message comes from the server too. The cells were escaped; the
+/// status line rendered whatever the server said, straight through.
+#[test]
+fn an_error_message_cannot_write_escape_sequences() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let g = a.generation;
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Status("boom \x1b[2J\x07 and a \ttab".into())),
+    );
+    let out = render(&mut a, 120, 24);
+    for c in out.chars() {
+        assert!(
+            !c.is_control() || c == '\n',
+            "control U+{:04X} reached the buffer from an error message",
+            c as u32
+        );
+    }
+    assert!(out.contains(r"\u{1b}"), "the escape was dropped, not shown");
+}
+/// `SELECT 1, 1` and `SELECT 1 AS "", 2 AS ""` are legal. Columns are
+/// positional here, so duplicates must stay distinct rather than collapsing.
+#[test]
+fn duplicate_and_empty_column_names_stay_separate() {
+    let r = QueryResult {
+        columns: vec![
+            ("n".into(), "Int64".into()),
+            ("n".into(), "Int64".into()),
+            (String::new(), "Int64".into()),
+        ],
+        rows: vec![vec!["1".into(), "2".into(), "3".into()]],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    assert_eq!(a.widths.len(), 3, "a column was lost");
+    let out = render(&mut a, 100, 16);
+    let row = out
+        .lines()
+        .find(|l| l.contains('1') && l.contains('2') && l.contains('3'))
+        .unwrap_or_default();
+    assert!(!row.is_empty(), "the row did not render:\n{out}");
+}
+/// An empty result still has to describe its shape, or "no rows" and
+/// "no columns" become indistinguishable.
+#[test]
+fn an_empty_result_keeps_its_columns() {
+    let r = QueryResult {
+        columns: vec![("id".into(), "Int64".into())],
+        rows: Vec::new(),
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    assert_eq!(a.widths.len(), 1);
+    assert!(render(&mut a, 60, 12).contains("id"));
+}
+/// The point of sanitising at render time: what is drawn is escaped, what
+/// is copied is the value. A clipboard full of `\t` would be useless.
+#[test]
+fn a_copied_cell_is_the_value_not_what_was_drawn() {
+    let raw = "line1\nline2\tline3";
+    let r = QueryResult {
+        columns: vec![("c".into(), "String".into())],
+        rows: vec![vec![raw.to_string()]],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    a.row = 0;
+
+    assert_eq!(selected_cell(&a), Some(raw), "the escaped form was copied");
+    // and the drawn form is still escaped
+    assert!(render(&mut a, 80, 12).contains(r"\t"));
+}
+#[test]
+fn copying_follows_the_horizontal_position() {
+    let r = QueryResult {
+        columns: vec![("a".into(), "T".into()), ("b".into(), "T".into())],
+        rows: vec![vec!["first".into(), "second".into()]],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    a.row = 0;
+    assert_eq!(selected_cell(&a), Some("first"));
+    a.col_offset = 1;
+    assert_eq!(selected_cell(&a), Some("second"));
+}
+/// Tab separated so it pastes into a spreadsheet and survives commas in the
+/// data, which `torture` has.
+#[test]
+fn a_copied_row_is_tab_separated() {
+    let r = QueryResult {
+        columns: vec![("a".into(), "T".into()), ("b".into(), "T".into())],
+        rows: vec![vec!["x,y".into(), "z".into()]],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    a.row = 0;
+    assert_eq!(selected_row(&a).as_deref(), Some("x,y\tz"));
+}
+#[test]
+fn copying_an_empty_result_says_so_rather_than_panicking() {
+    let mut a = app(Focus::Results, EditorMode::Normal);
+    assert_eq!(selected_cell(&a), None);
+    assert_eq!(selected_row(&a), None);
+    a.row = 5;
+    assert_eq!(selected_cell(&a), None, "an out-of-range row was accepted");
+}

@@ -1,0 +1,136 @@
+//! Tests that need a whole `App`. Narrower ones live beside their
+//! subject: tree shaping in `catalog`, scoring in `filter`, styles in
+//! `theme`. The helpers here are shared by the files below.
+
+mod connections;
+mod editing;
+mod filter;
+mod performance;
+mod results;
+
+use super::*;
+use crate::conn::ProfileRow;
+use crate::db::Creds;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use edtui::EditorMode;
+use ratatui::{Terminal, backend::TestBackend};
+/// One place to build an `App`, so adding a field does not mean finding every
+/// literal in the file — which is how a duplicate field got in here once.
+fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
+    let mut editor = EditorState::new(Lines::from("SELECT 1"));
+    editor.mode = mode;
+    let widths = draw::column_widths(&result);
+    App {
+        catalogs: HashMap::new(),
+        active: "ch-dev".into(),
+        profiles: vec![
+            ProfileRow {
+                name: "ch-dev".into(),
+                production: false,
+            },
+            ProfileRow {
+                name: "pg-prod".into(),
+                production: true,
+            },
+        ],
+        previous: None,
+        generation: Generation::FIRST,
+        db: Some(test_db()),
+        access: Access::ReadOnly,
+        theme: theme::Palette::default(),
+        editor,
+        events: EditorEventHandler::default(),
+        result,
+        result_from: "ch-dev".into(),
+        widths,
+        col_offset: 0,
+        row: 0,
+        row_offset: 0,
+        visible_rows: 20,
+        result_epoch: 0,
+        drawn: draw::Drawn::default(),
+        status: String::new(),
+        focus,
+        busy: false,
+        running: None,
+        picker: None,
+        confirm: None,
+    }
+}
+fn app(focus: Focus, mode: EditorMode) -> App {
+    app_with(focus, mode, QueryResult::default())
+}
+/// A read-write `ClickHouse` client does no IO to build, so this never touches
+/// the network.
+fn test_db() -> Arc<Db> {
+    Arc::new(
+        futures::executor::block_on(Db::clickhouse(
+            "http://x",
+            Creds::default(),
+            Access::ReadWrite,
+        ))
+        .expect("building a ClickHouse client is offline"),
+    )
+}
+/// `apply` with a channel nothing reads: these tests assert state, and a
+/// dropped receiver only makes the spawned sends no-ops.
+fn apply_t(app: &mut App, msg: Msg) {
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+    apply(app, msg, &tx);
+}
+fn key(c: char, ctrl: bool) -> KeyEvent {
+    KeyEvent::new(
+        KeyCode::Char(c),
+        if ctrl {
+            KeyModifiers::CONTROL
+        } else {
+            KeyModifiers::NONE
+        },
+    )
+}
+fn render(app: &mut App, w: u16, h: u16) -> String {
+    let mut t = Terminal::new(TestBackend::new(w, h)).expect("test backend");
+    t.draw(|f| draw::draw(f, app)).expect("draw");
+    let buf = t.backend().buffer().clone();
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+#[derive(Clone, Default)]
+struct Tap(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for Tap {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("tap").extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl Tap {
+    fn take(&self) -> usize {
+        let mut g = self.0.lock().expect("tap");
+        let n = g.len();
+        g.clear();
+        n
+    }
+}
+fn press_catalog(a: &mut App, keys: &str) {
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+    let reg = Arc::new(Mutex::new(crate::conn::Registry::new(
+        crate::config::Config::default(),
+    )));
+    for ch in keys.chars() {
+        let k = if ch == '\u{1b}' {
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+        } else {
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)
+        };
+        keys::handle_key(a, k, &reg, &tx);
+    }
+}
