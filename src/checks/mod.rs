@@ -21,9 +21,8 @@ fn profile(backend: Backend, url: &str) -> Profile {
         database: "adit_dev".into(),
         // a real command, so the blocking-thread resolution path is exercised
         password_command: Some("printf adit".into()),
-        password_env: None,
         read_only: Some(false),
-        production: None,
+        ..Profile::default()
     }
 }
 

@@ -255,25 +255,28 @@ impl Registry {
 /// Resolve the password and connect. The password command runs on a blocking
 /// thread: it may be `gopass`, which means GPG, which means a pinentry prompt.
 async fn open(name: &str, profile: &Profile, access: Access) -> Result<Db> {
+    // one hop to the blocking pool for all of them: each may be a gopass
+    // call, which means GPG, which means a pinentry prompt
     let p = profile.clone();
-    let password = tokio::task::spawn_blocking(move || p.resolve_password())
+    let resolved = tokio::task::spawn_blocking(move || p.resolve())
         .await
-        .context("password command panicked")?
-        .with_context(|| format!("resolving the password for profile {name:?}"))?;
+        .context("a secret command panicked")?
+        .with_context(|| format!("resolving profile {name:?}"))?;
 
     // the same three fields reach every backend, so `user`, `password_command`
     // and `database` mean the same thing whichever engine a profile names.
     // They used to reach ClickHouse only: Postgres and MySQL took the url
     // verbatim, which meant the password had to be written into it.
     let creds = Creds {
-        user: &profile.user,
-        password: password.expose(),
+        user: resolved.user.expose(),
+        password: resolved.password.expose(),
         database: &profile.database,
     };
+    let url = resolved.url.expose();
     match profile.backend {
-        Backend::ClickHouse => Db::clickhouse(&profile.url, creds, access).await,
-        Backend::Postgres => Db::postgres(&profile.url, creds, access).await,
-        Backend::MySql => Db::mysql(&profile.url, creds, access).await,
+        Backend::ClickHouse => Db::clickhouse(url, creds, access).await,
+        Backend::Postgres => Db::postgres(url, creds, access).await,
+        Backend::MySql => Db::mysql(url, creds, access).await,
     }
     .with_context(|| format!("opening profile {name:?}"))
 }
@@ -289,9 +292,9 @@ mod tests {
             user: String::new(),
             database: String::new(),
             password_command: None,
-            password_env: None,
             read_only: None,
             production,
+            ..Profile::default()
         }
     }
 
@@ -346,9 +349,9 @@ mod access_tests {
             user: String::new(),
             database: String::new(),
             password_command: None,
-            password_env: None,
             read_only: None,
             production,
+            ..Profile::default()
         }
     }
 

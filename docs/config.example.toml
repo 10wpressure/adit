@@ -65,3 +65,23 @@ password_command = "printf adit"
 # user = "reader"
 # password_command = "gopass show -o db/orders-dev"
 # # read_only is inherited from default_access above; say it here to differ
+
+# Every field comes in three spellings: the value, a `_command` whose stdout
+# is the value, or an `_env` naming a variable. Exactly one per field —
+# setting two is refused at connect time rather than silently preferring one.
+#
+#   url / url_command / url_env
+#   user / user_command / user_env
+#   password_command / password_env      (no literal: that is the point)
+#
+# So a store holding a whole DSN needs no restructuring:
+#
+# [profiles.orders-dev]
+# backend = "mysql"
+# url_command = "gopass show -o db/orders-dev"
+#
+# If the stored DSN lacks them, these two usually matter for MySQL behind a
+# tunnel: ssl-mode=REQUIRED (encrypt, do not verify — a self-signed cert from
+# require_secure_transport is rejected outright by Rust's TLS) and
+# connect-timeout=5 (so a dropped route fails instead of hanging). A stored
+# `jdbc:mysql://…` will be refused with advice; adit wants the driver scheme.

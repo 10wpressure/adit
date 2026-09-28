@@ -58,18 +58,33 @@ pub enum Backend {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Profile {
     pub backend: Backend,
+    /// Every field below comes in three spellings: the value, a `_command`
+    /// whose stdout is the value, or a `_env` naming a variable that holds
+    /// it. Exactly one per field; two is a config bug and says so at load.
+    ///
+    /// The password has no literal spelling on purpose. A URL does, because
+    /// a throwaway `postgres://u:p@localhost/db` for a local stack is not
+    /// worth a secret store — but a URL that embeds a password is a
+    /// credential value, so a real one belongs in `url_command`.
+    #[serde(default)]
     pub url: String,
+    #[serde(default)]
+    pub url_command: Option<String>,
+    #[serde(default)]
+    pub url_env: Option<String>,
     #[serde(default)]
     pub user: String,
     #[serde(default)]
-    pub database: String,
-    /// Shell command whose stdout is the password, e.g.
-    /// `gopass show -o db/analytics`. Run at connect time only.
+    pub user_command: Option<String>,
+    #[serde(default)]
+    pub user_env: Option<String>,
+    /// e.g. `gopass show -o db/analytics`. Run at connect time only.
     #[serde(default)]
     pub password_command: Option<String>,
-    /// Environment variable holding the password.
     #[serde(default)]
     pub password_env: Option<String>,
+    #[serde(default)]
+    pub database: String,
     /// Refuse writes. Unset means "whatever `default_access` says", so a
     /// profile only carries this when it differs from the rest.
     #[serde(default)]
@@ -173,35 +188,119 @@ impl Profile {
     }
 
     /// Resolve the credential. Called when connecting, never when loading.
-    pub fn resolve_password(&self) -> Result<Secret> {
-        if let Some(var) = &self.password_env {
-            let v = std::env::var(var).with_context(|| format!("password_env {var} is not set"))?;
-            return Ok(Secret(v));
+    /// Everything needed to open a connection, with every command run and
+    /// every variable read. Called at connect time and never at load, so
+    /// opening adit with six profiles does not queue six GPG prompts.
+    pub fn resolve(&self) -> Result<Resolved> {
+        let url = one_of(
+            "url",
+            &self.url,
+            self.url_command.as_deref(),
+            self.url_env.as_deref(),
+        )?;
+        // the usual paste from a GUI client, and it will not parse
+        if url.expose().starts_with("jdbc:") {
+            bail!(
+                "url is a JDBC url; drop the leading `jdbc:` — adit speaks the \
+                 driver's own scheme, as in mysql://host:3306/db"
+            );
         }
-        if let Some(cmd) = &self.password_command {
-            return run_password_command(cmd);
-        }
-        Ok(Secret(String::new()))
+        Ok(Resolved {
+            url,
+            user: one_of(
+                "user",
+                &self.user,
+                self.user_command.as_deref(),
+                self.user_env.as_deref(),
+            )?,
+            // no literal spelling: a password in the config file is the one
+            // thing the indirection exists to prevent
+            password: one_of(
+                "password",
+                "",
+                self.password_command.as_deref(),
+                self.password_env.as_deref(),
+            )?,
+        })
     }
 }
 
-fn run_password_command(cmd: &str) -> Result<Secret> {
+impl Default for Profile {
+    /// Only so fixtures and future config writers can say
+    /// `Profile { backend, url, ..Default::default() }`. Adding a field has
+    /// broken every literal three times now.
+    fn default() -> Self {
+        Self {
+            backend: Backend::ClickHouse,
+            url: String::new(),
+            url_command: None,
+            url_env: None,
+            user: String::new(),
+            user_command: None,
+            user_env: None,
+            password_command: None,
+            password_env: None,
+            database: String::new(),
+            read_only: None,
+            production: None,
+        }
+    }
+}
+
+/// A profile with its commands run. Every field is a `Secret`: the URL can
+/// embed a password, and the username is not worth a second type.
+#[derive(Debug, Clone, Default)]
+pub struct Resolved {
+    pub url: Secret,
+    pub user: Secret,
+    pub password: Secret,
+}
+
+/// Take a field from exactly one of its three spellings.
+///
+/// Two sources set is a config bug, not a precedence question: silently
+/// preferring one is how someone edits the value that is being ignored and
+/// cannot work out why nothing changed.
+fn one_of(field: &str, literal: &str, command: Option<&str>, env: Option<&str>) -> Result<Secret> {
+    let given = [
+        (!literal.is_empty()).then_some(field.to_string()),
+        command.map(|_| format!("{field}_command")),
+        env.map(|_| format!("{field}_env")),
+    ];
+    let given: Vec<String> = given.into_iter().flatten().collect();
+    if given.len() > 1 {
+        bail!("{} are both set; choose one", given.join(" and "));
+    }
+    if let Some(cmd) = command {
+        return run_secret_command(cmd);
+    }
+    if let Some(var) = env {
+        let v = std::env::var(var)
+            .with_context(|| format!("{field}_env names {var}, which is not set"))?;
+        return Ok(Secret(v));
+    }
+    Ok(Secret(literal.to_owned()))
+}
+
+/// Run a command and take its stdout as a secret. Used for both the
+/// password and the whole URL; neither value is ever logged.
+fn run_secret_command(cmd: &str) -> Result<Secret> {
     let out = std::process::Command::new("sh")
         .arg("-c")
         .arg(cmd)
         .output()
-        .with_context(|| format!("running password_command: {cmd}"))?;
+        .with_context(|| format!("running: {cmd}"))?;
     if !out.status.success() {
         // stderr may name the secret store entry; the value itself is not here
         let err = String::from_utf8_lossy(&out.stderr);
-        bail!("password_command failed ({}): {}", out.status, err.trim());
+        bail!("secret command failed ({}): {}", out.status, err.trim());
     }
     let v = String::from_utf8(out.stdout)
-        .context("password_command produced non-utf8 output")?
+        .context("secret command produced non-utf8 output")?
         .trim_end_matches(['\n', '\r'])
         .to_string();
     if v.is_empty() {
-        bail!("password_command produced no output: {cmd}");
+        bail!("secret command produced no output: {cmd}");
     }
     Ok(Secret(v))
 }
@@ -298,8 +397,8 @@ password_env = "ADIT_TEST_PW"
         assert!(!marker.exists(), "load() must not run password_command");
 
         let (_, p) = c.select(Some("p")).unwrap();
-        p.resolve_password().ok();
-        assert!(marker.exists(), "resolve_password() should run it");
+        p.resolve().ok();
+        assert!(marker.exists(), "resolve() should run it");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -311,11 +410,10 @@ password_env = "ADIT_TEST_PW"
             user: String::new(),
             database: String::new(),
             password_command: Some("printf 'hunter2\\n'".into()),
-            password_env: None,
             read_only: Some(false),
-            production: None,
+            ..Profile::default()
         };
-        assert_eq!(p.resolve_password().unwrap().expose(), "hunter2");
+        assert_eq!(p.resolve().unwrap().password.expose(), "hunter2");
     }
 
     #[test]
@@ -326,10 +424,80 @@ password_env = "ADIT_TEST_PW"
             user: String::new(),
             database: String::new(),
             password_command: Some("true".into()),
-            password_env: None,
             read_only: Some(false),
-            production: None,
+            ..Profile::default()
         };
-        assert!(p.resolve_password().is_err());
+        assert!(p.resolve().is_err());
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    fn profile() -> Profile {
+        Profile {
+            backend: Backend::MySql,
+            ..Profile::default()
+        }
+    }
+
+    /// The store holds a DSN, not a bare password. Splitting one out of the
+    /// other in shell is a regex nobody should own.
+    #[test]
+    fn a_url_can_come_from_a_command() {
+        let p = Profile {
+            url_command: Some("printf 'mysql://u:p@h:3306/d'".into()),
+            ..profile()
+        };
+        let r = p.resolve().unwrap();
+        assert_eq!(r.url.expose(), "mysql://u:p@h:3306/d");
+    }
+
+    #[test]
+    fn a_user_can_come_from_a_command_too() {
+        let p = Profile {
+            url: "mysql://h/d".into(),
+            user_command: Some("printf reader".into()),
+            ..profile()
+        };
+        assert_eq!(p.resolve().unwrap().user.expose(), "reader");
+    }
+
+    /// Silently preferring one source is how someone edits the value that is
+    /// being ignored and cannot work out why nothing changed.
+    #[test]
+    fn two_sources_for_one_field_is_an_error() {
+        let p = Profile {
+            url: "mysql://h/d".into(),
+            url_command: Some("printf x".into()),
+            ..profile()
+        };
+        let e = format!("{:#}", p.resolve().unwrap_err());
+        assert!(e.contains("url and url_command"), "{e}");
+        assert!(e.contains("choose one"), "{e}");
+    }
+
+    /// The usual paste from a GUI client, and it will not parse.
+    #[test]
+    fn a_jdbc_url_is_refused_with_advice() {
+        let p = Profile {
+            url: "jdbc:mysql://h:3306/d".into(),
+            ..profile()
+        };
+        let e = format!("{:#}", p.resolve().unwrap_err());
+        assert!(e.contains("drop the leading"), "{e}");
+    }
+
+    /// A password still has no literal spelling.
+    #[test]
+    fn a_password_can_only_come_from_a_command_or_the_environment() {
+        // there is no literal `password` field to set — that is the point,
+        // and it is enforced by the struct rather than by this test
+        let p = Profile {
+            url: "mysql://h/d".into(),
+            ..profile()
+        };
+        assert_eq!(p.resolve().unwrap().password.expose(), "");
     }
 }
