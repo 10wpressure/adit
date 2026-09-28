@@ -18,11 +18,11 @@ pub struct ClickHouseDb {
 const MAX_EXECUTION_TIME: &str = "60";
 
 impl ClickHouseDb {
-    pub fn connect(url: &str, user: &str, password: &str, database: &str, access: Access) -> Self {
+    pub fn connect(url: &str, creds: super::Creds<'_>, access: Access) -> Self {
         let mut client = Client::default()
             .with_url(url)
-            .with_user(user)
-            .with_password(password)
+            .with_user(creds.user)
+            .with_password(creds.password)
             // text formats are not LZ4 framed; compression breaks fetch_bytes
             .with_compression(Compression::None)
             // without these, Decimal arrives as a JSON number and loses
@@ -30,8 +30,8 @@ impl ClickHouseDb {
             .with_setting("output_format_json_quote_decimals", "1")
             .with_setting("output_format_json_quote_64bit_integers", "1")
             .with_setting("max_execution_time", MAX_EXECUTION_TIME);
-        if !database.is_empty() {
-            client = client.with_database(database);
+        if !creds.database.is_empty() {
+            client = client.with_database(creds.database);
         }
         // on the client, not per query, so the catalog, the kill path and
         // anything added later inherit it without remembering to

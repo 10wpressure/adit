@@ -39,3 +39,13 @@ pub fn dev_config() -> Config {
         .insert("my-dev".into(), profile(Backend::MySql, MY_URL));
     cfg
 }
+
+/// The throwaway stack's credentials. Literal here and nowhere else: they
+/// are in dev/compose.yaml already.
+pub fn dev_creds() -> adit::db::Creds<'static> {
+    adit::db::Creds {
+        user: "adit",
+        password: "adit",
+        database: "",
+    }
+}

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::conn::ProfileRow;
+use crate::db::Creds;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use edtui::EditorMode;
 use ratatui::{Terminal, backend::TestBackend};
@@ -55,8 +56,12 @@ fn app(focus: Focus, mode: EditorMode) -> App {
 /// the network.
 fn test_db() -> Arc<Db> {
     Arc::new(
-        futures::executor::block_on(Db::clickhouse("http://x", "u", "p", "", Access::ReadWrite))
-            .expect("building a ClickHouse client is offline"),
+        futures::executor::block_on(Db::clickhouse(
+            "http://x",
+            Creds::default(),
+            Access::ReadWrite,
+        ))
+        .expect("building a ClickHouse client is offline"),
     )
 }
 

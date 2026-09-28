@@ -7,8 +7,8 @@ use super::access::{Access, PG_BEGIN_READ_ONLY};
 use super::{QueryResult, ROW_CAP};
 use anyhow::{Context, Result};
 use sqlx::{
-    AssertSqlSafe, Column, Connection, PgConnection, Row, TypeInfo, postgres::PgPoolOptions,
-    postgres::PgRow,
+    AssertSqlSafe, Column, Connection, PgConnection, Row, TypeInfo, postgres::PgConnectOptions,
+    postgres::PgPoolOptions, postgres::PgRow,
 };
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -19,11 +19,30 @@ pub struct PgDb {
 }
 
 impl PgDb {
-    pub async fn connect(url: &str, deadline: Duration, access: Access) -> Result<Self> {
+    pub async fn connect(
+        url: &str,
+        creds: super::Creds<'_>,
+        deadline: Duration,
+        access: Access,
+    ) -> Result<Self> {
+        // built from options rather than handed the url, so a password
+        // resolved from gopass never has to be written into the config
+        let mut opts: PgConnectOptions = url
+            .parse()
+            .with_context(|| format!("parsing {}", super::redact_url(url)))?;
+        if !creds.user.is_empty() {
+            opts = opts.username(creds.user);
+        }
+        if !creds.password.is_empty() {
+            opts = opts.password(creds.password);
+        }
+        if !creds.database.is_empty() {
+            opts = opts.database(creds.database);
+        }
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .acquire_timeout(deadline)
-            .connect(url)
+            .connect_with(opts)
             .await
             .with_context(|| format!("connecting to {}", super::redact_url(url)))?;
         Ok(Self { pool, access })

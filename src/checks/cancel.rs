@@ -7,8 +7,10 @@
 //! second statement simply ran to completion, which looks exactly like a
 //! successful cancel if you only check that the statement is gone afterwards.
 
-use crate::{PASS, URL, USER};
-use adit::db::{Access, Db};
+use crate::URL;
+use adit::db::{Access, Creds, Db};
+
+use super::dev_creds;
 use anyhow::Result;
 
 /// Cancelling must stop the query server-side, not merely stop us reading.
@@ -23,7 +25,7 @@ pub async fn cancel_check(db: &Db) -> Result<()> {
     let running = {
         let (id, cancel) = (id.clone(), cancel.clone());
         tokio::spawn(async move {
-            let db2 = Db::clickhouse(URL, USER, PASS, "", Access::ReadWrite).await?;
+            let db2 = Db::clickhouse(URL, dev_creds(), Access::ReadWrite).await?;
             db2.query_cancellable(sql, &id, &cancel, std::time::Duration::from_secs(30))
                 .await
         })
@@ -82,7 +84,7 @@ async fn exit_phase(db: &Db) -> Result<bool> {
     {
         let (id, cancel) = (id.clone(), cancel.clone());
         tokio::spawn(async move {
-            let Ok(db2) = Db::clickhouse(URL, USER, PASS, "", Access::ReadWrite).await else {
+            let Ok(db2) = Db::clickhouse(URL, dev_creds(), Access::ReadWrite).await else {
                 return;
             };
             let _ = db2
@@ -119,9 +121,9 @@ async fn sql_cancel_phase(name: &str, url: &str, slow: &str, count: &str) -> boo
     use tokio_util::sync::CancellationToken;
 
     let db = match if name == "postgres" {
-        Db::postgres(url, Access::ReadWrite).await
+        Db::postgres(url, Creds::default(), Access::ReadWrite).await
     } else {
-        Db::mysql(url, Access::ReadWrite).await
+        Db::mysql(url, Creds::default(), Access::ReadWrite).await
     } {
         Ok(d) => d,
         Err(e) => {
@@ -137,9 +139,9 @@ async fn sql_cancel_phase(name: &str, url: &str, slow: &str, count: &str) -> boo
         let is_pg = name == "postgres";
         tokio::spawn(async move {
             let d = if is_pg {
-                Db::postgres(&url, Access::ReadWrite).await
+                Db::postgres(&url, Creds::default(), Access::ReadWrite).await
             } else {
-                Db::mysql(&url, Access::ReadWrite).await
+                Db::mysql(&url, Creds::default(), Access::ReadWrite).await
             };
             match d {
                 Ok(d) => d
@@ -188,7 +190,7 @@ async fn timeout_phase() -> bool {
     // 192.0.2.1 is TEST-NET-1: it black-holes rather than refusing, which is
     // what a dropped VPN route looks like. A 2s deadline here, with no outer
     // guard, so only our own timeout can end this.
-    let Ok(db) = Db::clickhouse("http://192.0.2.1:8123", USER, PASS, "", Access::ReadWrite).await
+    let Ok(db) = Db::clickhouse("http://192.0.2.1:8123", dev_creds(), Access::ReadWrite).await
     else {
         return false;
     };

@@ -2,7 +2,7 @@ mod checks;
 
 use adit::config::Config;
 use adit::conn::Registry;
-use adit::db::{Access, Db, QueryResult};
+use adit::db::{Access, Creds, Db, QueryResult};
 use anyhow::{Context, Result};
 use std::sync::Arc;
 
@@ -29,7 +29,16 @@ async fn main() -> Result<()> {
     if std::env::args().any(|a| a == "--cancel-check") {
         // starts from ClickHouse because the first phases read
         // system.processes; the Postgres and MySQL phases connect themselves
-        let ch = Db::clickhouse(URL, USER, PASS, "", Access::ReadWrite).await?;
+        let ch = Db::clickhouse(
+            URL,
+            Creds {
+                user: USER,
+                password: PASS,
+                database: "",
+            },
+            Access::ReadWrite,
+        )
+        .await?;
         return checks::cancel::cancel_check(&ch).await;
     }
     if std::env::args().any(|a| a == "--switch-check") {
@@ -61,7 +70,18 @@ async fn open(profile: Option<&str>) -> Result<(Registry, String, Arc<Db>)> {
             "adit: no config at {}, using the local dev stack",
             path.display()
         );
-        let db = Arc::new(Db::clickhouse(URL, USER, PASS, "", Access::ReadWrite).await?);
+        let db = Arc::new(
+            Db::clickhouse(
+                URL,
+                Creds {
+                    user: USER,
+                    password: PASS,
+                    database: "",
+                },
+                Access::ReadWrite,
+            )
+            .await?,
+        );
         return Ok((
             Registry::with_connection("dev", db.clone()),
             "dev".to_string(),

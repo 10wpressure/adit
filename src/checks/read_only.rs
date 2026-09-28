@@ -8,7 +8,7 @@
 //!
 //! Runs against `dev/compose.yaml` only. Never point it at a real database.
 
-use adit::db::{Access, ClickHouseDb, Db, MySqlDb, PgDb};
+use adit::db::{Access, ClickHouseDb, Creds, Db, MySqlDb, PgDb};
 use anyhow::Result;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -146,15 +146,37 @@ async fn detects_a_missing_guard() -> bool {
     }
 
     let ch = refused(
-        ClickHouseDb::connect(CH, "adit", "adit", "adit_dev", Access::ReadWrite)
-            .verify_read_only()
-            .await,
+        ClickHouseDb::connect(
+            CH,
+            Creds {
+                user: "adit",
+                password: "adit",
+                database: "adit_dev",
+            },
+            Access::ReadWrite,
+        )
+        .verify_read_only()
+        .await,
     );
-    let pg = match PgDb::connect(PG, Duration::from_secs(10), Access::ReadWrite).await {
+    let pg = match PgDb::connect(
+        PG,
+        Creds::default(),
+        Duration::from_secs(10),
+        Access::ReadWrite,
+    )
+    .await
+    {
         Ok(d) => refused(d.verify_read_only().await),
         Err(_) => false,
     };
-    let my = match MySqlDb::connect(MY, Duration::from_secs(10), Access::ReadWrite).await {
+    let my = match MySqlDb::connect(
+        MY,
+        Creds::default(),
+        Duration::from_secs(10),
+        Access::ReadWrite,
+    )
+    .await
+    {
         Ok(d) => refused(d.verify_read_only().await),
         Err(_) => false,
     };
@@ -412,9 +434,20 @@ kill-accepted={killed} returned in {elapsed:?})",
 /// The least-privilege identity: read-only grants and nothing else.
 async fn open_restricted(name: &str) -> Result<Db> {
     match name {
-        "clickhouse" => Db::clickhouse(CH, "adit_ro", "adit", "adit_dev", Access::ReadOnly).await,
-        "postgres" => Db::postgres(PG_RO, Access::ReadOnly).await,
-        _ => Db::mysql(MY_RO, Access::ReadOnly).await,
+        "clickhouse" => {
+            Db::clickhouse(
+                CH,
+                Creds {
+                    user: "adit_ro",
+                    password: "adit",
+                    database: "adit_dev",
+                },
+                Access::ReadOnly,
+            )
+            .await
+        }
+        "postgres" => Db::postgres(PG_RO, Creds::default(), Access::ReadOnly).await,
+        _ => Db::mysql(MY_RO, Creds::default(), Access::ReadOnly).await,
     }
 }
 
@@ -500,9 +533,20 @@ fn cleanup_sql(name: &str) -> &'static str {
 async fn open(name: &str, read_only: bool) -> Result<Db> {
     let access = Access::read_only(read_only);
     match name {
-        "clickhouse" => Db::clickhouse(CH, "adit", "adit", "adit_dev", access).await,
-        "postgres" => Db::postgres(PG, access).await,
-        _ => Db::mysql(MY, access).await,
+        "clickhouse" => {
+            Db::clickhouse(
+                CH,
+                Creds {
+                    user: "adit",
+                    password: "adit",
+                    database: "adit_dev",
+                },
+                access,
+            )
+            .await
+        }
+        "postgres" => Db::postgres(PG, Creds::default(), access).await,
+        _ => Db::mysql(MY, Creds::default(), access).await,
     }
 }
 

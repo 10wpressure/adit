@@ -121,6 +121,19 @@ pub enum Db {
     MySql(MySqlDb),
 }
 
+/// The parts of a connection the config supplies separately from the URL.
+///
+/// A password belongs here and never in the URL: the config design is explicit that
+/// the config holds references, not credential values, and a URL is a
+/// value. Empty fields mean "whatever the URL already said", so a throwaway
+/// `postgres://u:p@host/db` still works for the dev stack.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Creds<'a> {
+    pub user: &'a str,
+    pub password: &'a str,
+    pub database: &'a str,
+}
+
 /// Never let a password reach an error message.
 pub(crate) fn redact_url(url: &str) -> String {
     match (url.find("://"), url.find('@')) {
@@ -138,30 +151,24 @@ pub(crate) fn redact_url(url: &str) -> String {
 /// unverified for `--readonly-check`, which needs to build that exact
 /// connection on purpose.
 impl Db {
-    pub async fn clickhouse(
-        url: &str,
-        user: &str,
-        password: &str,
-        database: &str,
-        access: Access,
-    ) -> Result<Self> {
-        let db = ClickHouseDb::connect(url, user, password, database, access);
+    pub async fn clickhouse(url: &str, creds: Creds<'_>, access: Access) -> Result<Self> {
+        let db = ClickHouseDb::connect(url, creds, access);
         if access.is_read_only() {
             db.verify_read_only().await?;
         }
         Ok(Db::ClickHouse(Box::new(db)))
     }
 
-    pub async fn postgres(url: &str, access: Access) -> Result<Self> {
-        let db = PgDb::connect(url, QUERY_TIMEOUT, access).await?;
+    pub async fn postgres(url: &str, creds: Creds<'_>, access: Access) -> Result<Self> {
+        let db = PgDb::connect(url, creds, QUERY_TIMEOUT, access).await?;
         if access.is_read_only() {
             db.verify_read_only().await?;
         }
         Ok(Db::Postgres(db))
     }
 
-    pub async fn mysql(url: &str, access: Access) -> Result<Self> {
-        let db = MySqlDb::connect(url, QUERY_TIMEOUT, access).await?;
+    pub async fn mysql(url: &str, creds: Creds<'_>, access: Access) -> Result<Self> {
+        let db = MySqlDb::connect(url, creds, QUERY_TIMEOUT, access).await?;
         if access.is_read_only() {
             db.verify_read_only().await?;
         }
@@ -280,7 +287,7 @@ mod tests {
 
     #[tokio::test]
     async fn identifiers_are_quoted_per_engine() {
-        let ch = Db::clickhouse("http://x", "u", "p", "", Access::ReadWrite)
+        let ch = Db::clickhouse("http://x", Creds::default(), Access::ReadWrite)
             .await
             .expect("a read-write ClickHouse client does no IO to build");
         assert_eq!(ch.quote(&["db", "tbl"]), "`db`.`tbl`");
@@ -289,7 +296,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_postgres_reports_schemas() {
-        let ch = Db::clickhouse("http://x", "u", "p", "", Access::ReadWrite)
+        let ch = Db::clickhouse("http://x", Creds::default(), Access::ReadWrite)
             .await
             .expect("a read-write ClickHouse client does no IO to build");
         assert!(!ch.capabilities().has_schemas);
@@ -302,7 +309,7 @@ mod backend_tests {
 
     #[tokio::test]
     async fn identifier_quoting_differs_by_engine() {
-        let ch = Db::clickhouse("http://x", "u", "p", "", Access::ReadWrite)
+        let ch = Db::clickhouse("http://x", Creds::default(), Access::ReadWrite)
             .await
             .expect("a read-write ClickHouse client does no IO to build");
         assert_eq!(ch.quote(&["db", "t"]), "`db`.`t`");

@@ -24,14 +24,20 @@ password_command = "printf adit"
 [profiles.pg-dev]
 backend = "postgres"
 read_only = false
-url = "postgres://adit:adit@127.0.0.1:15432/adit_dev"
+# no credentials in the url: user and password_command are applied to the
+# connection, so the same three fields mean the same thing on every backend
+url = "postgres://127.0.0.1:15432/adit_dev"
+user = "adit"
+password_command = "printf adit"
 
 [profiles.my-dev]
 backend = "mysql"
 read_only = false
 # these servers require TLS but present a self-signed certificate that
 # Rust's TLS stack rejects, so: encrypt, do not verify
-url = "mysql://adit:adit@127.0.0.1:13306/adit_dev?ssl-mode=REQUIRED"
+url = "mysql://127.0.0.1:13306/adit_dev?ssl-mode=REQUIRED"
+user = "adit"
+password_command = "printf adit"
 
 # A real profile looks like this. read_only makes adit establish a
 # server-side guard and refuse to connect if the server will not confirm it;
@@ -45,3 +51,17 @@ url = "mysql://adit:adit@127.0.0.1:13306/adit_dev?ssl-mode=REQUIRED"
 # password_command = "gopass show -o db/analytics-prod"
 # read_only = true
 # production = true
+
+# A real MySQL behind a tunnel. Two things these servers usually need:
+#
+#   ssl-mode=REQUIRED   encrypt, do not verify. require_secure_transport=ON
+#                       with an auto-generated self-signed certificate is
+#                       common, and Rust's TLS stack rejects it outright.
+#   connect-timeout=5   so a dropped route fails instead of hanging.
+#
+# [profiles.my-work]
+# backend = "mysql"
+# url = "mysql://mysql-dev.example.internal:3306/appdb?ssl-mode=REQUIRED&connect-timeout=5"
+# user = "reader"
+# password_command = "gopass show -o db/orders-dev"
+# # read_only is inherited from default_access above; say it here to differ

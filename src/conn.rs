@@ -6,7 +6,7 @@
 //! sleeps with several pools open wakes with several dead ones.
 
 use crate::config::{Backend, Config, DefaultAccess, Profile};
-use crate::db::{Access, Db};
+use crate::db::{Access, Creds, Db};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -261,19 +261,19 @@ async fn open(name: &str, profile: &Profile, access: Access) -> Result<Db> {
         .context("password command panicked")?
         .with_context(|| format!("resolving the password for profile {name:?}"))?;
 
+    // the same three fields reach every backend, so `user`, `password_command`
+    // and `database` mean the same thing whichever engine a profile names.
+    // They used to reach ClickHouse only: Postgres and MySQL took the url
+    // verbatim, which meant the password had to be written into it.
+    let creds = Creds {
+        user: &profile.user,
+        password: password.expose(),
+        database: &profile.database,
+    };
     match profile.backend {
-        Backend::ClickHouse => {
-            Db::clickhouse(
-                &profile.url,
-                &profile.user,
-                password.expose(),
-                &profile.database,
-                access,
-            )
-            .await
-        }
-        Backend::Postgres => Db::postgres(&profile.url, access).await,
-        Backend::MySql => Db::mysql(&profile.url, access).await,
+        Backend::ClickHouse => Db::clickhouse(&profile.url, creds, access).await,
+        Backend::Postgres => Db::postgres(&profile.url, creds, access).await,
+        Backend::MySql => Db::mysql(&profile.url, creds, access).await,
     }
     .with_context(|| format!("opening profile {name:?}"))
 }
