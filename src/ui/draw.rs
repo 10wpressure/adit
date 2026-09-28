@@ -18,6 +18,23 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
+/// What each pane's appearance depends on, as of the last frame.
+///
+/// `always_redraw` exists because ratatui's diff leaves the trailing half of
+/// a replaced wide glyph behind. Doing it every frame also re-sent panes
+/// nobody had touched — 2.7 kB on an idle frame, and roughly nine tenths of
+/// every keystroke in the editor. A pane is now re-sent only when one of
+/// these changes; otherwise the ordinary diff handles it, which is right for
+/// everything except that one case.
+///
+/// Missing a field here degrades to the ordinary diff, not to a wrong
+/// picture — the safe direction for a cache key to be wrong in.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Drawn {
+    results: (u64, usize, usize, usize, bool, u16, u16),
+    catalog: (u64, usize, bool, u16, u16),
+}
+
 const MIN_COL: u16 = 4;
 const MAX_COL: u16 = 40;
 
@@ -117,9 +134,32 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_editor(f, app, right[0]);
     draw_results(f, app, right[1]);
     draw_status(f, app, right[2]);
-    // both panes below draw server-supplied text, which may be wide
-    always_redraw(f, cols[0]);
-    always_redraw(f, right[1]);
+    // both panes draw server-supplied text, which may be wide; re-send
+    // each only when it actually changed
+    let catalog_now = (
+        app.catalog().map_or(0, |c| c.epoch),
+        app.catalog().and_then(|c| c.state.selected()).unwrap_or(0),
+        app.focus == Focus::Catalog,
+        cols[0].width,
+        cols[0].height,
+    );
+    let results_now = (
+        app.result_epoch,
+        app.row,
+        app.row_offset,
+        app.col_offset,
+        app.focus == Focus::Results,
+        right[1].width,
+        right[1].height,
+    );
+    if catalog_now != app.drawn.catalog {
+        always_redraw(f, cols[0]);
+        app.drawn.catalog = catalog_now;
+    }
+    if results_now != app.drawn.results {
+        always_redraw(f, right[1]);
+        app.drawn.results = results_now;
+    }
 
     if app.picker.is_some() {
         draw_picker(f, app);

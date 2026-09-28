@@ -95,6 +95,14 @@ struct App {
     /// how many rows the last frame had room for; `draw` knows it, the key
     /// handlers need it to scroll
     visible_rows: usize,
+    /// bumped whenever the grid is replaced, so the pane can tell a new
+    /// result from the same one drawn again
+    result_epoch: u64,
+    /// what each pane looked like last frame. A pane whose appearance has
+    /// not changed is left to the ordinary diff instead of being re-sent
+    /// whole: an idle frame was emitting 2.7 kB, nearly all of it a results
+    /// grid nobody had touched, on every keystroke in the editor.
+    drawn: draw::Drawn,
     status: String,
     focus: Focus,
     busy: bool,
@@ -170,6 +178,8 @@ pub async fn run(
         row: 0,
         row_offset: 0,
         visible_rows: 1,
+        result_epoch: 0,
+        drawn: draw::Drawn::default(),
         status: match &opening_failed {
             Some(e) => format!("{e} · ^P to pick another"),
             None => "loading catalog…".into(),
@@ -272,6 +282,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
                     app.widths = draw::column_widths(&r);
                     app.col_offset = 0;
                     app.result = r;
+                    app.result_epoch += 1;
                     app.result_from = app.active.clone();
                     app.row = 0;
                     app.row_offset = 0;
@@ -310,6 +321,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             app.db = Some(db);
             // the grid belongs to the connection that produced it
             app.result = QueryResult::default();
+            app.result_epoch += 1;
             app.widths.clear();
             app.col_offset = 0;
             app.status = format!("switched to {} · {}", app.active, verbose(app.access));

@@ -24,6 +24,9 @@ pub struct Catalog {
     /// whether the database list has been fetched, so switching back to a
     /// connection does not re-query what is already on screen
     pub loaded: bool,
+    /// bumped by every change to the shape of the tree. Lives next to the
+    /// mutations so a new one cannot forget to announce itself.
+    pub epoch: u64,
 }
 
 impl Catalog {
@@ -32,6 +35,7 @@ impl Catalog {
     }
 
     pub fn set_databases(&mut self, names: Vec<String>) {
+        self.epoch += 1;
         self.nodes = names
             .into_iter()
             .map(|name| Node::Database {
@@ -47,6 +51,7 @@ impl Catalog {
 
     /// Insert a database's tables after it and mark it expanded.
     pub fn expand_at(&mut self, i: usize, db: &str, tables: &[String]) {
+        self.epoch += 1;
         if let Some(Node::Database { expanded, .. }) = self.nodes.get_mut(i) {
             *expanded = true;
         }
@@ -64,6 +69,7 @@ impl Catalog {
 
     /// Drop a database's table rows and mark it collapsed.
     pub fn collapse_at(&mut self, i: usize, db: &str) {
+        self.epoch += 1;
         if let Some(Node::Database { expanded, .. }) = self.nodes.get_mut(i) {
             *expanded = false;
         }

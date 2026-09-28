@@ -41,6 +41,8 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         row: 0,
         row_offset: 0,
         visible_rows: 20,
+        result_epoch: 0,
+        drawn: draw::Drawn::default(),
         status: String::new(),
         focus,
         busy: false,
@@ -868,4 +870,100 @@ fn the_window_follows_the_cursor() {
     a.select_row(usize::MAX);
     assert_eq!(a.row, 99);
     assert!(a.row_offset <= 99 && 99 < a.row_offset + 10);
+}
+
+#[derive(Clone, Default)]
+struct Tap(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for Tap {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("tap").extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl Tap {
+    fn take(&self) -> usize {
+        let mut g = self.0.lock().expect("tap");
+        let n = g.len();
+        g.clear();
+        n
+    }
+}
+
+/// Typing must not pay for the results pane.
+///
+/// Both panes draw server-supplied text and so are re-sent whole rather
+/// than diffed — see `always_redraw` — but doing that every frame meant an
+/// idle frame emitted 2.7 kB and a keystroke in the editor nearly 2.8 kB,
+/// almost all of it a grid nobody had touched. Each pane is now re-sent
+/// only when its own appearance changed.
+#[test]
+fn a_keystroke_does_not_redraw_the_results_pane() {
+    use ratatui::{Terminal, backend::CrosstermBackend};
+
+    let r = QueryResult {
+        columns: (0..12)
+            .map(|i| (format!("col_{i}"), "String".into()))
+            .collect(),
+        rows: (0..2000)
+            .map(|n| (0..12).map(|c| format!("v_{n}_{c}")).collect())
+            .collect(),
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Editor, EditorMode::Insert, r);
+    let tap = Tap::default();
+    let mut t = Terminal::new(CrosstermBackend::new(tap.clone())).expect("backend");
+
+    // the opening frame forces both panes; the keystroke after it pays once
+    // to unmark them, which is the same cost as drawing them at all
+    t.draw(|f| draw::draw(f, &mut a)).expect("open");
+    for _ in 0..2 {
+        let k = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+        a.events.on_key_event(k, &mut a.editor);
+        t.draw(|f| draw::draw(f, &mut a)).expect("warm");
+    }
+    let _ = tap.take();
+
+    let k = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+    a.events.on_key_event(k, &mut a.editor);
+    t.draw(|f| draw::draw(f, &mut a)).expect("keystroke");
+    let typing = tap.take();
+
+    t.draw(|f| draw::draw(f, &mut a)).expect("idle");
+    let idle = tap.take();
+
+    assert!(
+        typing < 600,
+        "a keystroke emitted {typing} bytes; the results pane is being re-sent"
+    );
+    assert!(idle < 100, "an unchanged frame emitted {idle} bytes");
+}
+
+/// ...but a pane that did change is still re-sent whole, or the trailing
+/// half of a replaced wide glyph stays on screen.
+#[test]
+fn a_changed_pane_is_still_re_sent() {
+    use ratatui::{Terminal, backend::CrosstermBackend};
+
+    let r = QueryResult {
+        columns: vec![("c".into(), "String".into())],
+        rows: (0..200).map(|i| vec![format!("row {i}")]).collect(),
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    let tap = Tap::default();
+    let mut t = Terminal::new(CrosstermBackend::new(tap.clone())).expect("backend");
+    for _ in 0..3 {
+        t.draw(|f| draw::draw(f, &mut a)).expect("warm");
+    }
+    let _ = tap.take();
+
+    a.select_row(a.row + 1);
+    t.draw(|f| draw::draw(f, &mut a)).expect("moved");
+    assert!(
+        tap.take() > 200,
+        "moving the cursor did not re-send the pane, so a wide glyph could linger"
+    );
 }
