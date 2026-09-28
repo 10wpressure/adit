@@ -32,12 +32,22 @@ pub fn quits(app: &App, k: &KeyEvent) -> bool {
     if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
         return true;
     }
-    // An overlay owns `q` while it is up. Otherwise the only place `q` must
-    // not quit is where it is being typed — which is any editor mode except
+    // An overlay owns `q` while it is up, and so does an open filter — `q`
+    // is a letter people search for. Otherwise the only place `q` must not
+    // quit is where it is being typed, which is any editor mode except
     // Normal. edtui binds nothing to `q`, so in Normal it is free, and the
-    // editor being the one pane you cannot leave with `q` is just a surprise.
+    // editor being the one pane you cannot leave with `q` is a surprise.
     let typing = app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal;
-    app.picker.is_none() && app.confirm.is_none() && !typing && k.code == KeyCode::Char('q')
+    let filtering = app.focus == Focus::Catalog
+        && app
+            .catalogs
+            .get(&app.active)
+            .is_some_and(|c| c.filter.is_some());
+    app.picker.is_none()
+        && app.confirm.is_none()
+        && !typing
+        && !filtering
+        && k.code == KeyCode::Char('q')
 }
 
 pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
@@ -97,6 +107,15 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
         start_query(app, tx, sql);
         return;
     }
+    // an open filter takes esc before the query-cancel does, or the only
+    // way out of it is to backspace the query away
+    if k.code == KeyCode::Esc && app.focus == Focus::Catalog && app.catalog_mut().filter.is_some() {
+        let cat = app.catalog_mut();
+        cat.filter = None;
+        cat.refilter();
+        return;
+    }
+
     // esc cancels a query, unless the editor needs it to leave a mode
     let esc_is_editor_mode = app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal;
     if k.code == KeyCode::Esc && !esc_is_editor_mode {
@@ -167,15 +186,53 @@ fn picker_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc:
 }
 
 fn catalog_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) {
+    // while the filter is open it takes the printable keys; movement and
+    // opening still work, because a filter you have to close to use is a
+    // filter you stop using
+    if app.catalog_mut().filter.is_some() {
+        match k.code {
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                let cat = app.catalog_mut();
+                if let Some(f) = cat.filter.as_mut() {
+                    f.push(c);
+                }
+                cat.refilter();
+                return;
+            }
+            KeyCode::Backspace => {
+                let cat = app.catalog_mut();
+                if let Some(f) = cat.filter.as_mut() {
+                    f.pop();
+                }
+                cat.refilter();
+                return;
+            }
+            KeyCode::Esc => {
+                let cat = app.catalog_mut();
+                cat.filter = None;
+                cat.refilter();
+                return;
+            }
+            _ => {}
+        }
+    }
+
     match k.code {
+        KeyCode::Char('/') => {
+            app.catalog_mut().filter = Some(crate::ui::filter::Filter::default());
+            app.catalog_mut().state.select(Some(0));
+            app.status = "filter: type to narrow, esc to clear".into();
+        }
         KeyCode::Char('j') | KeyCode::Down => app.catalog_mut().state.select_next(),
         KeyCode::Char('k') | KeyCode::Up => app.catalog_mut().state.select_previous(),
         KeyCode::Char('g') => app.catalog_mut().state.select_first(),
         KeyCode::Char('G') => app.catalog_mut().state.select_last(),
         // the qualified name, which is what you want in a query elsewhere
         KeyCode::Char('y') => {
-            let idx = app.catalog_mut().selected();
-            let node = app.catalog_mut().nodes.get(idx).cloned();
+            let node = app
+                .catalog_mut()
+                .selected_node()
+                .and_then(|i| app.catalog_mut().nodes.get(i).cloned());
             let name = app.db.clone().and_then(|db| match node {
                 Some(Node::Database { name, .. }) => Some(db.quote(&[&name])),
                 Some(Node::Table { database, name }) => Some(db.quote(&[&database, &name])),
@@ -196,7 +253,10 @@ fn catalog_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) {
             }
         }
         KeyCode::Enter | KeyCode::Char('o') => {
-            let idx = app.catalog_mut().selected();
+            let Some(idx) = app.catalog_mut().selected_node() else {
+                app.status = "nothing matches".into();
+                return;
+            };
             let node = app.catalog_mut().nodes.get(idx).cloned();
             match node {
                 Some(Node::Database {

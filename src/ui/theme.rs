@@ -106,6 +106,14 @@ impl Palette {
         Style::default().fg(self.danger)
     }
 
+    /// The characters a filter matched. Bold and accented rather than a
+    /// background, so it reads on the selected row too.
+    pub fn match_hit(self) -> Style {
+        Style::default()
+            .fg(self.accent)
+            .add_modifier(Modifier::BOLD)
+    }
+
     pub fn hint(self) -> Style {
         Style::default().add_modifier(Modifier::DIM)
     }

@@ -102,6 +102,45 @@ pub fn column_widths(r: &QueryResult) -> Vec<u16> {
 }
 
 /// How many columns fit from `offset`, given the available width.
+/// Split a label so the characters the filter matched stand out. Without
+/// this a fuzzy match looks like guesswork rather than a search.
+///
+/// `matched` indexes the *label* the filter scored, which for a table is
+/// `database.name`; `shift` moves those onto the drawn row, which carries a
+/// tree prefix and no database. A match inside the database part therefore
+/// lands outside the drawn text and is simply not highlighted, which is
+/// honest — the row does not show that text.
+fn highlight(text: &str, matched: &[u32], shift: usize, theme: Palette) -> Vec<Span<'static>> {
+    if matched.is_empty() {
+        return vec![Span::from(text.to_owned())];
+    }
+    let hit: std::collections::BTreeSet<usize> =
+        matched.iter().map(|m| *m as usize + shift).collect();
+    let mut spans = Vec::new();
+    let mut run = String::new();
+    let mut lit = false;
+    for (i, c) in text.chars().enumerate() {
+        let now = hit.contains(&i);
+        if now != lit && !run.is_empty() {
+            spans.push(styled(std::mem::take(&mut run), lit, theme));
+        }
+        lit = now;
+        run.push(c);
+    }
+    if !run.is_empty() {
+        spans.push(styled(run, lit, theme));
+    }
+    spans
+}
+
+fn styled(text: String, matched: bool, theme: Palette) -> Span<'static> {
+    if matched {
+        Span::styled(text, theme.match_hit())
+    } else {
+        Span::from(text)
+    }
+}
+
 pub fn visible_cols(widths: &[u16], offset: usize, avail: u16) -> usize {
     let mut used = 0u16;
     let mut n = 0usize;
@@ -190,22 +229,45 @@ fn draw_confirm(f: &mut Frame, question: &str, theme: Palette) {
 
 fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Catalog;
-    let title = format!(" catalog · {} ", app.active);
+    let active = app.active.clone();
     let theme = app.theme;
     let cat = app.catalog_mut();
-    let items: Vec<ListItem> = cat
+    let loaded = cat
         .nodes
         .iter()
-        .map(|n| match n {
+        .filter(|n| matches!(n, Node::Database { expanded: true, .. }))
+        .count();
+    let databases = cat
+        .nodes
+        .iter()
+        .filter(|n| matches!(n, Node::Database { .. }))
+        .count();
+    let title = match cat.filter.as_ref() {
+        // never claim to have searched what was never fetched: a filter over
+        // whatever happened to be expanded looks authoritative and is not
+        Some(f) if loaded < databases => format!(
+            " /{} · {} of {databases} databases opened ",
+            f.query, loaded
+        ),
+        Some(f) => format!(" /{} ", f.query),
+        None => format!(" catalog · {active} "),
+    };
+    let items: Vec<ListItem> = cat
+        .rows()
+        .map(|(_, n, matched)| match n {
             // a table name is server-supplied text like any other
-            Node::Database { name, expanded } => ListItem::new(Line::from(format!(
-                "{} {}",
-                if *expanded { "▾" } else { "▸" },
-                display(name)
+            Node::Database { name, expanded } => ListItem::new(Line::from(highlight(
+                &format!("{} {}", if *expanded { "▾" } else { "▸" }, display(name)),
+                matched,
+                2,
+                theme,
             ))),
-            Node::Table { name, .. } => {
-                ListItem::new(Line::from(format!("   {}", display(name))).dim())
-            }
+            Node::Table { name, .. } => ListItem::new(Line::from(highlight(
+                &format!("   {}", display(name)),
+                matched,
+                3,
+                theme,
+            ))),
         })
         .collect();
     f.render_stateful_widget(
@@ -319,7 +381,7 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let hints = match app.focus {
-        Focus::Catalog => "j/k move  ⏎ open  y copy  r reload  ^E run  ^P profile  ⇥ pane  q quit",
+        Focus::Catalog => "j/k move  ⏎ open  / filter  y copy  r reload  ^E run  ⇥ pane  q quit",
         Focus::Editor => match app.editor.mode {
             EditorMode::Insert => "esc normal  ^E run  ^P profile  ^R ro/rw  ⇥ pane",
             _ => "i insert  hjkl move  ^E run  ^P profile  ⇥ pane  q quit",

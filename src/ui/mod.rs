@@ -10,6 +10,7 @@
 mod catalog;
 mod clip;
 mod draw;
+mod filter;
 mod keys;
 mod picker;
 mod restore;

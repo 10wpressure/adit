@@ -6,6 +6,7 @@
 //! another engine's tree. Keying by profile makes that unrepresentable
 //! instead of something to remember.
 
+use super::filter::Filter;
 use ratatui::widgets::ListState;
 use std::collections::HashMap;
 
@@ -27,11 +28,72 @@ pub struct Catalog {
     /// bumped by every change to the shape of the tree. Lives next to the
     /// mutations so a new one cannot forget to announce itself.
     pub epoch: u64,
+    /// `/` narrowing, per connection like the tree it narrows
+    pub filter: Option<Filter>,
+    /// indices into `nodes` that survive the filter, best match first. The
+    /// cursor indexes *this*, so everything that acts on a row has to map
+    /// back through it — the whole point being that the drawn list and the
+    /// tree are no longer the same thing.
+    visible: Vec<usize>,
+    /// matched character positions per visible row, for the highlight
+    highlights: Vec<Vec<u32>>,
 }
 
 impl Catalog {
+    /// Position in the drawn list, which is not the position in the tree
+    /// once a filter is on.
     pub fn selected(&self) -> usize {
         self.state.selected().unwrap_or(0)
+    }
+
+    /// The tree index the cursor is on, or `None` when the filter matched
+    /// nothing.
+    pub fn selected_node(&self) -> Option<usize> {
+        self.visible.get(self.selected()).copied()
+    }
+
+    /// `(tree index, node, matched characters)` for each drawn row.
+    pub fn rows(&self) -> impl Iterator<Item = (usize, &Node, &[u32])> {
+        self.visible.iter().enumerate().filter_map(move |(at, &i)| {
+            let matched = self.highlights.get(at).map_or(&[][..], Vec::as_slice);
+            Some((i, self.nodes.get(i)?, matched))
+        })
+    }
+
+    #[cfg(test)]
+    pub fn visible_len(&self) -> usize {
+        self.visible.len()
+    }
+
+    /// What the filter matches against. A table carries its database, so
+    /// `dev.users` finds it while the database is collapsed — otherwise a
+    /// filter can only see what you happened to expand.
+    fn label(node: &Node) -> String {
+        match node {
+            Node::Database { name, .. } => name.clone(),
+            Node::Table { database, name } => format!("{database}.{name}"),
+        }
+    }
+
+    /// Recompute the drawn list. Called by everything that changes either
+    /// the tree or the query, so the two cannot drift apart.
+    pub fn refilter(&mut self) {
+        let labels: Vec<String> = self.nodes.iter().map(Self::label).collect();
+        match self.filter.as_mut() {
+            Some(f) if !f.is_empty() => {
+                let hits = f.apply(labels.iter().map(String::as_str));
+                self.visible = hits.iter().map(|h| h.index).collect();
+                self.highlights = hits.into_iter().map(|h| h.matched).collect();
+            }
+            _ => {
+                self.visible = (0..self.nodes.len()).collect();
+                self.highlights = vec![Vec::new(); self.nodes.len()];
+            }
+        }
+        let last = self.visible.len().saturating_sub(1);
+        if self.selected() > last {
+            self.state.select(Some(last));
+        }
     }
 
     pub fn set_databases(&mut self, names: Vec<String>) {
@@ -47,6 +109,7 @@ impl Catalog {
         if self.state.selected().is_none() {
             self.state.select(Some(0));
         }
+        self.refilter();
     }
 
     /// Insert a database's tables after it and mark it expanded.
@@ -65,6 +128,7 @@ impl Catalog {
         let mut tail = self.nodes.split_off(i + 1);
         self.nodes.extend(kids);
         self.nodes.append(&mut tail);
+        self.refilter();
     }
 
     /// Drop a database's table rows and mark it collapsed.
@@ -78,6 +142,7 @@ impl Catalog {
             end += 1;
         }
         self.nodes.drain(i + 1..end);
+        self.refilter();
     }
 }
 
