@@ -19,7 +19,6 @@ use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use edtui::{EditorEventHandler, EditorState, Lines};
 use futures::StreamExt;
-use ratatui::widgets::TableState;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
@@ -86,7 +85,16 @@ struct App {
     result_from: String,
     widths: Vec<u16>,
     col_offset: usize,
-    table: TableState,
+    /// The selected row and the first one drawn. Owned here rather than left
+    /// to `TableState` because ratatui's `Table` materialises every row it
+    /// is handed: ten thousand of them cost 95 ms a frame in a debug build,
+    /// which is a keystroke you can watch arrive. Only the visible window is
+    /// built now, so typing no longer slows down with the result size.
+    row: usize,
+    row_offset: usize,
+    /// how many rows the last frame had room for; `draw` knows it, the key
+    /// handlers need it to scroll
+    visible_rows: usize,
     status: String,
     focus: Focus,
     busy: bool,
@@ -115,6 +123,17 @@ impl App {
 
     fn catalog_mut(&mut self) -> &mut Catalog {
         self.catalogs.entry(self.active.clone()).or_default()
+    }
+
+    /// Move the results cursor, keeping it on screen.
+    fn select_row(&mut self, to: usize) {
+        self.row = to.min(self.result.rows.len().saturating_sub(1));
+        let window = self.visible_rows.max(1);
+        if self.row < self.row_offset {
+            self.row_offset = self.row;
+        } else if self.row >= self.row_offset + window {
+            self.row_offset = self.row + 1 - window;
+        }
     }
 }
 
@@ -148,7 +167,9 @@ pub async fn run(
         result_from: active.to_owned(),
         widths: Vec::new(),
         col_offset: 0,
-        table: TableState::default(),
+        row: 0,
+        row_offset: 0,
+        visible_rows: 1,
         status: match &opening_failed {
             Some(e) => format!("{e} · ^P to pick another"),
             None => "loading catalog…".into(),
@@ -252,7 +273,8 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
                     app.col_offset = 0;
                     app.result = r;
                     app.result_from = app.active.clone();
-                    app.table.select(Some(0));
+                    app.row = 0;
+                    app.row_offset = 0;
                 }
                 Err(e) => app.status = e,
             }
@@ -345,13 +367,13 @@ fn load_catalog_if_needed(app: &mut App, tx: &mpsc::Sender<Msg>) {
 /// that is drawn. Keeping the two apart is the reason cells are sanitised
 /// at render time rather than on the way in.
 fn selected_cell(app: &App) -> Option<&str> {
-    let row = app.result.rows.get(app.table.selected()?)?;
+    let row = app.result.rows.get(app.row)?;
     row.get(app.col_offset).map(String::as_str)
 }
 
 fn selected_row(app: &App) -> Option<String> {
     // tab separated, so it pastes into a spreadsheet and survives commas
-    Some(app.result.rows.get(app.table.selected()?)?.join("\t"))
+    Some(app.result.rows.get(app.row)?.join("\t"))
 }
 
 /// Copy, and say what happened either way. A silent copy is indistinguishable

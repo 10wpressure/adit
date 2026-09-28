@@ -38,7 +38,9 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         result_from: "ch-dev".into(),
         widths,
         col_offset: 0,
-        table: TableState::default(),
+        row: 0,
+        row_offset: 0,
+        visible_rows: 20,
         status: String::new(),
         focus,
         busy: false,
@@ -398,7 +400,7 @@ async fn a_successful_swap_keeps_the_grid() {
     let mut a = app_with(Focus::Results, EditorMode::Normal, result);
     a.access = Access::ReadWrite;
     a.col_offset = 1;
-    a.table.select(Some(3));
+    a.row = 3;
     let g = a.generation;
     apply_t(
         &mut a,
@@ -408,7 +410,7 @@ async fn a_successful_swap_keeps_the_grid() {
     assert_eq!(a.result.rows.len(), 1, "the grid was thrown away");
     assert_eq!(a.widths.len(), 1, "the column widths were thrown away");
     assert_eq!(a.col_offset, 1, "the horizontal position was lost");
-    assert_eq!(a.table.selected(), Some(3), "the selected row was lost");
+    assert_eq!(Some(a.row), Some(3), "the selected row was lost");
 }
 
 /// Tightening is never interrupted; loosening production is.
@@ -689,10 +691,10 @@ fn the_two_panes_do_not_share_a_cursor() {
         Msg::Work(g, Work::Databases(vec!["a".into(), "b".into()])),
     );
     a.catalog_mut().state.select(Some(1));
-    a.table.select(Some(4));
+    a.row = 4;
 
     assert_eq!(a.catalog().and_then(|c| c.state.selected()), Some(1));
-    assert_eq!(a.table.selected(), Some(4));
+    assert_eq!(Some(a.row), Some(4));
 }
 
 /// An unfocused pane still shows where its cursor is, but differently, or
@@ -721,7 +723,7 @@ fn a_copied_cell_is_the_value_not_what_was_drawn() {
         ..Default::default()
     };
     let mut a = app_with(Focus::Results, EditorMode::Normal, r);
-    a.table.select(Some(0));
+    a.row = 0;
 
     assert_eq!(selected_cell(&a), Some(raw), "the escaped form was copied");
     // and the drawn form is still escaped
@@ -736,7 +738,7 @@ fn copying_follows_the_horizontal_position() {
         ..Default::default()
     };
     let mut a = app_with(Focus::Results, EditorMode::Normal, r);
-    a.table.select(Some(0));
+    a.row = 0;
     assert_eq!(selected_cell(&a), Some("first"));
     a.col_offset = 1;
     assert_eq!(selected_cell(&a), Some("second"));
@@ -752,7 +754,7 @@ fn a_copied_row_is_tab_separated() {
         ..Default::default()
     };
     let mut a = app_with(Focus::Results, EditorMode::Normal, r);
-    a.table.select(Some(0));
+    a.row = 0;
     assert_eq!(selected_row(&a).as_deref(), Some("x,y\tz"));
 }
 
@@ -761,7 +763,7 @@ fn copying_an_empty_result_says_so_rather_than_panicking() {
     let mut a = app(Focus::Results, EditorMode::Normal);
     assert_eq!(selected_cell(&a), None);
     assert_eq!(selected_row(&a), None);
-    a.table.select(Some(5));
+    a.row = 5;
     assert_eq!(selected_cell(&a), None, "an out-of-range row was accepted");
 }
 
@@ -800,4 +802,70 @@ async fn connecting_after_a_failed_start_recovers() {
     );
     assert!(a.db.is_some(), "the connection did not take");
     assert_eq!(a.active, "pg-dev");
+}
+
+/// A frame must cost the same whether the query returned two hundred rows
+/// or ten thousand. It did not: ratatui's `Table` materialises every row it
+/// is handed, so building all of them cost 95 ms a frame in a debug build —
+/// a keystroke you could watch arrive.
+#[test]
+fn a_frame_costs_the_same_however_much_came_back() {
+    use std::time::Instant;
+
+    fn frame_cost(rows: usize) -> std::time::Duration {
+        let r = QueryResult {
+            columns: (0..12)
+                .map(|i| (format!("col_{i}"), "String".into()))
+                .collect(),
+            rows: (0..rows)
+                .map(|n| (0..12).map(|c| format!("value_{n}_{c}")).collect())
+                .collect(),
+            ..Default::default()
+        };
+        let mut a = app_with(Focus::Editor, EditorMode::Insert, r);
+        let _ = render(&mut a, 200, 50);
+        let t0 = Instant::now();
+        for _ in 0..5 {
+            let _ = render(&mut a, 200, 50);
+        }
+        t0.elapsed() / 5
+    }
+
+    let small = frame_cost(200);
+    let large = frame_cost(10_000);
+    // generous, because this runs on whatever the machine is doing at the
+    // time; the regression it guards was fiftyfold
+    assert!(
+        large < small * 4,
+        "ten thousand rows cost {large:?} against {small:?} for two hundred: \
+         the whole result is being drawn again"
+    );
+}
+
+/// Scrolling past the window has to move it, or `G` on a long result shows
+/// the top while claiming the bottom is selected.
+#[test]
+fn the_window_follows_the_cursor() {
+    let r = QueryResult {
+        columns: vec![("c".into(), "T".into())],
+        rows: (0..100).map(|i| vec![i.to_string()]).collect(),
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    a.visible_rows = 10;
+
+    a.select_row(50);
+    assert!(
+        a.row_offset <= 50 && 50 < a.row_offset + 10,
+        "offset {}",
+        a.row_offset
+    );
+
+    a.select_row(0);
+    assert_eq!(a.row_offset, 0);
+
+    // G, clamped to the last row rather than running off the end
+    a.select_row(usize::MAX);
+    assert_eq!(a.row, 99);
+    assert!(a.row_offset <= 99 && 99 < a.row_offset + 10);
 }

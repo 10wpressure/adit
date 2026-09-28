@@ -132,10 +132,10 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
                 Some(row) => copy_to_clipboard(app, "row", &row),
                 None => app.status = "no row selected".into(),
             },
-            KeyCode::Char('j') | KeyCode::Down => app.table.select_next(),
-            KeyCode::Char('k') | KeyCode::Up => app.table.select_previous(),
-            KeyCode::Char('g') => app.table.select_first(),
-            KeyCode::Char('G') => app.table.select_last(),
+            KeyCode::Char('j') | KeyCode::Down => app.select_row(app.row + 1),
+            KeyCode::Char('k') | KeyCode::Up => app.select_row(app.row.saturating_sub(1)),
+            KeyCode::Char('g') => app.select_row(0),
+            KeyCode::Char('G') => app.select_row(usize::MAX),
             KeyCode::Char('l') | KeyCode::Right => {
                 app.col_offset = (app.col_offset + 1).min(app.widths.len().saturating_sub(1));
             }

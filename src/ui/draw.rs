@@ -14,7 +14,7 @@ use ratatui::{
     layout::{Constraint, Direction, Flex, Layout, Rect},
     style::Stylize,
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Clear, List, ListItem, Paragraph, Row, Table},
+    widgets::{Block, Borders, Cell, Clear, List, ListItem, Paragraph, Row, Table, TableState},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -199,6 +199,16 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
+    // two borders and a header line; the rest is data
+    let window = area.height.saturating_sub(3) as usize;
+    app.visible_rows = window.max(1);
+    // clamp, in case the terminal shrank under the cursor
+    if app.row >= app.row_offset + app.visible_rows {
+        app.row_offset = app.row + 1 - app.visible_rows;
+    }
+    let first = app.row_offset.min(app.result.rows.len());
+    let last = (first + app.visible_rows).min(app.result.rows.len());
+
     // only lay out the columns that fit; see column_widths
     let avail = area.width.saturating_sub(2);
     let ncols = visible_cols(&app.widths, app.col_offset, avail);
@@ -220,9 +230,9 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
             })
             .collect::<Vec<_>>(),
     );
-    let rows: Vec<Row> = app
-        .result
-        .rows
+    // only the window: building every retained row cost 95 ms a frame at
+    // ten thousand of them, which is what made typing feel slow
+    let rows: Vec<Row> = app.result.rows[first..last]
         .iter()
         .map(|r| {
             Row::new(
@@ -238,7 +248,15 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
     let title = if app.widths.is_empty() {
         " results ".to_string()
     } else if app.result_from == app.active {
-        format!(" results · cols {}-{}/{} ", lo + 1, hi, app.widths.len())
+        format!(
+            " results · rows {}-{}/{} · cols {}-{}/{} ",
+            first + 1,
+            last,
+            app.result.rows.len(),
+            lo + 1,
+            hi,
+            app.widths.len()
+        )
     } else {
         // never let one connection's grid pass for another's
         format!(" results · from {} ", app.result_from)
@@ -254,7 +272,8 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
                     .title(title),
             ),
         area,
-        &mut app.table,
+        // a fresh state over the slice: the real cursor lives on App
+        &mut TableState::default().with_selected(app.row.checked_sub(first)),
     );
 }
 
