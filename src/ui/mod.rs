@@ -69,7 +69,10 @@ struct App {
     /// where `^B` goes back to
     previous: Option<String>,
     generation: Generation,
-    db: Arc<Db>,
+    /// `None` until something opens. A profile that will not connect — the
+    /// tunnel is down, the password command failed — used to exit to the
+    /// shell, which is the least useful moment to be thrown out of the app.
+    db: Option<Arc<Db>>,
     /// what this connection may do; shown so the pane never has to be
     /// trusted on faith
     access: Access,
@@ -118,7 +121,8 @@ impl App {
 pub async fn run(
     reg: Registry,
     active: &str,
-    db: Arc<Db>,
+    db: Option<Arc<Db>>,
+    opening_failed: Option<String>,
     started: std::time::Instant,
 ) -> Result<()> {
     let profiles = reg.rows();
@@ -135,7 +139,7 @@ pub async fn run(
         profiles,
         previous: None,
         generation: Generation::FIRST,
-        access: db.access(),
+        access: db.as_ref().map_or(Access::ReadOnly, |d| d.access()),
         theme: theme::Palette::default(),
         db,
         editor: EditorState::new(Lines::from("SELECT 1")),
@@ -145,16 +149,24 @@ pub async fn run(
         widths: Vec::new(),
         col_offset: 0,
         table: TableState::default(),
-        status: "loading catalog…".into(),
+        status: match &opening_failed {
+            Some(e) => format!("{e} · ^P to pick another"),
+            None => "loading catalog…".into(),
+        },
         focus: Focus::Catalog,
-        busy: true,
+        busy: opening_failed.is_none(),
         running: None,
         picker: None,
         confirm: None,
     };
     app.catalog_mut().state.select(Some(0));
-
-    spawn_databases(&app.db, &tx, app.generation);
+    // nothing opened, so offer the way out rather than an empty screen
+    if opening_failed.is_some() {
+        app.picker = Some(Picker::open(&app.profiles, &app.active));
+    }
+    if let Some(db) = app.db.clone() {
+        spawn_databases(&db, &tx, app.generation);
+    }
 
     let mut term_events = EventStream::new();
     let mut sweep = tokio::time::interval(SWEEP_EVERY);
@@ -195,7 +207,9 @@ pub async fn run(
         crate::timing("first frame", at);
     }
 
-    cancel_in_flight(&app.db, app.running.take()).await;
+    if let Some(db) = app.db.clone() {
+        cancel_in_flight(&db, app.running.take()).await;
+    }
     reg.lock().await.close_all().await;
     Ok(())
 }
@@ -271,7 +285,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             app.running = None;
             app.previous = Some(std::mem::replace(&mut app.active, name));
             app.access = db.access();
-            app.db = db;
+            app.db = Some(db);
             // the grid belongs to the connection that produced it
             app.result = QueryResult::default();
             app.widths.clear();
@@ -292,7 +306,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             app.busy = false;
             app.running = None;
             app.access = access;
-            app.db = db;
+            app.db = Some(db);
             // the grid is deliberately left alone. A profile switch clears it
             // because the rows came from another server; a swap is the same
             // profile, the same database and the same rows, with only the
@@ -321,9 +335,10 @@ fn load_catalog_if_needed(app: &mut App, tx: &mpsc::Sender<Msg>) {
     if app.catalog().is_some_and(|c| c.loaded) {
         return;
     }
+    let Some(db) = app.db.clone() else { return };
     app.busy = true;
     app.status = format!("{} · loading catalog…", app.active);
-    spawn_databases(&app.db, tx, app.generation);
+    spawn_databases(&db, tx, app.generation);
 }
 
 /// The exact stored value under the results cursor, not the escaped form
@@ -432,6 +447,10 @@ fn spawn_query(
 }
 
 fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
+    let Some(db) = app.db.clone() else {
+        app.status = "not connected · ^P to pick a profile".into();
+        return;
+    };
     if let Some((_, tok)) = &app.running {
         tok.cancel(); // supersede whatever is in flight
     }
@@ -440,7 +459,7 @@ fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
     app.running = Some((id.clone(), cancel.clone()));
     app.busy = true;
     app.status = "running… (esc cancels)".into();
-    spawn_query(&app.db, tx, sql, id, cancel, app.generation);
+    spawn_query(&db, tx, sql, id, cancel, app.generation);
 }
 
 /// Move to another profile. The in-flight query is cancelled server-side
@@ -453,8 +472,7 @@ fn request_switch(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<M
         return;
     }
 
-    if let Some(running) = app.running.take() {
-        let db = app.db.clone();
+    if let (Some(running), Some(db)) = (app.running.take(), app.db.clone()) {
         tokio::spawn(async move { cancel_in_flight(&db, Some(running)).await });
     }
 
@@ -521,8 +539,7 @@ fn answer(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, yes
 }
 
 fn reopen(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, access: Access) {
-    if let Some(running) = app.running.take() {
-        let db = app.db.clone();
+    if let (Some(running), Some(db)) = (app.running.take(), app.db.clone()) {
         tokio::spawn(async move { cancel_in_flight(&db, Some(running)).await });
     }
     app.generation = app.generation.next();

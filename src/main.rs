@@ -16,7 +16,14 @@ async fn main() -> Result<()> {
     let started = std::time::Instant::now();
     let args: Vec<String> = std::env::args().collect();
     let profile = flag(&args, "--profile").or_else(|| flag(&args, "-p"));
-    let (reg, active, db) = open(profile.as_deref()).await?;
+    let (reg, active, opened) = open(profile.as_deref()).await?;
+    let (db, opening_failed) = match opened {
+        Ok(db) => (Some(db), None),
+        // not fatal: the tunnel may be down or a password command may have
+        // failed, and exiting to the shell is the least useful response.
+        // Start, say why, and offer the picker.
+        Err(e) => (None, Some(format!("{e:#}"))),
+    };
     // connecting is network and possibly a GPG prompt, so it is reported
     // apart from the frame: the 100 ms target is ours, not the server's
     adit::timing("connected", started.elapsed());
@@ -24,7 +31,12 @@ async fn main() -> Result<()> {
     // `adit --dump` prints catalog and a sample query without a TTY, so the
     // data path can be exercised in CI and from scripts.
     if std::env::args().any(|a| a == "--dump") {
-        return dump(&db).await;
+        // headless, so a connection that will not open is fatal here even
+        // though it is survivable in the TUI
+        let db = db
+            .as_ref()
+            .context("nothing to dump: the profile did not open")?;
+        return dump(db).await;
     }
     if std::env::args().any(|a| a == "--cancel-check") {
         // starts from ClickHouse because the first phases read
@@ -48,7 +60,7 @@ async fn main() -> Result<()> {
         return checks::read_only::read_only_check().await;
     }
 
-    adit::ui::run(reg, &active, db, started).await
+    adit::ui::run(reg, &active, db, opening_failed, started).await
 }
 
 /// Value of `--name value`, if present.
@@ -60,7 +72,12 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 /// The registry of profiles, plus the one connection to open now. Opening the
 /// first profile eagerly keeps startup honest: a config that cannot connect
 /// should say so at the prompt, not from inside the TUI.
-async fn open(profile: Option<&str>) -> Result<(Registry, String, Arc<Db>)> {
+type Opened = (Registry, String, Result<Arc<Db>>);
+
+/// The registry of profiles, plus an attempt at the first connection. The
+/// attempt's failure comes back rather than propagating: only a broken
+/// *config* should stop adit starting at all.
+async fn open(profile: Option<&str>) -> Result<Opened> {
     let path = Config::path();
     if !path.exists() {
         if profile.is_some() {
@@ -85,7 +102,7 @@ async fn open(profile: Option<&str>) -> Result<(Registry, String, Arc<Db>)> {
         return Ok((
             Registry::with_connection("dev", db.clone()),
             "dev".to_string(),
-            db,
+            Ok(db),
         ));
     }
 
@@ -97,7 +114,7 @@ async fn open(profile: Option<&str>) -> Result<(Registry, String, Arc<Db>)> {
     let db = reg
         .acquire(&name)
         .await
-        .with_context(|| format!("opening profile {name:?}"))?;
+        .with_context(|| format!("opening profile {name:?}"));
     Ok((reg, name, db))
 }
 

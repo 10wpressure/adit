@@ -176,11 +176,12 @@ fn catalog_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) {
         // the qualified name, which is what you want in a query elsewhere
         KeyCode::Char('y') => {
             let idx = app.catalog_mut().selected();
-            let name = match app.catalog_mut().nodes.get(idx).cloned() {
-                Some(Node::Database { name, .. }) => Some(app.db.quote(&[&name])),
-                Some(Node::Table { database, name }) => Some(app.db.quote(&[&database, &name])),
+            let node = app.catalog_mut().nodes.get(idx).cloned();
+            let name = app.db.clone().and_then(|db| match node {
+                Some(Node::Database { name, .. }) => Some(db.quote(&[&name])),
+                Some(Node::Table { database, name }) => Some(db.quote(&[&database, &name])),
                 None => None,
-            };
+            });
             match name {
                 Some(n) => copy_to_clipboard(app, "name", &n),
                 None => app.status = "nothing selected".into(),
@@ -191,7 +192,9 @@ fn catalog_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) {
             app.catalog_mut().loaded = false;
             app.busy = true;
             app.status = "reloading catalog…".into();
-            spawn_databases(&app.db, tx, app.generation);
+            if let Some(db) = app.db.clone() {
+                spawn_databases(&db, tx, app.generation);
+            }
         }
         KeyCode::Enter | KeyCode::Char('o') => {
             let idx = app.catalog_mut().selected();
@@ -212,11 +215,14 @@ fn catalog_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) {
                     } else {
                         app.busy = true;
                         app.status = format!("loading {name}…");
-                        spawn_tables(&app.db, tx, name, app.generation);
+                        if let Some(db) = app.db.clone() {
+                            spawn_tables(&db, tx, name, app.generation);
+                        }
                     }
                 }
                 Some(Node::Table { database, name }) => {
-                    let quoted = app.db.quote(&[&database, &name]);
+                    let Some(db) = app.db.clone() else { return };
+                    let quoted = db.quote(&[&database, &name]);
                     let sql = format!("SELECT *\nFROM {quoted}\nLIMIT 200");
                     app.editor = EditorState::new(Lines::from(sql.as_str()));
                     start_query(app, tx, sql);

@@ -29,7 +29,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         ],
         previous: None,
         generation: Generation::FIRST,
-        db: test_db(),
+        db: Some(test_db()),
         access: Access::ReadOnly,
         theme: theme::Palette::default(),
         editor,
@@ -763,4 +763,41 @@ fn copying_an_empty_result_says_so_rather_than_panicking() {
     assert_eq!(selected_row(&a), None);
     a.table.select(Some(5));
     assert_eq!(selected_cell(&a), None, "an out-of-range row was accepted");
+}
+
+/// A profile that will not open used to exit to the shell — the least
+/// useful moment to be thrown out of the app. It now starts, says why, and
+/// offers the picker.
+#[test]
+fn a_query_without_a_connection_says_so_rather_than_panicking() {
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    a.db = None;
+
+    start_query(&mut a, &tx, "SELECT 1".into());
+    assert!(
+        a.running.is_none(),
+        "a query was started with no connection"
+    );
+    assert!(a.status.contains("not connected"), "{}", a.status);
+    assert!(!a.busy);
+}
+
+/// Connecting afterwards has to leave a usable app, not one still in the
+/// failed state.
+#[tokio::test]
+async fn connecting_after_a_failed_start_recovers() {
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.db = None;
+    a.generation = a.generation.next();
+    let g = a.generation;
+
+    apply(
+        &mut a,
+        Msg::Work(g, Work::Connected("pg-dev".into(), test_db())),
+        &tx,
+    );
+    assert!(a.db.is_some(), "the connection did not take");
+    assert_eq!(a.active, "pg-dev");
 }
