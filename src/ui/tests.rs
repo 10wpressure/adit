@@ -967,3 +967,43 @@ fn a_changed_pane_is_still_re_sent() {
         "moving the cursor did not re-send the pane, so a wide glyph could linger"
     );
 }
+
+/// What the query editor's vim keymap actually does, measured by feeding
+/// keys to edtui 0.11.7 rather than reading its bindings.
+///
+/// The missing half is recorded in the editor roadmap: none of it can be added
+/// from out here, because edtui exports the `Action` enum but not the
+/// structs its variants hold, so `KeyEventHandler::insert` has nothing to
+/// be handed. This test exists so an upgrade that fixes that gets noticed.
+#[test]
+fn the_editor_keymap_is_what_we_think_it_is() {
+    fn after(keys: &str) -> (String, EditorMode) {
+        let mut a = app(Focus::Editor, EditorMode::Normal);
+        a.editor = EditorState::new(Lines::from("hello world"));
+        for ch in keys.chars() {
+            let k = if ch.is_ascii_uppercase() {
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::SHIFT)
+            } else {
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)
+            };
+            a.events.on_key_event(k, &mut a.editor);
+        }
+        (a.sql(), a.editor.mode)
+    }
+
+    // present, and expected to stay so
+    assert_eq!(after("x").0, "ello world", "x");
+    assert_eq!(after("dd").0, "", "dd");
+    assert_eq!(after("D").0, "", "D");
+    assert_eq!(after("A!").0, "hello world!", "A");
+    assert_eq!(after("I!").0, "!hello world", "I");
+    assert_eq!(after("v").1, EditorMode::Visual, "v");
+    assert_eq!(after("o").1, EditorMode::Insert, "o");
+
+    // absent. Asserted so the day edtui grows them, this test fails and
+    // says so, rather than the gap quietly outliving the reason for it.
+    assert_eq!(after("rz").0, "hello world", "r gained a binding upstream");
+    assert_eq!(after("R").1, EditorMode::Normal, "R gained a Replace mode");
+    assert_eq!(after("C").0, "hello world", "C gained a binding upstream");
+    assert_eq!(after("~").0, "hello world", "~ gained a binding upstream");
+}
