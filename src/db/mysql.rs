@@ -30,9 +30,31 @@ impl MySqlDb {
     ) -> Result<Self> {
         // built from options rather than handed the url, so a password
         // resolved from gopass never has to be written into the config
-        let mut opts: MySqlConnectOptions = url
-            .parse()
-            .with_context(|| format!("parsing {}", super::redact_url(url)))?;
+        let mut opts = if let Some(d) = super::dsn::parse_go_mysql(url) {
+            // sqlx accepts this form and parses it as a database name
+            // against localhost, so understanding it here is the difference
+            // between the right server and a silent wrong one
+            let mut o = MySqlConnectOptions::new().host(&d.host).port(d.port);
+            if !d.user.is_empty() {
+                o = o.username(&d.user);
+            }
+            if !d.password.is_empty() {
+                o = o.password(&d.password);
+            }
+            if !d.database.is_empty() {
+                o = o.database(&d.database);
+            }
+            if let Some(mode) = d.ssl_mode {
+                o = o.ssl_mode(mode.parse().map_err(|_| {
+                    anyhow::anyhow!("unsupported tls mode in the connection string")
+                })?);
+            }
+            o
+        } else {
+            super::dsn::strip_jdbc(url)
+                .parse::<MySqlConnectOptions>()
+                .with_context(|| format!("parsing {}", super::redact_url(url)))?
+        };
         if !creds.user.is_empty() {
             opts = opts.username(creds.user);
         }

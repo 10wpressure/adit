@@ -5,6 +5,7 @@
 
 pub mod access;
 pub mod clickhouse;
+pub mod dsn;
 pub mod mysql;
 pub mod postgres;
 
@@ -152,7 +153,7 @@ pub(crate) fn redact_url(url: &str) -> String {
 /// connection on purpose.
 impl Db {
     pub async fn clickhouse(url: &str, creds: Creds<'_>, access: Access) -> Result<Self> {
-        let db = ClickHouseDb::connect(url, creds, access);
+        let db = ClickHouseDb::connect(url, creds, access)?;
         if access.is_read_only() {
             db.verify_read_only().await?;
         }

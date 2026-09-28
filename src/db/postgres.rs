@@ -27,7 +27,7 @@ impl PgDb {
     ) -> Result<Self> {
         // built from options rather than handed the url, so a password
         // resolved from gopass never has to be written into the config
-        let mut opts: PgConnectOptions = url
+        let mut opts: PgConnectOptions = super::dsn::strip_jdbc(url)
             .parse()
             .with_context(|| format!("parsing {}", super::redact_url(url)))?;
         if !creds.user.is_empty() {

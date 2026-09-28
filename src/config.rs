@@ -198,13 +198,6 @@ impl Profile {
             self.url_command.as_deref(),
             self.url_env.as_deref(),
         )?;
-        // the usual paste from a GUI client, and it will not parse
-        if url.expose().starts_with("jdbc:") {
-            bail!(
-                "url is a JDBC url; drop the leading `jdbc:` — adit speaks the \
-                 driver's own scheme, as in mysql://host:3306/db"
-            );
-        }
         Ok(Resolved {
             url,
             user: one_of(
@@ -478,15 +471,15 @@ mod source_tests {
         assert!(e.contains("choose one"), "{e}");
     }
 
-    /// The usual paste from a GUI client, and it will not parse.
+    /// A JDBC url is the usual paste from a GUI client. The backends strip
+    /// the prefix, so the config layer must not refuse it first.
     #[test]
-    fn a_jdbc_url_is_refused_with_advice() {
+    fn a_jdbc_url_reaches_the_backend() {
         let p = Profile {
             url: "jdbc:mysql://h:3306/d".into(),
             ..profile()
         };
-        let e = format!("{:#}", p.resolve().unwrap_err());
-        assert!(e.contains("drop the leading"), "{e}");
+        assert_eq!(p.resolve().unwrap().url.expose(), "jdbc:mysql://h:3306/d");
     }
 
     /// A password still has no literal spelling.

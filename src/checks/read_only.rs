@@ -146,7 +146,7 @@ async fn detects_a_missing_guard() -> bool {
     }
 
     let ch = refused(
-        ClickHouseDb::connect(
+        match ClickHouseDb::connect(
             CH,
             Creds {
                 user: "adit",
@@ -154,9 +154,10 @@ async fn detects_a_missing_guard() -> bool {
                 database: "adit_dev",
             },
             Access::ReadWrite,
-        )
-        .verify_read_only()
-        .await,
+        ) {
+            Ok(db) => db.verify_read_only().await,
+            Err(e) => Err(e),
+        },
     );
     let pg = match PgDb::connect(
         PG,

@@ -18,9 +18,12 @@ pub struct ClickHouseDb {
 const MAX_EXECUTION_TIME: &str = "60";
 
 impl ClickHouseDb {
-    pub fn connect(url: &str, creds: super::Creds<'_>, access: Access) -> Self {
+    /// `url` may use the `clickhouse://` scheme other tools write; see
+    /// `dsn::clickhouse_url` for why the port is not rewritten with it.
+    pub fn connect(url: &str, creds: super::Creds<'_>, access: Access) -> Result<Self> {
+        let url = super::dsn::clickhouse_url(url).map_err(|e| anyhow::anyhow!(e))?;
         let mut client = Client::default()
-            .with_url(url)
+            .with_url(&url)
             .with_user(creds.user)
             .with_password(creds.password)
             // text formats are not LZ4 framed; compression breaks fetch_bytes
@@ -38,7 +41,7 @@ impl ClickHouseDb {
         if access.is_read_only() {
             client = client.with_setting(CLICKHOUSE_READONLY.0, CLICKHOUSE_READONLY.1);
         }
-        Self { client, access }
+        Ok(Self { client, access })
     }
 
     pub fn access(&self) -> Access {
