@@ -97,14 +97,19 @@ fn focus_cycles_through_all_three_panes() {
     assert!(matches!(keys::next_focus(f), Focus::Catalog));
 }
 
-/// Typing `q` in the query pane must not quit the application.
+/// Typing `q` must not quit — but only where it is being typed. In the
+/// editor's Normal mode `q` is unbound in edtui and free, and the query
+/// pane being the one you cannot leave with `q` is a surprise, not a
+/// safeguard.
 #[test]
-fn q_does_not_quit_while_editing() {
-    assert!(!keys::quits(
-        &app(Focus::Editor, EditorMode::Insert),
-        &key('q', false)
-    ));
-    assert!(!keys::quits(
+fn q_quits_from_the_editor_only_in_normal_mode() {
+    for mode in [EditorMode::Insert, EditorMode::Visual, EditorMode::Search] {
+        assert!(
+            !keys::quits(&app(Focus::Editor, mode), &key('q', false)),
+            "q quit while typing in {mode:?}"
+        );
+    }
+    assert!(keys::quits(
         &app(Focus::Editor, EditorMode::Normal),
         &key('q', false)
     ));

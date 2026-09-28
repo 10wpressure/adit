@@ -322,7 +322,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         Focus::Catalog => "j/k move  ⏎ open  y copy  r reload  ^E run  ^P profile  ⇥ pane  q quit",
         Focus::Editor => match app.editor.mode {
             EditorMode::Insert => "esc normal  ^E run  ^P profile  ^R ro/rw  ⇥ pane",
-            _ => "i insert  hjkl move  ^E run  ^P profile  ^R ro/rw  ⇥ pane",
+            _ => "i insert  hjkl move  ^E run  ^P profile  ⇥ pane  q quit",
         },
         Focus::Results => "j/k row  h/l col  y/Y copy  ^E run  ^P profile  ⇥ pane  q quit",
     };

@@ -32,13 +32,12 @@ pub fn quits(app: &App, k: &KeyEvent) -> bool {
     if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
         return true;
     }
-    // the picker owns `q` while it is open, and `q` must not quit while typing
+    // An overlay owns `q` while it is up. Otherwise the only place `q` must
+    // not quit is where it is being typed — which is any editor mode except
+    // Normal. edtui binds nothing to `q`, so in Normal it is free, and the
+    // editor being the one pane you cannot leave with `q` is just a surprise.
     let typing = app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal;
-    app.picker.is_none()
-        && app.confirm.is_none()
-        && !typing
-        && k.code == KeyCode::Char('q')
-        && app.focus != Focus::Editor
+    app.picker.is_none() && app.confirm.is_none() && !typing && k.code == KeyCode::Char('q')
 }
 
 pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
