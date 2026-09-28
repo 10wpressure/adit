@@ -977,6 +977,22 @@ fn a_changed_pane_is_still_re_sent() {
 /// be handed. This test exists so an upgrade that fixes that gets noticed.
 #[test]
 fn the_editor_keymap_is_what_we_think_it_is() {
+    fn ctrl(keys: &str, c: char) -> String {
+        let mut a = app(Focus::Editor, EditorMode::Normal);
+        a.editor = EditorState::new(Lines::from("hello world"));
+        for ch in keys.chars() {
+            a.events.on_key_event(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut a.editor,
+            );
+        }
+        a.events.on_key_event(
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+            &mut a.editor,
+        );
+        a.sql()
+    }
+
     fn after(keys: &str) -> (String, EditorMode) {
         let mut a = app(Focus::Editor, EditorMode::Normal);
         a.editor = EditorState::new(Lines::from("hello world"));
@@ -999,6 +1015,15 @@ fn the_editor_keymap_is_what_we_think_it_is() {
     assert_eq!(after("I!").0, "!hello world", "I");
     assert_eq!(after("v").1, EditorMode::Visual, "v");
     assert_eq!(after("o").1, EditorMode::Insert, "o");
+
+    // redo is ^r, as in vim. edtui's README says plain `r` redoes; it does
+    // not, which is what leaves `r` free for its vim meaning.
+    assert_eq!(ctrl("xu", 'r'), "ello world", "^r no longer redoes");
+    assert_eq!(
+        after("xur").0,
+        "hello world",
+        "plain r started doing something"
+    );
 
     // absent. Asserted so the day edtui grows them, this test fails and
     // says so, rather than the gap quietly outliving the reason for it.
