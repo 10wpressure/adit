@@ -109,25 +109,59 @@ pub fn scheme(raw: &str) -> Option<&str> {
     .then_some(scheme)
 }
 
+/// A `clickhouse://` DSN taken apart.
+///
+/// The HTTP protocol wants the database as a query parameter and the
+/// credentials as headers, so a DSN carrying them in the url — which is how
+/// every other `ClickHouse` tool writes one — has to be decomposed rather than
+/// handed over whole. Leaving the database in the path produces
+/// `There is no handle /mydb`, a puzzling way to learn this.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ClickHouseTarget {
+    /// `scheme://host[:port]`, nothing more
+    pub url: String,
+    pub user: Option<String>,
+    pub password: Option<String>,
+    pub database: Option<String>,
+}
+
 /// `clickhouse://` is what other tools write; adit speaks HTTP.
 ///
 /// The scheme maps cleanly, the port does not: 9000 and 9440 are the native
 /// TCP protocol, which the HTTP client cannot speak at all. Rewriting the
-/// port silently would point the profile at a port that may not be open.
-pub fn clickhouse_url(url: &str) -> Result<String, String> {
+/// port silently would point the profile at one that may not be listening.
+pub fn clickhouse_target(url: &str) -> Result<ClickHouseTarget, String> {
     let url = strip_jdbc(url);
     let Some((scheme, rest)) = url.split_once("://") else {
-        return Ok(url.to_owned());
+        return Ok(ClickHouseTarget {
+            url: url.to_owned(),
+            ..Default::default()
+        });
     };
     let http = match scheme {
         "clickhouse" | "ch" => "http",
         "clickhouses" | "chs" => "https",
-        _ => return Ok(url.to_owned()),
+        other => other,
     };
-    let port = rest
-        .split('/')
-        .next()
-        .and_then(|a| a.rsplit_once(':'))
+
+    // the query string goes first, so nothing inside it can be mistaken for
+    // structure
+    let (rest, _params) = rest.split_once('?').unwrap_or((rest, ""));
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (credentials, host) = match authority.rsplit_once('@') {
+        Some((c, h)) => (Some(c), h),
+        None => (None, authority),
+    };
+    let (user, password) = match credentials {
+        Some(c) => match c.split_once(':') {
+            Some((u, p)) => (Some(u.to_owned()), Some(p.to_owned())),
+            None => (Some(c.to_owned()), None),
+        },
+        None => (None, None),
+    };
+
+    let port = host
+        .rsplit_once(':')
         .and_then(|(_, p)| p.parse::<u16>().ok());
     if matches!(port, Some(9000 | 9440)) {
         return Err(format!(
@@ -136,7 +170,13 @@ pub fn clickhouse_url(url: &str) -> Result<String, String> {
             port.unwrap_or_default()
         ));
     }
-    Ok(format!("{http}://{rest}"))
+
+    Ok(ClickHouseTarget {
+        url: format!("{http}://{host}"),
+        user,
+        password,
+        database: (!path.is_empty()).then(|| path.to_owned()),
+    })
 }
 
 #[cfg(test)]
@@ -180,8 +220,8 @@ mod tests {
         assert_eq!(strip_jdbc("jdbc:mysql://h/d"), "mysql://h/d");
         assert_eq!(scheme("jdbc:postgresql://h/d"), Some("postgresql"));
         assert_eq!(
-            clickhouse_url("jdbc:clickhouse://h:8123/d").unwrap(),
-            "http://h:8123/d"
+            clickhouse_target("jdbc:clickhouse://h:8123/d").unwrap().url,
+            "http://h:8123"
         );
     }
 
@@ -200,24 +240,30 @@ mod tests {
     }
 
     #[test]
-    fn clickhouse_schemes_become_http() {
-        assert_eq!(
-            clickhouse_url("clickhouse://h:8123/d").unwrap(),
-            "http://h:8123/d"
-        );
-        assert_eq!(
-            clickhouse_url("clickhouses://h:8443").unwrap(),
-            "https://h:8443"
-        );
-        // left alone when it is already http
-        assert_eq!(clickhouse_url("http://h:8123").unwrap(), "http://h:8123");
+    fn a_clickhouse_dsn_is_taken_apart() {
+        let t = clickhouse_target("clickhouse://bob:pw@h:8123/analytics").unwrap();
+        // the database belongs in a query parameter, not the path: leaving
+        // it there produces "There is no handle /analytics"
+        assert_eq!(t.url, "http://h:8123");
+        assert_eq!(t.user.as_deref(), Some("bob"));
+        assert_eq!(t.password.as_deref(), Some("pw"));
+        assert_eq!(t.database.as_deref(), Some("analytics"));
     }
 
-    /// Silently rewriting 9000 to 8123 would point the profile at a port
-    /// that may not even be listening.
+    #[test]
+    fn clickhouse_schemes_become_http() {
+        assert_eq!(
+            clickhouse_target("clickhouses://h:8443").unwrap().url,
+            "https://h:8443"
+        );
+        let t = clickhouse_target("http://h:8123").unwrap();
+        assert_eq!(t.url, "http://h:8123");
+        assert_eq!(t.database, None);
+    }
+
     #[test]
     fn the_native_tcp_port_is_refused_with_advice() {
-        let e = clickhouse_url("clickhouse://h:9000/d").unwrap_err();
+        let e = clickhouse_target("clickhouse://h:9000/d").unwrap_err();
         assert!(e.contains("8123"), "{e}");
     }
 }

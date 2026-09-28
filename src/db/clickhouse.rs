@@ -17,15 +17,30 @@ pub struct ClickHouseDb {
 /// matters when nothing client-side is left running, such as after a crash.
 const MAX_EXECUTION_TIME: &str = "60";
 
+/// An explicit config field beats what the connection string carried; an
+/// empty one means "whatever the DSN said".
+fn pick<'a>(configured: &'a str, from_dsn: Option<&'a str>) -> &'a str {
+    if configured.is_empty() {
+        from_dsn.unwrap_or("")
+    } else {
+        configured
+    }
+}
+
 impl ClickHouseDb {
     /// `url` may use the `clickhouse://` scheme other tools write; see
     /// `dsn::clickhouse_url` for why the port is not rewritten with it.
     pub fn connect(url: &str, creds: super::Creds<'_>, access: Access) -> Result<Self> {
-        let url = super::dsn::clickhouse_url(url).map_err(|e| anyhow::anyhow!(e))?;
+        let target = super::dsn::clickhouse_target(url).map_err(|e| anyhow::anyhow!(e))?;
+        // config wins where it says something; otherwise take what the DSN
+        // carried, which for a stored connection string is everything
+        let user = pick(creds.user, target.user.as_deref());
+        let password = pick(creds.password, target.password.as_deref());
+        let database = pick(creds.database, target.database.as_deref());
         let mut client = Client::default()
-            .with_url(&url)
-            .with_user(creds.user)
-            .with_password(creds.password)
+            .with_url(&target.url)
+            .with_user(user)
+            .with_password(password)
             // text formats are not LZ4 framed; compression breaks fetch_bytes
             .with_compression(Compression::None)
             // without these, Decimal arrives as a JSON number and loses
@@ -33,8 +48,8 @@ impl ClickHouseDb {
             .with_setting("output_format_json_quote_decimals", "1")
             .with_setting("output_format_json_quote_64bit_integers", "1")
             .with_setting("max_execution_time", MAX_EXECUTION_TIME);
-        if !creds.database.is_empty() {
-            client = client.with_database(creds.database);
+        if !database.is_empty() {
+            client = client.with_database(database);
         }
         // on the client, not per query, so the catalog, the kill path and
         // anything added later inherit it without remembering to

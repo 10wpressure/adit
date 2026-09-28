@@ -3,7 +3,7 @@ mod checks;
 use adit::config::Config;
 use adit::conn::Registry;
 use adit::db::{Access, Creds, Db, QueryResult};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::sync::Arc;
 
 // fallback so a fresh checkout plus `mise run up` works with no setup
@@ -33,9 +33,11 @@ async fn main() -> Result<()> {
     if std::env::args().any(|a| a == "--dump") {
         // headless, so a connection that will not open is fatal here even
         // though it is survivable in the TUI
-        let db = db
-            .as_ref()
-            .context("nothing to dump: the profile did not open")?;
+        // ...but report why, rather than stashing the reason for a status
+        // bar that will never be drawn
+        let Some(db) = db.as_ref() else {
+            anyhow::bail!("{}", opening_failed.unwrap_or_default());
+        };
         return dump(db).await;
     }
     if std::env::args().any(|a| a == "--cancel-check") {
@@ -111,10 +113,7 @@ async fn open(profile: Option<&str>) -> Result<Opened> {
     let mut reg = Registry::new(cfg);
     // the registry resolves the password and verifies a read-only guard, so a
     // profile that asked for read-only and did not get it fails here
-    let db = reg
-        .acquire(&name)
-        .await
-        .with_context(|| format!("opening profile {name:?}"));
+    let db = reg.acquire(&name).await;
     Ok((reg, name, db))
 }
 
