@@ -34,7 +34,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
             },
         ],
         previous: None,
-        generation: Generation::FIRST,
+        epochs: HashMap::new(),
         db: Some(test_db()),
         access: Access::ReadOnly,
         theme: theme::Palette::default(),

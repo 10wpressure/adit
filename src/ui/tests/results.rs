@@ -95,7 +95,7 @@ fn ordinary_text_is_untouched_and_not_reallocated() {
 #[test]
 fn an_error_message_cannot_write_escape_sequences() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
-    let g = a.generation;
+    let g = a.origin("ch-dev");
     apply_t(
         &mut a,
         Msg::Work(g, Work::Status("boom \x1b[2J\x07 and a \ttab".into())),

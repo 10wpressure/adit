@@ -8,7 +8,7 @@ use super::*;
 #[test]
 fn the_filter_narrows_the_tree_and_the_cursor_follows() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
-    let g = a.generation;
+    let g = a.origin("ch-dev");
     apply_t(
         &mut a,
         Msg::Work(
@@ -44,7 +44,7 @@ fn the_filter_narrows_the_tree_and_the_cursor_follows() {
 #[test]
 fn the_filter_says_what_it_could_not_search() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
-    let g = a.generation;
+    let g = a.origin("ch-dev");
     apply_t(
         &mut a,
         Msg::Work(g, Work::Databases(vec!["a".into(), "b".into(), "c".into()])),
@@ -60,7 +60,7 @@ fn the_filter_says_what_it_could_not_search() {
 #[test]
 fn filter_text_does_not_reload_or_quit() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
-    let g = a.generation;
+    let g = a.origin("ch-dev");
     apply_t(
         &mut a,
         Msg::Work(g, Work::Databases(vec!["reports".into()])),

@@ -2,44 +2,89 @@
 
 use super::*;
 
-/// The reason generations exist. A catalog reply from the connection the user
-/// has left must not land in the connection they moved to.
+/// An epoch is per connection. A reply from a connection that has since
+/// been reopened is stale and dropped; the current one is taken.
 #[test]
-fn a_reply_from_the_previous_connection_is_dropped() {
+fn a_stale_reply_from_the_same_connection_is_dropped() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
-    let stale = a.generation;
-    a.generation = a.generation.next();
-    a.active = "pg-dev".into();
+    let stale = a.origin("ch-dev");
+    let fresh = a.invalidate("ch-dev");
 
     apply_t(
         &mut a,
-        Msg::Work(stale, Work::Databases(vec!["clickhouse_db".into()])),
+        Msg::Work(stale, Work::Databases(vec!["old".into()])),
     );
     assert!(
-        a.catalogs.get("pg-dev").is_none_or(|c| c.nodes.is_empty()),
-        "a reply from the old connection populated the new one's tree"
+        a.catalogs.get("ch-dev").is_none_or(|c| c.nodes.is_empty()),
+        "a reply from before the reopen was accepted"
     );
 
-    // the same reply at the current generation is accepted
-    let g = a.generation;
-    apply_t(&mut a, Msg::Work(g, Work::Databases(vec!["pg_db".into()])));
+    apply_t(
+        &mut a,
+        Msg::Work(fresh, Work::Databases(vec!["new".into()])),
+    );
+    assert_eq!(a.catalogs["ch-dev"].nodes.len(), 1);
+}
+
+/// The reason the epoch had to stop being global: two connections can be
+/// loading their catalogs at the same time, and a single counter would
+/// have discarded whichever replied second.
+#[test]
+fn two_connections_can_load_at_once_and_neither_is_lost() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let ch = a.origin("ch-dev");
+    let pg = a.origin("pg-dev");
+
+    apply_t(
+        &mut a,
+        Msg::Work(ch, Work::Databases(vec!["system".into()])),
+    );
+    apply_t(
+        &mut a,
+        Msg::Work(
+            pg,
+            Work::Databases(vec!["public".into(), "reporting".into()]),
+        ),
+    );
+
+    assert_eq!(a.catalogs["ch-dev"].nodes.len(), 1);
+    assert_eq!(a.catalogs["pg-dev"].nodes.len(), 2);
+}
+
+/// A reply lands in its own tree even while another connection is on
+/// screen — the user browsing elsewhere must not redirect it.
+#[test]
+fn a_reply_goes_to_its_own_tree_not_the_visible_one() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.active = "ch-dev".into();
+    let pg = a.origin("pg-dev");
+
+    apply_t(
+        &mut a,
+        Msg::Work(pg, Work::Databases(vec!["public".into()])),
+    );
+
     assert_eq!(a.catalogs["pg-dev"].nodes.len(), 1);
+    assert!(
+        a.catalogs.get("ch-dev").is_none_or(|c| c.nodes.is_empty()),
+        "the reply landed in whichever tree happened to be visible"
+    );
 }
 /// Each profile keeps its own tree, so switching back does not re-query and,
 /// more importantly, never shows the other engine's tables.
 #[test]
 fn catalogs_are_kept_per_profile() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
-    let g = a.generation;
+    let g = a.origin(&a.active.clone());
     apply_t(
         &mut a,
-        Msg::Work(g, Work::Databases(vec!["ch_only".into()])),
+        Msg::Work(g.clone(), Work::Databases(vec!["ch_only".into()])),
     );
     a.active = "pg-dev".into();
-    let g = a.generation;
+    let g = a.origin(&a.active.clone());
     apply_t(
         &mut a,
-        Msg::Work(g, Work::Databases(vec!["pg_only".into()])),
+        Msg::Work(g.clone(), Work::Databases(vec!["pg_only".into()])),
     );
 
     assert_eq!(a.catalogs["ch-dev"].nodes.len(), 1);
@@ -61,11 +106,10 @@ async fn switching_clears_the_result_grid() {
     let mut a = app_with(Focus::Results, EditorMode::Normal, result);
     assert_eq!(a.result.rows.len(), 1);
 
-    a.generation = a.generation.next();
-    let g = a.generation;
+    let g = a.invalidate(&a.active.clone());
     apply_t(
         &mut a,
-        Msg::Work(g, Work::Connected("pg-dev".into(), test_db())),
+        Msg::Work(g.clone(), Work::Connected("pg-dev".into(), test_db())),
     );
 
     assert_eq!(a.active, "pg-dev");
@@ -81,10 +125,10 @@ fn a_catalog_reply_does_not_discard_the_cancel_handle() {
     a.running = Some(("q1".into(), CancellationToken::new()));
     a.busy = true;
 
-    let g = a.generation;
+    let g = a.origin(&a.active.clone());
     apply_t(
         &mut a,
-        Msg::Work(g, Work::Tables("db".into(), vec!["t".into()])),
+        Msg::Work(g.clone(), Work::Tables("db".into(), vec!["t".into()])),
     );
     assert!(a.running.is_some(), "the cancel handle was thrown away");
     assert!(
@@ -92,10 +136,10 @@ fn a_catalog_reply_does_not_discard_the_cancel_handle() {
         "the spinner stopped while a query was still running"
     );
 
-    let g = a.generation;
+    let g = a.origin(&a.active.clone());
     apply_t(
         &mut a,
-        Msg::Work(g, Work::Query(Box::new(Ok(QueryResult::default())))),
+        Msg::Work(g.clone(), Work::Query(Box::new(Ok(QueryResult::default())))),
     );
     assert!(a.running.is_none());
     assert!(!a.busy);
@@ -142,7 +186,7 @@ fn several_profiles_get_no_hint() {
 fn a_failed_swap_leaves_the_old_level_showing() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
     a.access = Access::ReadWrite;
-    let g = a.generation;
+    let g = a.origin(&a.active.clone());
     apply_t(
         &mut a,
         Msg::Work(
@@ -171,10 +215,10 @@ async fn a_successful_swap_keeps_the_grid() {
     a.access = Access::ReadWrite;
     a.col_offset = 1;
     a.row = 3;
-    let g = a.generation;
+    let g = a.origin(&a.active.clone());
     apply_t(
         &mut a,
-        Msg::Work(g, Work::Reopened(Access::ReadOnly, test_db())),
+        Msg::Work(g.clone(), Work::Reopened(Access::ReadOnly, test_db())),
     );
     assert_eq!(a.access, Access::ReadOnly);
     assert_eq!(a.result.rows.len(), 1, "the grid was thrown away");
@@ -226,12 +270,11 @@ async fn only_loosening_production_asks_first() {
 async fn switching_starts_the_new_catalog_load() {
     let (tx, mut rx) = mpsc::channel::<Msg>(8);
     let mut a = app(Focus::Catalog, EditorMode::Normal);
-    a.generation = a.generation.next();
-    let g = a.generation;
+    let g = a.invalidate(&a.active.clone());
 
     apply(
         &mut a,
-        Msg::Work(g, Work::Connected("pg-dev".into(), test_db())),
+        Msg::Work(g.clone(), Work::Connected("pg-dev".into(), test_db())),
         &tx,
     );
     assert!(a.busy, "nothing is loading");
@@ -243,7 +286,11 @@ async fn switching_starts_the_new_catalog_load() {
         .expect("no catalog request was ever made")
         .expect("channel closed");
     match got {
-        Msg::Work(at, Work::Databases(_) | Work::Status(_)) => assert_eq!(at, g),
+        // addressed to the connection that was switched to, not to the one
+        // whose Connected message triggered the load
+        Msg::Work(at, Work::Databases(_) | Work::Status(_)) => {
+            assert_eq!(at.profile, "pg-dev", "the load was addressed elsewhere");
+        }
         _ => panic!("unexpected reply to the catalog request"),
     }
 }
@@ -251,24 +298,22 @@ async fn switching_starts_the_new_catalog_load() {
 #[tokio::test]
 async fn switching_back_reuses_a_loaded_catalog() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
-    let g = a.generation;
+    let g = a.origin(&a.active.clone());
     apply_t(
         &mut a,
-        Msg::Work(g, Work::Databases(vec!["ch_only".into()])),
+        Msg::Work(g.clone(), Work::Databases(vec!["ch_only".into()])),
     );
     assert!(a.catalogs["ch-dev"].loaded);
 
-    a.generation = a.generation.next();
-    let g = a.generation;
+    let g = a.invalidate(&a.active.clone());
     apply_t(
         &mut a,
-        Msg::Work(g, Work::Connected("pg-dev".into(), test_db())),
+        Msg::Work(g.clone(), Work::Connected("pg-dev".into(), test_db())),
     );
-    a.generation = a.generation.next();
-    let g = a.generation;
+    let g = a.invalidate(&a.active.clone());
     apply_t(
         &mut a,
-        Msg::Work(g, Work::Connected("ch-dev".into(), test_db())),
+        Msg::Work(g.clone(), Work::Connected("ch-dev".into(), test_db())),
     );
 
     assert!(!a.busy, "a loaded catalog was fetched again");
@@ -280,19 +325,21 @@ async fn switching_back_reuses_a_loaded_catalog() {
 #[tokio::test]
 async fn a_catalog_cursor_survives_leaving_and_returning() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
-    let g = a.generation;
+    let g = a.origin(&a.active.clone());
     apply_t(
         &mut a,
-        Msg::Work(g, Work::Databases(vec!["a".into(), "b".into(), "c".into()])),
+        Msg::Work(
+            g.clone(),
+            Work::Databases(vec!["a".into(), "b".into(), "c".into()]),
+        ),
     );
     a.catalog_mut().state.select(Some(2));
 
     // away to another profile and back
-    a.generation = a.generation.next();
-    let g = a.generation;
+    let g = a.invalidate(&a.active.clone());
     apply_t(
         &mut a,
-        Msg::Work(g, Work::Connected("pg-dev".into(), test_db())),
+        Msg::Work(g.clone(), Work::Connected("pg-dev".into(), test_db())),
     );
     assert_eq!(
         a.catalog().and_then(|c| c.state.selected()),
@@ -300,11 +347,10 @@ async fn a_catalog_cursor_survives_leaving_and_returning() {
         "a tree never looked at should start at the top"
     );
 
-    a.generation = a.generation.next();
-    let g = a.generation;
+    let g = a.invalidate(&a.active.clone());
     apply_t(
         &mut a,
-        Msg::Work(g, Work::Connected("ch-dev".into(), test_db())),
+        Msg::Work(g.clone(), Work::Connected("ch-dev".into(), test_db())),
     );
     assert_eq!(
         a.catalog().and_then(|c| c.state.selected()),
@@ -322,10 +368,10 @@ fn the_two_panes_do_not_share_a_cursor() {
         ..Default::default()
     };
     let mut a = app_with(Focus::Results, EditorMode::Normal, r);
-    let g = a.generation;
+    let g = a.origin(&a.active.clone());
     apply_t(
         &mut a,
-        Msg::Work(g, Work::Databases(vec!["a".into(), "b".into()])),
+        Msg::Work(g.clone(), Work::Databases(vec!["a".into(), "b".into()])),
     );
     a.catalog_mut().state.select(Some(1));
     a.row = 4;
@@ -357,12 +403,11 @@ async fn connecting_after_a_failed_start_recovers() {
     let (tx, _rx) = mpsc::channel::<Msg>(8);
     let mut a = app(Focus::Catalog, EditorMode::Normal);
     a.db = None;
-    a.generation = a.generation.next();
-    let g = a.generation;
+    let g = a.invalidate(&a.active.clone());
 
     apply(
         &mut a,
-        Msg::Work(g, Work::Connected("pg-dev".into(), test_db())),
+        Msg::Work(g.clone(), Work::Connected("pg-dev".into(), test_db())),
         &tx,
     );
     assert!(a.db.is_some(), "the connection did not take");

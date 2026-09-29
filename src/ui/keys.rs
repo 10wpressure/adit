@@ -321,7 +321,7 @@ fn catalog_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) {
             app.busy = true;
             app.status = "reloading catalog…".into();
             if let Some(db) = app.db.clone() {
-                spawn_databases(&db, tx, app.generation);
+                spawn_databases(&db, tx, app.origin(&app.active));
             }
         }
         KeyCode::Enter | KeyCode::Char('o') => {
@@ -347,7 +347,7 @@ fn catalog_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) {
                         app.busy = true;
                         app.status = format!("loading {name}…");
                         if let Some(db) = app.db.clone() {
-                            spawn_tables(&db, tx, name, app.generation);
+                            spawn_tables(&db, tx, name, app.origin(&app.active));
                         }
                     }
                 }

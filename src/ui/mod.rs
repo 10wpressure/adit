@@ -33,9 +33,23 @@ use keys::Focus;
 use picker::Picker;
 
 /// Everything a spawned task reports back.
+/// Which connection a reply came from, and whether that connection is
+/// still the one by that name.
+///
+/// The profile is how a reply finds its catalog; the epoch is how a reply
+/// from a connection that has since been closed, reopened or swapped gets
+/// dropped. A single global counter did both jobs while only one
+/// connection could be live, and is exactly wrong once two can load their
+/// catalogs at the same time — it would discard one of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Origin {
+    profile: String,
+    epoch: Generation,
+}
+
 enum Msg {
     /// tagged with the connection it ran on
-    Work(Generation, Work),
+    Work(Origin, Work),
     /// the idle sweep closed these; not tied to any query
     Closed(Vec<String>),
 }
@@ -69,7 +83,8 @@ struct App {
     profiles: Vec<ProfileRow>,
     /// where `^B` goes back to
     previous: Option<String>,
-    generation: Generation,
+    /// per connection, because two can be loading at once
+    epochs: HashMap<String, Generation>,
     /// `None` until something opens. A profile that will not connect — the
     /// tunnel is down, the password command failed — used to exit to the
     /// shell, which is the least useful moment to be thrown out of the app.
@@ -139,6 +154,39 @@ impl App {
         self.catalogs.entry(self.active.clone()).or_default()
     }
 
+    /// The tree belonging to a named connection, which is not necessarily
+    /// the one on screen — a reply can arrive for a connection the user has
+    /// navigated away from and still belongs in its own tree.
+    fn catalog_of(&mut self, profile: &str) -> &mut Catalog {
+        self.catalogs.entry(profile.to_owned()).or_default()
+    }
+
+    fn epoch(&self, profile: &str) -> Generation {
+        self.epochs
+            .get(profile)
+            .copied()
+            .unwrap_or(Generation::FIRST)
+    }
+
+    /// Where a reply from this connection should be addressed.
+    fn origin(&self, profile: &str) -> Origin {
+        Origin {
+            profile: profile.to_owned(),
+            epoch: self.epoch(profile),
+        }
+    }
+
+    /// Invalidate everything in flight for one connection, without
+    /// disturbing the others.
+    fn invalidate(&mut self, profile: &str) -> Origin {
+        let next = self.epoch(profile).next();
+        self.epochs.insert(profile.to_owned(), next);
+        Origin {
+            profile: profile.to_owned(),
+            epoch: next,
+        }
+    }
+
     /// Move the results cursor, keeping it on screen.
     fn select_row(&mut self, to: usize) {
         self.row = to.min(self.result.rows.len().saturating_sub(1));
@@ -171,7 +219,7 @@ pub async fn run(
         active: active.to_owned(),
         profiles,
         previous: None,
-        generation: Generation::FIRST,
+        epochs: HashMap::new(),
         access: db.as_ref().map_or(Access::ReadOnly, |d| d.access()),
         theme: theme::Palette::default(),
         db,
@@ -204,7 +252,7 @@ pub async fn run(
         app.picker = Some(Picker::open(&app.profiles, &app.active));
     }
     if let Some(db) = app.db.clone() {
-        spawn_databases(&db, &tx, app.generation);
+        spawn_databases(&db, &tx, app.origin(&app.active));
     }
 
     let mut term_events = EventStream::new();
@@ -270,15 +318,17 @@ pub async fn cancel_in_flight(db: &Db, running: Option<(String, CancellationToke
 /// catalog load. Without it this set `busy` and waited for a fetch nobody
 /// had started, so every profile after the first showed an empty tree.
 fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
-    let (generation, work) = match msg {
+    let (origin, work) = match msg {
         Msg::Closed(names) => {
             app.status = format!("closed idle: {}", names.join(", "));
             return;
         }
-        Msg::Work(g, work) => (g, work),
+        Msg::Work(o, work) => (o, work),
     };
-    // a reply for a connection we have left
-    if generation != app.generation {
+    // a reply from a connection that has since been closed, reopened or
+    // swapped. Replies from *other* live connections are wanted, and are
+    // routed to their own catalog below.
+    if origin.epoch != app.epoch(&origin.profile) {
         return;
     }
     match work {
@@ -302,12 +352,16 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
         Work::Databases(names) => {
             app.busy = app.running.is_some();
             let n = names.len();
-            app.catalog_mut().set_databases(names);
-            app.status = format!("{n} databases");
+            app.catalog_of(&origin.profile).set_databases(names);
+            // only narrate the one being looked at; the others load quietly
+            if origin.profile == app.active {
+                app.status = format!("{n} databases");
+            }
         }
         Work::Tables(parent, names) => {
             app.busy = app.running.is_some();
-            let cat = app.catalog_mut();
+            let narrate = origin.profile == app.active;
+            let cat = app.catalog_of(&origin.profile);
             cat.tables.insert(parent.clone(), names.clone());
             if let Some(i) = cat
                 .nodes
@@ -316,7 +370,9 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             {
                 cat.expand_at(i, &parent, &names);
             }
-            app.status = format!("{parent}: {} tables", names.len());
+            if narrate {
+                app.status = format!("{parent}: {} tables", names.len());
+            }
         }
         Work::Status(s) => {
             app.busy = app.running.is_some();
@@ -381,7 +437,7 @@ fn load_catalog_if_needed(app: &mut App, tx: &mpsc::Sender<Msg>) {
     let Some(db) = app.db.clone() else { return };
     app.busy = true;
     app.status = format!("{} · loading catalog…", app.active);
-    spawn_databases(&db, tx, app.generation);
+    spawn_databases(&db, tx, app.origin(&app.active));
 }
 
 /// The exact stored value under the results cursor, not the escaped form
@@ -433,25 +489,25 @@ fn sweep_idle(reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
     });
 }
 
-fn spawn_databases(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, generation: Generation) {
+fn spawn_databases(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, origin: Origin) {
     let (db, tx) = (db.clone(), tx.clone());
     tokio::spawn(async move {
         let work = match db.databases().await {
             Ok(v) => Work::Databases(v),
             Err(e) => Work::Status(format!("catalog failed: {e}")),
         };
-        let _ = tx.send(Msg::Work(generation, work)).await;
+        let _ = tx.send(Msg::Work(origin, work)).await;
     });
 }
 
-fn spawn_tables(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, name: String, generation: Generation) {
+fn spawn_tables(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, name: String, origin: Origin) {
     let (db, tx) = (db.clone(), tx.clone());
     tokio::spawn(async move {
         let work = match db.tables(&name).await {
             Ok(v) => Work::Tables(name, v),
             Err(e) => Work::Status(format!("{e}")),
         };
-        let _ = tx.send(Msg::Work(generation, work)).await;
+        let _ = tx.send(Msg::Work(origin, work)).await;
     });
 }
 
@@ -461,7 +517,7 @@ fn spawn_query(
     sql: String,
     id: String,
     cancel: CancellationToken,
-    generation: Generation,
+    origin: Origin,
 ) {
     let (db, tx) = (db.clone(), tx.clone());
     tokio::spawn(async move {
@@ -483,9 +539,7 @@ fn spawn_query(
                 "cancelled, but the server may still be running it: {e}"
             ));
         }
-        let _ = tx
-            .send(Msg::Work(generation, Work::Query(Box::new(out))))
-            .await;
+        let _ = tx.send(Msg::Work(origin, Work::Query(Box::new(out)))).await;
     });
 }
 
@@ -502,7 +556,7 @@ fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
     app.running = Some((id.clone(), cancel.clone()));
     app.busy = true;
     app.status = "running… (esc cancels)".into();
-    spawn_query(&db, tx, sql, id, cancel, app.generation);
+    spawn_query(&db, tx, sql, id, cancel, app.origin(&app.active));
 }
 
 /// Move to another profile. The in-flight query is cancelled server-side
@@ -519,10 +573,10 @@ fn request_switch(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<M
         tokio::spawn(async move { cancel_in_flight(&db, Some(running)).await });
     }
 
-    // bumped before the task starts, so replies from the old connection are
-    // already stale by the time they arrive
-    app.generation = app.generation.next();
-    let generation = app.generation;
+    // the connection being opened is invalidated before the task starts, so
+    // anything still in flight for that name is stale on arrival. Other
+    // connections are untouched — that is the point of a per-profile epoch.
+    let origin = app.invalidate(&name);
     app.busy = true;
     app.status = format!("opening {name}… (may prompt for a password)");
 
@@ -537,7 +591,7 @@ fn request_switch(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<M
             Err(e) => Work::SwitchFailed(name, format!("{e:#}")),
         };
         drop(guard);
-        let _ = tx.send(Msg::Work(generation, work)).await;
+        let _ = tx.send(Msg::Work(origin, work)).await;
     });
 }
 
@@ -585,8 +639,9 @@ fn reopen(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, acc
     if let (Some(running), Some(db)) = (app.running.take(), app.db.clone()) {
         tokio::spawn(async move { cancel_in_flight(&db, Some(running)).await });
     }
-    app.generation = app.generation.next();
-    let generation = app.generation;
+    // the same connection at a different access level is a new connection
+    let active = app.active.clone();
+    let origin = app.invalidate(&active);
     app.busy = true;
     app.status = format!("reopening {} as {}…", app.active, verbose(access));
 
@@ -596,7 +651,7 @@ fn reopen(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, acc
             Ok(db) => Work::Reopened(access, db),
             Err(e) => Work::ReopenFailed(access, format!("{e:#}")),
         };
-        let _ = tx.send(Msg::Work(generation, work)).await;
+        let _ = tx.send(Msg::Work(origin, work)).await;
     });
 }
 
