@@ -55,6 +55,8 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         running: None,
         picker: None,
         confirm: None,
+        leader: false,
+        quit: false,
     }
 }
 fn app(focus: Focus, mode: EditorMode) -> App {

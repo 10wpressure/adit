@@ -153,3 +153,85 @@ fn the_editor_keymap_is_what_we_think_it_is() {
     assert_eq!(after("C").0, "hello world", "C gained a binding upstream");
     assert_eq!(after("~").0, "hello world", "~ gained a binding upstream");
 }
+
+fn leader(a: &mut App, c: char) {
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+    let reg = Arc::new(Mutex::new(crate::conn::Registry::new(
+        crate::config::Config::default(),
+    )));
+    for key in [' ', c] {
+        keys::handle_key(
+            a,
+            KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+            &reg,
+            &tx,
+        );
+    }
+}
+
+/// One grouping mechanism. Space is normal-mode only, as in vim.
+#[test]
+fn the_leader_moves_between_panes_over_the_real_layout() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    leader(&mut a, 'l');
+    assert_eq!(a.focus, Focus::Editor, "catalog is left of the editor");
+    leader(&mut a, 'j');
+    assert_eq!(a.focus, Focus::Results, "results sit under the editor");
+    leader(&mut a, 'h');
+    assert_eq!(a.focus, Focus::Catalog, "the catalog spans both rows");
+}
+
+/// A direction with no pane there does nothing. Wrapping would turn a miss
+/// into a jump across the screen.
+#[test]
+fn a_direction_with_no_pane_is_a_no_op() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    for dir in ['h', 'j', 'k'] {
+        leader(&mut a, dir);
+        assert_eq!(a.focus, Focus::Catalog, "{dir} moved off the catalog");
+    }
+}
+
+/// Space is a character while typing, and must not open the menu.
+#[test]
+fn space_is_text_in_insert_mode() {
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+    let reg = Arc::new(Mutex::new(crate::conn::Registry::new(
+        crate::config::Config::default(),
+    )));
+    let mut a = app(Focus::Editor, EditorMode::Insert);
+    a.editor = EditorState::new(Lines::from("SELECT"));
+    // EditorState::new resets to Normal, so say it after replacing the buffer
+    a.editor.mode = EditorMode::Insert;
+    keys::handle_key(
+        &mut a,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        &reg,
+        &tx,
+    );
+    assert!(!a.leader, "the leader opened while typing");
+    // inserted at the cursor, which starts at the beginning of the buffer
+    assert_eq!(a.sql(), " SELECT", "the space was eaten");
+}
+
+/// An unbound key cancels rather than doing something surprising.
+#[test]
+fn an_unknown_leader_key_does_nothing() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    leader(&mut a, 'z');
+    assert!(!a.leader);
+    assert_eq!(a.focus, Focus::Catalog);
+}
+
+/// The bindings that were swallowed by tmux and Zellij now have a spelling
+/// that reaches us.
+#[test]
+fn the_leader_reaches_the_commands_the_chords_could_not() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    leader(&mut a, 'p');
+    assert!(a.picker.is_some(), "space-p should open the profile picker");
+
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    leader(&mut a, 'q');
+    assert!(a.quit, "space-q should quit");
+}

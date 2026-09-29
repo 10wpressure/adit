@@ -154,6 +154,33 @@ Test server process disappearance for confirmed cancellation, denied/timeout
 cancellation, reconnect races, unreachable hosts, slow consumers and oversized
 rows. Future PostgreSQL/MySQL cancellation mechanisms need their own validation.
 
+## Keys
+
+One grouping mechanism: **space is the leader**, normal-mode only as in vim.
+`<space>hjkl` moves between panes over the real layout, `<space>p` profiles,
+`<space>r` swaps access, `<space>b` goes back, `<space>c` cancels,
+`<space>q` quits. Pressing it shows the menu in the hint bar and waits —
+Zellij's model, a visible state rather than a race against a timeout.
+
+Always available, in any mode, because leaving insert to run a query would
+break the core loop: `^E` run, `^Y` copy the last message, `^C` quit.
+
+`^P`, `^R` and `^B` remain as aliases and are no longer the documented
+spelling. Two of them never worked where adit is usually run: **tmux takes
+`^B` as its prefix and Zellij takes `^P`, `^T`, `^N`, `^S`, `^O`, `^G` and
+`^B`** as mode keys, so neither reached us inside a multiplexer. Space is
+claimed by none of them, and Neovim's terminal forwards it — it reserves
+only `^\^N`.
+
+`^W` was the first proposal and would have been the worst choice available:
+it is Vim's `'termwinkey'`, the literal prefix in Terminal-Job mode.
+
+A direction with no pane there is a no-op rather than a wrap, because
+wrapping turns a miss into a jump across the screen. The bindings and the
+menu are generated from one table, so they cannot disagree, and a test
+keeps the menu inside eighty columns — a hint bar that is cut off is not a
+hint bar.
+
 ## Copying
 
 `y` copies the cell, `Y` the row tab-separated, `y` in the catalog the

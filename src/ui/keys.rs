@@ -5,7 +5,6 @@ use super::{
     selected_row, spawn_databases, spawn_tables, start_query,
 };
 use crate::conn::Registry;
-use crate::db::Access;
 use crate::ui::catalog::Node;
 use crate::ui::picker::Picker;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -13,11 +12,25 @@ use edtui::{EditorMode, EditorState, Lines};
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Catalog,
     Editor,
     Results,
+}
+
+/// Where a direction leads, over the real layout: the catalog is the
+/// full-height left column, the editor sits top right and the results
+/// below it. A direction with no pane there is a no-op, not a wrap —
+/// wrapping turns a miss into a surprise jump across the screen.
+pub fn toward(from: Focus, dir: crate::ui::leader::Cmd) -> Option<Focus> {
+    use crate::ui::leader::Cmd::{PaneDown, PaneLeft, PaneRight, PaneUp};
+    Some(match (from, dir) {
+        (Focus::Catalog, PaneRight) | (Focus::Results, PaneUp) => Focus::Editor,
+        (Focus::Editor | Focus::Results, PaneLeft) => Focus::Catalog,
+        (Focus::Editor, PaneDown) => Focus::Results,
+        _ => return None,
+    })
 }
 
 pub fn next_focus(f: Focus) -> Focus {
@@ -67,25 +80,20 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
         return;
     }
 
-    // ^P and ^B work from anywhere, in any mode, like ^E
-    if ctrl && matches!(k.code, KeyCode::Char('p')) {
-        app.picker = Some(Picker::open(&app.profiles, &app.active));
-        return;
-    }
-    // ^R swaps the connection for one at the other access level
-    if ctrl && matches!(k.code, KeyCode::Char('r')) {
-        let other = match app.access {
-            Access::ReadOnly => Access::ReadWrite,
-            Access::ReadWrite => Access::ReadOnly,
-        };
-        request_access(app, reg, tx, other);
-        return;
-    }
-    if ctrl && matches!(k.code, KeyCode::Char('b')) {
-        match app.previous.clone() {
-            Some(name) => request_switch(app, reg, tx, name),
-            None => app.status = "no previous connection".into(),
+    // a pending leader owns the next key, and esc takes it back
+    if app.leader {
+        app.leader = false;
+        if let KeyCode::Char(c) = k.code
+            && let Some(cmd) = crate::ui::leader::lookup(c)
+        {
+            run_leader(app, cmd, reg, tx);
+        } else {
+            app.status.clear();
         }
+        return;
+    }
+
+    if ctrl && legacy_chord(app, k.code, reg, tx) {
         return;
     }
 
@@ -107,6 +115,16 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
         start_query(app, tx, sql);
         return;
     }
+    // Space opens the leader, but only where it is not a character being
+    // typed: not in insert mode, and not into an open filter
+    let space_is_text = (app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal)
+        || (app.focus == Focus::Catalog && app.catalog_mut().filter.is_some());
+    if k.code == KeyCode::Char(' ') && !ctrl && !space_is_text {
+        app.leader = true;
+        app.status = crate::ui::leader::menu();
+        return;
+    }
+
     // an open filter takes esc before the query-cancel does, or the only
     // way out of it is to backspace the query away
     if k.code == KeyCode::Esc && app.focus == Focus::Catalog && app.catalog_mut().filter.is_some() {
@@ -163,6 +181,60 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
             KeyCode::Char('0') => app.col_offset = 0,
             _ => {}
         },
+    }
+}
+
+/// `^P`, `^R` and `^B`, kept as aliases for the leader forms.
+///
+/// They are not the documented spelling any more, and two of them never
+/// worked where adit is usually run: tmux takes `^B` as its prefix and
+/// Zellij takes `^P`. Retained because fingers learned them, and removable
+/// once the leader is habit.
+fn legacy_chord(
+    app: &mut App,
+    code: KeyCode,
+    reg: &Arc<Mutex<Registry>>,
+    tx: &mpsc::Sender<Msg>,
+) -> bool {
+    use crate::ui::leader::Cmd;
+    let cmd = match code {
+        KeyCode::Char('p') => Cmd::Profiles,
+        KeyCode::Char('r') => Cmd::SwapAccess,
+        KeyCode::Char('b') => Cmd::PreviousConnection,
+        _ => return false,
+    };
+    run_leader(app, cmd, reg, tx);
+    true
+}
+
+fn run_leader(
+    app: &mut App,
+    cmd: crate::ui::leader::Cmd,
+    reg: &Arc<Mutex<Registry>>,
+    tx: &mpsc::Sender<Msg>,
+) {
+    use crate::ui::leader::Cmd;
+    app.status.clear();
+    match cmd {
+        Cmd::PaneLeft | Cmd::PaneDown | Cmd::PaneUp | Cmd::PaneRight => {
+            if let Some(to) = toward(app.focus, cmd) {
+                app.focus = to;
+            }
+        }
+        Cmd::Profiles => app.picker = Some(Picker::open(&app.profiles, &app.active)),
+        Cmd::SwapAccess => request_access(app, reg, tx, crate::ui::leader::other(app.access)),
+        Cmd::PreviousConnection => match app.previous.clone() {
+            Some(name) => request_switch(app, reg, tx, name),
+            None => app.status = "no previous connection".into(),
+        },
+        Cmd::CancelQuery => match app.running.take() {
+            Some((_, tok)) => {
+                tok.cancel();
+                app.status = "cancelling…".into();
+            }
+            None => app.status = "nothing running".into(),
+        },
+        Cmd::Quit => app.quit = true,
     }
 }
 

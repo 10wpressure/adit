@@ -12,6 +12,7 @@ mod clip;
 mod draw;
 mod filter;
 mod keys;
+mod leader;
 mod picker;
 mod restore;
 pub mod theme;
@@ -112,6 +113,10 @@ struct App {
     picker: Option<Picker>,
     /// a question the next keypress answers
     confirm: Option<Confirm>,
+    /// the leader is pending: the next key is a command, not input
+    leader: bool,
+    /// set by `<space>q`, since a leader command cannot break the loop
+    quit: bool,
 }
 
 /// Making a production connection writable is one keystroke away from a
@@ -190,6 +195,8 @@ pub async fn run(
         running: None,
         picker: None,
         confirm: None,
+        leader: false,
+        quit: false,
     };
     app.catalog_mut().state.select(Some(0));
     // nothing opened, so offer the way out rather than an empty screen
@@ -222,6 +229,7 @@ pub async fn run(
                     if k.kind == KeyEventKind::Press {
                         if keys::quits(&app, &k) { break; }
                         keys::handle_key(&mut app, k, &reg, &tx);
+                        if app.quit { break; }
                     }
                 }
                 Some(Ok(_)) => {}        // resize, focus, mouse: redraw only

@@ -380,13 +380,29 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
+    // while the leader is pending the bar is the menu, which is the point:
+    // press, read the bar, press the letter
+    if app.leader {
+        let menu = crate::ui::leader::menu();
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" space ", app.theme.production_badge()),
+                Span::from(" "),
+                Span::from(menu),
+            ]))
+            .block(Block::default().borders(Borders::ALL)),
+            area,
+        );
+        return;
+    }
+
     let hints = match app.focus {
-        Focus::Catalog => "j/k move  ⏎ open  / filter  y copy  r reload  ^E run  ⇥ pane  q quit",
+        Focus::Catalog => "j/k move  ⏎ open  / filter  y copy  r reload  ^E run  ␣ menu  q quit",
         Focus::Editor => match app.editor.mode {
-            EditorMode::Insert => "esc normal  ^E run  ^P profile  ^R ro/rw  ⇥ pane",
-            _ => "i insert  hjkl move  ^E run  ^P profile  ⇥ pane  q quit",
+            EditorMode::Insert => "esc normal  ^E run  ⇥ pane",
+            _ => "i insert  hjkl move  ^E run  ␣ menu  ⇥ pane  q quit",
         },
-        Focus::Results => "j/k row  h/l col  y/Y copy  ^E run  ^P profile  ⇥ pane  q quit",
+        Focus::Results => "j/k row  h/l col  y/Y copy  ^E run  ␣ menu  ⇥ pane  q quit",
     };
     let left = Span::styled(
         if app.busy { " ⟳ " } else { " • " },
