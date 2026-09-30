@@ -2,6 +2,19 @@
 name = "adit"
 version = "0.1.0"
 edition = "2024"
+# matches the toolchain mise pins; edition 2024 needs 1.85 at the least
+rust-version = "1.98"
+description = "A terminal SQL client for ClickHouse, PostgreSQL and MySQL, with vim keys and read-only enforced by the server"
+authors = ["Boris Kuznetsov <66515502+10wpressure@users.noreply.github.com>"]
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["sql", "tui", "clickhouse", "postgres", "mysql"]
+categories = ["command-line-utilities", "database"]
+# TODO: `repository` and `homepage` once this has a remote. crates.io does
+# not require them and every reader expects them.
+# The dev stack, CI and throwaway spikes are for working on adit, not for
+# using it, and they are most of the repository by file count.
+exclude = ["dev/", ".github/", ".scripts/", "docs/ARCHITECTURE.md"]
 # without this, adding a second binary makes `cargo run` ambiguous
 default-run = "adit"
 

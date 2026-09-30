@@ -1,69 +1,141 @@
 # adit
 
-A planned terminal SQL client with modal (vim-style) keybindings.
-ClickHouse first; MySQL and PostgreSQL later.
+A terminal SQL client for ClickHouse, PostgreSQL and MySQL, with vim keys
+and read-only that the server enforces.
 
 > *adit* — a horizontal entrance to a mine. The way into the data.
 
-**Status: design phase.** The executable is still a Hello World scaffold.
-See [architecture](docs/ARCHITECTURE.md) and [scope](docs/SCOPE.md).
+**Status: early.** It is used daily by its author and by nobody else. The
+behaviour below is covered by tests and by checks that run against real
+databases, but it has one week of real use behind it.
 
-## Why
+## Why this, next to lazysql and harlequin
 
-A personal project for comfortable SQL inspection without leaving the terminal:
-modal editing, discoverable hints and a responsive result grid. The first
-milestone must prove that workflow with ClickHouse before adding more engines.
+Those are good tools and this does not replace them. It exists because of
+one thing they get wrong and one thing they do not do.
+
+**Read-only that is actually enforced.** Most clients implement it as a
+`SET` on a pooled connection, or as a client-side check on the statement
+text. Both leak. In an evaluation of dblab, six or seven of eight
+concurrent inserts got through with `--readonly` on. adit asks the server
+to refuse, and then *verifies the server agreed* before the connection is
+handed over — `readonly=2` on ClickHouse, `START TRANSACTION READ ONLY` on
+PostgreSQL, a read-only session and transaction on MySQL. A profile that
+asked for read-only and did not get it fails to open. Read-only is also
+the default, because the wrong default here is a write to the wrong
+database.
+
+**Three engines, one binary, no CLI shelling out.** In-process drivers, so
+there is no `clickhouse-client` or `psql` to install and nothing blocking
+the UI while it runs.
+
+Then the ordinary things: a query buffer per connection, so switching
+databases does not eat what you were writing; bounded retention, so a
+`SELECT *` on a wide table cannot take the process out; cancellation that
+is confirmed gone server-side rather than the client merely hanging up;
+and non-Latin keyboard layouts that do not silently break every binding.
+
+## Install
+
+Not published yet — the name is reserved on crates.io and nothing is
+under it. For now:
+
+```sh
+git clone <this repository> && cd adit
+cargo install --path .
+```
+
+Requires Rust 1.98 or newer. Once published, `cargo install adit`.
+
+## Configure
+
+`~/.config/adit/config.toml`, or `$XDG_CONFIG_HOME/adit/config.toml`:
+
+```toml
+default_profile = "analytics"
+
+[profiles.analytics]
+backend = "clickhouse"
+url = "http://127.0.0.1:8123"
+user = "reader"
+password_command = "gopass show -o db/analytics"
+database = "events"
+```
+
+**No password ever goes in the file.** Every field — `url`, `user`,
+`password` — comes as a literal, a `_command` whose stdout is the value, or
+a `_env` naming a variable. The password has no literal spelling on
+purpose. Commands run at connect time, not at load, so nothing prompts for
+a GPG key until you actually open that profile.
+
+[`docs/config.example.toml`](docs/config.example.toml) is the full
+reference: production marking, per-profile access, DSN formats, keyboard
+layouts.
 
 ## Keys
 
+Space is the leader — not `^B` or `^P`, which tmux and Zellij take before
+they reach any program running inside them.
+
 | | |
 | --- | --- |
-| `⇥` | cycle pane: catalog → query → results |
-| `^E` | run the query — works from any pane, in any mode |
-| `^C` | quit |
-| `q` | quit (outside the query pane) |
+| `␣ h j k l` | move between panes |
+| `␣ p` | switch connection |
+| `␣ r` | toggle read-only / read-write |
+| `␣ c` | cancel the running query |
+| `␣ q`, `^C` | quit |
+| `^E` | run — from any pane, in any mode |
 
-**Catalog** — `j`/`k` move, `g`/`G` jump, `⏎` toggles a database open or closed, or loads a
-table into the editor and runs it. Tables are cached, so reopening a
-database costs nothing.
-**Query** — modal, vim keys via [edtui](https://github.com/preiter93/edtui):
-`i` insert, `esc` normal, `hjkl` move.
-**Results** — `j`/`k` move by row, `h`/`l` scroll columns, `0` returns to the
-first column.
+**Catalog** — `j`/`k` move, `⏎` opens a database or loads a table,
+`s` shows a table's columns, types, nullability and keys, `/` filters
+fuzzily, `y` copies the name, `r` refetches.
 
-## Development
+**Query** — modal vim editing via [edtui](https://github.com/preiter93/edtui),
+with SQL highlighted from the palette so it follows your terminal's colours.
 
-Tasks run through [mise](https://mise.jdx.dev), which also pins the toolchain.
-`mise tasks` lists everything.
+**Results** — `j`/`k` by row, `h`/`l` by column, `y`/`Y` copy a cell or a
+row, `e` copies the whole result as CSV, `w` writes it to a file.
 
-```sh
-mise run up          # start local databases, wait for health
-mise run run         # start databases, then run adit
-mise run test        # tests manage their own containers, no setup needed
-mise run check       # fmt + lint + test, as CI would
-mise run reset       # destroy volumes and re-seed fixtures
-mise run seed        # fill the dev databases with deterministic fake data
-mise run spike NAME  # run a throwaway spike from .scripts/
-mise run hooks       # install the pre-commit hook (one-off)
-```
-
-Local databases live in [`dev/`](dev/README.md). Integration tests do **not**
-use them — they spin up their own containers via `testcontainers`, so
-`cargo test` works on a clean checkout and in CI.
-
-## Goals
-
-- Modal editing and contextual hints
-- Lazy catalog, bounded results and real query cancellation
-- Verified read-only protection and visible connection identity
-- Lazy secret resolution without credentials in config or logs
-- Fast first interactive frame, with connection IO running separately
+Switching to a writable connection on a profile marked `production = true`
+asks first. Nothing else does.
 
 ## Non-goals
 
-Grid editing, schema diff, query plan visualization and migrations.
-DataGrip remains the tool for heavier database work.
+These are not "later", they are **no**, so that the shape of the tool stays
+predictable:
+
+- **editing data in the grid** — this is a client for reading and running
+  SQL
+- **schema diff, migrations, query plan visualisation** — DataGrip does
+  these well and this is not competing there
+- **a database management UI** — creating users, granting, tuning. The
+  Rust attempt with the most stars died of exactly this drift.
+
+## Development
+
+```sh
+mise run check   # fmt, clippy, 173 unit tests — no Docker needed, under a second
+mise run up      # the local ClickHouse/Postgres/MySQL stack
+mise run smoke   # the checks that need real servers
+```
+
+`mise run check` is what the pre-commit hook runs, and it touches no
+database. The claims that need a server live in separate checks, which
+print wire-level detail rather than a pass/fail:
+
+| | |
+| --- | --- |
+| `--readonly-check` | every write path is refused, with a passing control so the check can fail |
+| `--cancel-check` | the statement is gone from the server, counted server-side before and after |
+| `--switch-check` | connections are reused, idle ones closed and reopened, catalogs stay apart |
+| `--structure-check` | one structure view over three catalogs |
+| `--key-probe` | what your terminal reports per keypress — useful in a bug report |
+
+CI runs all of them against the same compose stack.
+
+Every check carries a negative control. Two of them were once found to be
+incapable of failing at all, which is the same as not existing.
 
 ## Licence
 
-MIT
+MIT or Apache-2.0, at your option.
