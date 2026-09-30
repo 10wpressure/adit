@@ -11,6 +11,7 @@
 //! rather than hand-port Catppuccin and Tokyo Night one at a time.
 
 use crate::db::Access;
+use edtui::EditorTheme;
 use ratatui::style::{Color, Modifier, Style};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,9 +29,6 @@ pub struct Palette {
     pub danger: Color,
     /// text drawn on top of `danger`
     pub on_danger: Color,
-    // Reserved for editor highlighting. Unused today and deliberately
-    // present: the struct is the contract, and adding roles to it later
-    // means revisiting every theme that exists by then.
     pub keyword: Color,
     pub string: Color,
     pub number: Color,
@@ -132,6 +130,26 @@ impl Palette {
             .add_modifier(Modifier::ITALIC)
     }
 
+    /// edtui ships a theme of its own, and its default hardcodes
+    /// `Color::Rgb` — a black background, a white cursor, a yellow
+    /// selection. Left alone it paints a black rectangle inside the query
+    /// pane that ignores the terminal scheme, so the editor becomes the one
+    /// widget a theme cannot reach. Handing it the palette closes that hole.
+    ///
+    /// The status line is dropped: the pane border already says
+    /// `query · NORMAL`, and edtui's own version repeats it in colours of
+    /// its choosing.
+    pub fn editor_theme(self) -> EditorTheme<'static> {
+        EditorTheme::default()
+            .base(Style::default().fg(self.fg).bg(self.bg))
+            // reversed rather than a fixed pair, so the cursor stays legible
+            // over a highlighted keyword and in a light terminal
+            .cursor_style(self.selection(true))
+            .selection_style(self.selection(false))
+            .line_numbers_style(Style::default().fg(self.muted))
+            .hide_status_line()
+    }
+
     pub fn hint(self) -> Style {
         Style::default().add_modifier(Modifier::DIM)
     }
@@ -165,6 +183,28 @@ mod tests {
         assert_ne!(p.selection(true), p.selection(false));
         assert_ne!(p.access(Access::ReadOnly), p.access(Access::ReadWrite));
         assert_ne!(p.activity(true), p.activity(false));
+    }
+
+    /// edtui's default theme is the one place a fixed colour can still
+    /// reach the screen, so the palette must actually displace it.
+    #[test]
+    fn the_editor_theme_comes_from_the_palette() {
+        let p = Palette::default();
+        let t = p.editor_theme();
+        assert_eq!(t.base_style(), Style::default().fg(p.fg).bg(p.bg));
+        assert_eq!(t.cursor_style, p.selection(true));
+        assert_eq!(t.selection_style, p.selection(false));
+        // the border already carries the mode
+        assert!(t.status_line.is_none());
+        // and nothing survives from edtui's Rgb defaults
+        for style in [t.base_style(), t.cursor_style, t.selection_style] {
+            for colour in [style.fg, style.bg] {
+                assert!(
+                    !matches!(colour, Some(Color::Rgb(..))),
+                    "a fixed colour reached the editor: {colour:?}"
+                );
+            }
+        }
     }
 
     /// Text and background default to the terminal's own, so adit looks

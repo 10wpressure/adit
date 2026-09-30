@@ -302,7 +302,8 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
     // is a cache that can disagree with the buffer
     let text = app.sql();
     app.editor.highlights = crate::ui::sql::highlights(&text, app.theme);
-    f.render_widget(EditorView::new(&mut app.editor), inner);
+    let view = EditorView::new(&mut app.editor).theme(app.theme.editor_theme());
+    f.render_widget(view, inner);
 }
 
 fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
