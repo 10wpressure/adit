@@ -37,6 +37,10 @@ jobs:
 
       # dev/xdg holds throwaway profiles for exactly this stack, so CI and
       # a developer's `mise run smoke` run the same thing
+      # git cannot record a narrower mode than 644, and adit warns about a
+      # config others can read — correctly, since a real one holds
+      # credential commands
+      - run: chmod 600 dev/xdg/adit/config.toml
       - run: cargo build --bin adit
       - name: catalog and decimal precision, every engine
         env:
