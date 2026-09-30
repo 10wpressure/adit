@@ -12,6 +12,7 @@ mod clip;
 mod draw;
 mod filter;
 mod keys;
+pub mod langmap;
 mod leader;
 mod picker;
 mod restore;
@@ -315,6 +316,14 @@ pub async fn run(
             ev = term_events.next() => match ev {
                 Some(Ok(Event::Key(k))) => {
                     if k.kind == KeyEventKind::Press {
+                        // before anything reads the key: a Cyrillic layout
+                        // sends `р` for the h key, and every binding here
+                        // is Latin
+                        let t = keys::translate(&app, k);
+                        if let Some(note) = t.note {
+                            app.status = note;
+                        }
+                        let k = t.key;
                         if keys::quits(&app, &k) { break; }
                         keys::handle_key(&mut app, k, &reg, &tx);
                         if app.quit { break; }

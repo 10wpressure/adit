@@ -5,6 +5,7 @@
 mod connections;
 mod editing;
 mod filter;
+mod layout;
 mod performance;
 mod results;
 
@@ -124,6 +125,32 @@ impl Tap {
         n
     }
 }
+/// The event loop's own path — translate, quit-check, dispatch — so a test
+/// about key handling exercises the sequence the application actually runs.
+/// Returns whether the keys quit.
+fn press(a: &mut App, keys: &str) -> bool {
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+    let reg = Arc::new(Mutex::new(crate::conn::Registry::new(
+        crate::config::Config::default(),
+    )));
+    for ch in keys.chars() {
+        let k = if ch == '\u{1b}' {
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+        } else {
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)
+        };
+        let t = keys::translate(a, k);
+        if let Some(note) = t.note {
+            a.status = note;
+        }
+        if keys::quits(a, &t.key) {
+            return true;
+        }
+        keys::handle_key(a, t.key, &reg, &tx);
+    }
+    false
+}
+
 fn press_catalog(a: &mut App, keys: &str) {
     let (tx, _rx) = mpsc::channel::<Msg>(8);
     let reg = Arc::new(Mutex::new(crate::conn::Registry::new(

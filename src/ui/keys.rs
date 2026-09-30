@@ -41,6 +41,71 @@ pub fn next_focus(f: Focus) -> Focus {
     }
 }
 
+/// A key, after the layout has been read off it, and anything the user
+/// needs told about one we could not.
+pub struct Translated {
+    pub key: KeyEvent,
+    pub note: Option<String>,
+}
+
+/// Is the keyboard writing text right now, or issuing commands?
+///
+/// The order matters. An overlay owns every key while it is up, including
+/// while the editor is still sitting in Insert underneath it — otherwise
+/// `н` would fail to answer a confirm. Only then does the focused pane get
+/// to claim the keyboard for text.
+///
+/// Visual counts as commands, as it does in vim: `hjkl` and `y` are still
+/// commands there, and `langmap` covers Normal, Visual and
+/// operator-pending while skipping Insert.
+fn is_text(app: &App) -> bool {
+    if app.confirm.is_some() || app.picker.is_some() || app.leader {
+        return false;
+    }
+    match app.focus {
+        Focus::Editor => matches!(app.editor.mode, EditorMode::Insert | EditorMode::Search),
+        Focus::Catalog => app
+            .catalogs
+            .get(&app.active)
+            .is_some_and(|c| c.filter.is_some()),
+        Focus::Results => false,
+    }
+}
+
+/// Read a keystroke as the key rather than the letter, where the letter is
+/// a command. See `ui::langmap` for why this is needed at all.
+///
+/// Text is left exactly as typed, so a Cyrillic query and a Cyrillic filter
+/// still work. A Ctrl chord is never text, so it translates in any mode.
+pub fn translate(app: &App, key: KeyEvent) -> Translated {
+    let plain = Translated { key, note: None };
+    let KeyCode::Char(c) = key.code else {
+        return plain;
+    };
+    if c.is_ascii() {
+        return plain;
+    }
+    if !key.modifiers.contains(KeyModifiers::CONTROL) && is_text(app) {
+        return plain;
+    }
+    match crate::ui::langmap::latin(c) {
+        Some(latin) => Translated {
+            key: KeyEvent {
+                code: KeyCode::Char(latin),
+                ..key
+            },
+            note: None,
+        },
+        // Silence is what made this look like a broken application, so a
+        // key from a layout we cannot read says so. Phrased as a question:
+        // Option-h on a US Mac also lands here, and that is not a layout.
+        None => Translated {
+            key,
+            note: Some(format!("`{c}` isn't bound here — keyboard layout?")),
+        },
+    }
+}
+
 pub fn quits(app: &App, k: &KeyEvent) -> bool {
     if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
         return true;
