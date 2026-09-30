@@ -1,0 +1,44 @@
+# Profiles for the throwaway stack in dev/compose.yaml.
+#
+# Committed on purpose, and not a secret: these credentials are already in
+# compose.yaml, and the stack listens only on 1xxxx loopback ports.
+#
+# `mise run smoke` and CI both point XDG_CONFIG_HOME at dev/xdg so they run
+# the same thing. Before this existed, smoke silently used whatever was in
+# the developer's own ~/.config/adit, which meant a contributor could not
+# run it at all and CI could not run it either.
+#
+# read-write because the checks deliberately attempt writes to prove they
+# are refused; the shipped default is read-only.
+
+# main opens a connection before dispatching a check, so one profile has
+# to be selectable without -p
+default_profile = "ch-dev"
+default_access = "read-write"
+
+[profiles.ch-dev]
+backend = "clickhouse"
+url = "http://127.0.0.1:18123"
+user = "adit"
+password_command = "printf adit"
+database = "adit_dev"
+read_only = false
+
+[profiles.pg-dev]
+backend = "postgres"
+url = "postgres://adit:adit@127.0.0.1:15432/adit_dev"
+user = "adit"
+password_command = "printf adit"
+database = "adit_dev"
+read_only = false
+
+[profiles.my-dev]
+backend = "mysql"
+# ssl-mode=REQUIRED, not VERIFY_CA: compose runs MySQL with
+# require_secure_transport=ON and its auto-generated self-signed
+# certificate, which is the production quirk this stack exists to reproduce
+url = "mysql://adit:adit@127.0.0.1:13306/adit_dev?ssl-mode=REQUIRED"
+user = "adit"
+password_command = "printf adit"
+database = "adit_dev"
+read_only = false

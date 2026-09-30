@@ -102,6 +102,10 @@ run = "cargo fmt --all --check"
 [tasks.smoke]
 description = "Prove the binary actually launches and talks to a database"
 depends = ["up"]
+# dev/xdg, not the developer's own config: smoke used to depend on whatever
+# profiles happened to be in ~/.config/adit, so a contributor could not run
+# it and neither could CI
+env = { XDG_CONFIG_HOME = "{{cwd}}/dev/xdg" }
 run = [
   # every engine, because the decimal check only covers the profile it runs
   # against and it is the one assertion that must never quietly drift

@@ -15,6 +15,52 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
-      # Integration tests bring up their own containers via testcontainers;
-      # the dev compose stack is not used here.
+      # Unit tests only: everything here runs without a server. The claims
+      # that need one are in the `databases` job below.
       - run: cargo test --all-features
+
+  databases:
+    # The interesting claims adit makes — read-only that is actually
+    # enforced, cancellation confirmed server-side, one structure view over
+    # three catalogs, decimals surviving byte-identical — are not provable
+    # without the servers. This job runs the same compose stack and the same
+    # checks a developer runs locally with `mise run smoke`.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # --wait blocks on the healthchecks in the compose file, so nothing
+      # below races a database that is still starting
+      - run: docker compose -f dev/compose.yaml up -d --wait
+
+      # dev/xdg holds throwaway profiles for exactly this stack, so CI and
+      # a developer's `mise run smoke` run the same thing
+      - run: cargo build --bin adit
+      - name: catalog and decimal precision, every engine
+        env:
+          XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
+        run: |
+          ./target/debug/adit -p ch-dev --dump
+          ./target/debug/adit -p pg-dev --dump
+          ./target/debug/adit -p my-dev --dump
+      - name: read-only is enforced, not requested
+        env:
+          XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
+        run: ./target/debug/adit --readonly-check
+      - name: cancellation reaches the server
+        env:
+          XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
+        run: ./target/debug/adit --cancel-check
+      - name: the connection registry behaves
+        env:
+          XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
+        run: ./target/debug/adit --switch-check
+      - name: one structure view over three catalogs
+        env:
+          XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
+        run: ./target/debug/adit --structure-check
+
+      - if: always()
+        run: docker compose -f dev/compose.yaml logs --no-color --tail=50
