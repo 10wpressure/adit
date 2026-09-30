@@ -42,7 +42,10 @@ pub fn key_probe(flags: u8) -> Result<()> {
         std::env::var("TERM_PROGRAM").unwrap_or_default()
     );
     if std::env::var("TMUX").is_ok() {
-        println!("  TMUX is set — tmux needs `extended-keys on` to pass this through");
+        println!("  TMUX is set — tmux needs `set -g extended-keys on` to pass this through");
+    }
+    if std::env::var("ZELLIJ").is_ok() {
+        println!("  ZELLIJ is set — run this outside it too, to tell the two apart");
     }
     println!("  pushing flags {flags:#06b} ({flags})");
     println!();
@@ -57,30 +60,38 @@ pub fn key_probe(flags: u8) -> Result<()> {
     println!("  7. the / key    (does it stay / ?)");
     println!("  8. anything");
     println!();
+    println!("Reading it: keys 1-3 are Latin, so there is nothing for the terminal");
+    println!("to translate and \"no base layout key\" is the expected result. The");
+    println!("answer is in keys 4-6. Run this in a bare terminal AND inside your");
+    println!("multiplexer — a multiplexer can swallow the alternates on the way.");
+    println!();
 
-    crossterm::terminal::enable_raw_mode()?;
-    let guard = Probe::start(flags);
+    let guard = Probe::start(flags)?;
     Probe::run();
     drop(guard);
-    crossterm::terminal::disable_raw_mode()?;
     println!();
     Ok(())
 }
 
-/// Pops the flags on every way out, including a panic or an early return.
-/// A terminal left in "report all keys as escape codes" sends `CSI u` for
-/// every key to the shell that follows, which looks exactly like a broken
-/// terminal.
+/// Undoes both changes on every way out, including a panic. Two things
+/// need putting back and they are easy to separate by accident: a
+/// terminal left in "report all keys as escape codes" sends `CSI u` for
+/// every key the following shell reads, and one left in raw mode has no
+/// echo and no line editing. Either alone looks like a broken terminal.
 struct Probe;
 
 impl Probe {
-    fn start(flags: u8) -> Self {
+    fn start(flags: u8) -> Result<Self> {
+        crossterm::terminal::enable_raw_mode()?;
+        // the guard exists before the flags are pushed, so an error
+        // between here and the return still restores
+        let guard = Self;
         let mut o = std::io::stdout();
         // ask what the terminal already supports before changing it
         let _ = o.write_all(b"\x1b[?u");
         let _ = write!(o, "\x1b[>{flags}u");
         let _ = o.flush();
-        Self
+        Ok(guard)
     }
 
     fn run() {
@@ -131,6 +142,7 @@ impl Drop for Probe {
         let mut o = std::io::stdout();
         let _ = o.write_all(b"\x1b[<u");
         let _ = o.flush();
+        let _ = crossterm::terminal::disable_raw_mode();
     }
 }
 
