@@ -413,3 +413,74 @@ async fn connecting_after_a_failed_start_recovers() {
     assert!(a.db.is_some(), "the connection did not take");
     assert_eq!(a.active, "pg-dev");
 }
+
+/// A query survives a trip to another server. Keyed by connection, not by
+/// table: a join over three tables belongs to no one of them.
+#[tokio::test]
+async fn each_connection_keeps_its_own_query() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    a.editor = EditorState::new(Lines::from("SELECT * FROM events"));
+    a.autofilled = false;
+
+    let g = a.invalidate("ch-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Connected("pg-dev".into(), test_db())),
+    );
+    // never visited, so it inherits rather than blanking — running the same
+    // query against another server is a thing people do on purpose
+    assert_eq!(a.sql(), "SELECT * FROM events");
+
+    a.editor = EditorState::new(Lines::from("SELECT * FROM reporting.daily"));
+    a.autofilled = false;
+
+    let g = a.invalidate("pg-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Connected("ch-dev".into(), test_db())),
+    );
+    assert_eq!(
+        a.sql(),
+        "SELECT * FROM events",
+        "the ClickHouse query was lost"
+    );
+
+    let g = a.invalidate("ch-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Connected("pg-dev".into(), test_db())),
+    );
+    assert_eq!(
+        a.sql(),
+        "SELECT * FROM reporting.daily",
+        "the Postgres query was lost"
+    );
+}
+
+/// Opening a table replaces a preview we wrote, and never text the user
+/// wrote. Rebuilding the editor also discards edtui's undo history, so a
+/// query lost that way was unrecoverable.
+#[tokio::test]
+async fn opening_a_table_never_destroys_a_written_query() {
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+
+    // ours to replace
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.editor = EditorState::new(Lines::from("SELECT *\nFROM `db`.`old`\nLIMIT 200"));
+    a.autofilled = true;
+    keys::open_table(&mut a, &tx, "`db`.`new`");
+    assert!(a.sql().contains("`db`.`new`"));
+    assert!(
+        !a.sql().contains("`db`.`old`"),
+        "the preview was not replaced"
+    );
+
+    // theirs, so insert instead
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.editor = EditorState::new(Lines::from("SELECT a, b FROM "));
+    a.autofilled = false;
+    a.editor.cursor.col = 17;
+    keys::open_table(&mut a, &tx, "`db`.`users`");
+    assert_eq!(a.sql(), "SELECT a, b FROM `db`.`users`");
+    assert!(a.running.is_none(), "an inserted name should not run");
+}

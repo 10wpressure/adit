@@ -207,6 +207,36 @@ fn legacy_chord(
     true
 }
 
+/// `⏎` on a table.
+///
+/// Replaces and runs when the buffer is ours to replace — empty, or a
+/// preview we wrote earlier. When the user has written SQL, the name is
+/// inserted at the cursor instead and nothing runs, which is harlequin's
+/// behaviour and is usually what was wanted anyway: you were reaching for
+/// that table's name.
+///
+/// Rebuilding the editor would discard edtui's undo history along with the
+/// text, so a query lost this way was unrecoverable. Inserting goes
+/// through `Lines`, which leaves the history intact.
+pub fn open_table(app: &mut App, tx: &mpsc::Sender<Msg>, quoted: &str) {
+    if app.autofilled || app.sql().trim().is_empty() {
+        let sql = format!("SELECT *\nFROM {quoted}\nLIMIT 200");
+        app.editor = EditorState::new(Lines::from(sql.as_str()));
+        app.autofilled = true;
+        start_query(app, tx, sql);
+        return;
+    }
+    // a Vec inserts whole rows; one char at a time inserts into the row,
+    // which is what a cursor position means here
+    let mut at = app.editor.cursor;
+    for c in quoted.chars() {
+        app.editor.lines.insert(at, c);
+        at.col += 1;
+    }
+    app.editor.cursor = at;
+    app.status = format!("inserted {quoted} · ^E to run");
+}
+
 fn run_leader(
     app: &mut App,
     cmd: crate::ui::leader::Cmd,
@@ -354,9 +384,7 @@ fn catalog_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) {
                 Some(Node::Table { database, name }) => {
                     let Some(db) = app.db.clone() else { return };
                     let quoted = db.quote(&[&database, &name]);
-                    let sql = format!("SELECT *\nFROM {quoted}\nLIMIT 200");
-                    app.editor = EditorState::new(Lines::from(sql.as_str()));
-                    start_query(app, tx, sql);
+                    open_table(app, tx, &quoted);
                 }
                 None => {}
             }

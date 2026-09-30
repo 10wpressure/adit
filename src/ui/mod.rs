@@ -75,6 +75,10 @@ fn verbose(a: Access) -> &'static str {
     }
 }
 
+// four named flags on a UI state struct, not four positional parameters:
+// the lint guards against calls whose arguments can be swapped, and there
+// are none here. Grouping them would add a layer without removing a risk.
+#[allow(clippy::struct_excessive_bools)]
 struct App {
     /// one per profile; there is no shared cache to leak between connections
     catalogs: HashMap<String, Catalog>,
@@ -94,7 +98,19 @@ struct App {
     access: Access,
     /// every colour in the UI, by role. Widgets ask for meaning.
     theme: theme::Palette,
+    /// The active connection's query. The others are parked.
     editor: EditorState,
+    /// One buffer per connection, so a query survives a trip to another
+    /// server. Keyed by profile rather than by table: a join over three
+    /// tables belongs to no one of them, and any rule that picks one sends
+    /// you looking for the query where it is not.
+    ///
+    /// The `EditorState` is moved rather than copied, so each connection
+    /// keeps its own undo history too.
+    parked: HashMap<String, (EditorState, bool)>,
+    /// whether the current text was written by us rather than by the user.
+    /// An auto-filled preview may be replaced freely; typed SQL may not.
+    autofilled: bool,
     events: EditorEventHandler,
     result: QueryResult,
     /// which profile produced `result`, so a stale grid is labelled rather
@@ -157,6 +173,27 @@ impl App {
     /// The tree belonging to a named connection, which is not necessarily
     /// the one on screen — a reply can arrive for a connection the user has
     /// navigated away from and still belongs in its own tree.
+    /// Park the active connection's query and bring out `to`'s.
+    ///
+    /// A connection never visited inherits whatever is on screen, so the
+    /// first switch does not blank the editor — running the same query
+    /// against another server is a thing people do deliberately. After
+    /// that it is that connection's own text.
+    fn swap_buffer(&mut self, to: &str) {
+        if to == self.active {
+            return;
+        }
+        let carried = self.sql();
+        let (next, autofilled) = self
+            .parked
+            .remove(to)
+            .unwrap_or_else(|| (EditorState::new(Lines::from(carried.as_str())), true));
+        let previous = std::mem::replace(&mut self.editor, next);
+        self.parked
+            .insert(self.active.clone(), (previous, self.autofilled));
+        self.autofilled = autofilled;
+    }
+
     fn catalog_of(&mut self, profile: &str) -> &mut Catalog {
         self.catalogs.entry(profile.to_owned()).or_default()
     }
@@ -224,6 +261,8 @@ pub async fn run(
         theme: theme::Palette::default(),
         db,
         editor: EditorState::new(Lines::from("SELECT 1")),
+        parked: HashMap::new(),
+        autofilled: true,
         events: EditorEventHandler::default(),
         result: QueryResult::default(),
         result_from: active.to_owned(),
@@ -381,6 +420,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
         Work::Connected(name, db) => {
             app.busy = false;
             app.running = None;
+            app.swap_buffer(&name);
             app.previous = Some(std::mem::replace(&mut app.active, name));
             app.access = db.access();
             app.db = Some(db);

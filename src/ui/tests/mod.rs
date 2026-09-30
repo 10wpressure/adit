@@ -39,6 +39,8 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         access: Access::ReadOnly,
         theme: theme::Palette::default(),
         editor,
+        parked: HashMap::new(),
+        autofilled: true,
         events: EditorEventHandler::default(),
         result,
         result_from: "ch-dev".into(),
