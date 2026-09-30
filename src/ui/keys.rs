@@ -1,8 +1,9 @@
 //! Key handling. The picker, when open, takes every key before the panes do.
 
 use super::{
-    App, Msg, answer, copy_to_clipboard, request_access, request_switch, selected_cell,
-    selected_row, spawn_databases, spawn_structure, spawn_tables, start_query,
+    App, Msg, answer, copy_to_clipboard, export_clipboard, export_file, request_access,
+    request_switch, selected_cell, selected_row, spawn_databases, spawn_structure, spawn_tables,
+    start_query,
 };
 use crate::conn::Registry;
 use crate::ui::catalog::Node;
@@ -233,6 +234,10 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
                 Some(row) => copy_to_clipboard(app, "row", &row),
                 None => app.status = "no row selected".into(),
             },
+            // e for the clipboard, w for a file, as in vim's :w. Both
+            // take the whole result, not the rows currently on screen.
+            KeyCode::Char('e') => export_clipboard(app),
+            KeyCode::Char('w') => export_file(app),
             KeyCode::Char('j') | KeyCode::Down => app.select_row(app.row + 1),
             KeyCode::Char('k') | KeyCode::Up => app.select_row(app.row.saturating_sub(1)),
             KeyCode::Char('g') => app.select_row(0),

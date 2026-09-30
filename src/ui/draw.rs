@@ -410,7 +410,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             EditorMode::Insert => "esc normal  ^E run  ⇥ pane",
             _ => "i insert  hjkl move  ^E run  ␣ menu  ⇥ pane  q quit",
         },
-        Focus::Results => "j/k row  h/l col  y/Y copy  ^E run  ␣ menu  ⇥ pane  q quit",
+        Focus::Results => "j/k row  h/l col  y/Y copy  e csv  w write  ␣ menu  ⇥ pane  q quit",
     };
     let left = Span::styled(
         if app.busy { " ⟳ " } else { " • " },

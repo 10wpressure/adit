@@ -1,0 +1,193 @@
+//! Getting a result out of adit, as CSV.
+//!
+//! RFC 4180 quoting, with one deliberate departure: rows end with `\n`
+//! rather than `\r\n`. This is a terminal tool on Unix, where a stray `\r`
+//! shows up as `^M` in every other program the file passes through, and
+//! every spreadsheet reads `\n` anyway.
+//!
+//! ## What a CSV cannot say
+//!
+//! By the time a result reaches here, every value is already a display
+//! string — that is what the grid renders and what `y` copies. So the
+//! export inherits exactly what the display knows, and three things it
+//! does not:
+//!
+//! - a real `NULL` and the four-character string `NULL` are the same here
+//! - a cell cut by the retention cap carries `…[truncated]` and is not the
+//!   value the server sent
+//! - a result stopped by the row cap or by `esc` is a prefix
+//!
+//! None of that is fixable at this layer, so none of it is hidden:
+//! `caveats` states whichever apply and the caller puts them where the
+//! user will read them. Silently handing over a truncated export is the
+//! same lie as a display that truncates without saying so.
+
+use crate::db::{ELIDED, QueryResult};
+
+/// The whole result — every row retained and every column, not the window
+/// currently on screen. An export is not a screenshot.
+pub fn encode(r: &QueryResult) -> String {
+    let mut out = String::new();
+    let header: Vec<&str> = r.columns.iter().map(|(n, _)| n.as_str()).collect();
+    push_row(&mut out, header.into_iter());
+    for row in &r.rows {
+        push_row(&mut out, row.iter().map(String::as_str));
+    }
+    out
+}
+
+fn push_row<'a>(out: &mut String, cells: impl Iterator<Item = &'a str>) {
+    let mut first = true;
+    for cell in cells {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        push_field(out, cell);
+    }
+    out.push('\n');
+}
+
+/// Quote only when the field would otherwise be ambiguous, which keeps the
+/// common case readable, and double any quote inside — the one escape RFC
+/// 4180 has.
+fn push_field(out: &mut String, s: &str) {
+    if s.contains([',', '"', '\n', '\r']) {
+        out.push('"');
+        for c in s.chars() {
+            if c == '"' {
+                out.push('"');
+            }
+            out.push(c);
+        }
+        out.push('"');
+    } else {
+        out.push_str(s);
+    }
+}
+
+/// What this export is not, in the user's words. Empty when it is the
+/// whole truth.
+pub fn caveats(r: &QueryResult) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if r.truncated {
+        out.push("stopped at the row cap — this is not the whole result");
+    }
+    if r.cancelled {
+        out.push("cancelled — this is a prefix");
+    }
+    if r.rows.iter().flatten().any(|c| c.ends_with(ELIDED)) {
+        out.push("some cells were cut by the size cap");
+    }
+    out
+}
+
+/// A filename nobody has to invent, in the directory they ran adit from,
+/// which is where a file is easiest to find again.
+pub fn filename(profile: &str) -> String {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let safe: String = profile
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    format!("adit-{safe}-{stamp}.csv")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(columns: &[&str], rows: &[&[&str]]) -> QueryResult {
+        QueryResult {
+            columns: columns
+                .iter()
+                .map(|c| ((*c).to_string(), "text".to_string()))
+                .collect(),
+            rows: rows
+                .iter()
+                .map(|r| r.iter().map(|c| (*c).to_string()).collect())
+                .collect(),
+            truncated: false,
+            cancelled: false,
+            cancel_error: None,
+        }
+    }
+
+    #[test]
+    fn the_header_is_the_column_names() {
+        let r = result(&["id", "name"], &[&["1", "alpha"]]);
+        assert_eq!(encode(&r), "id,name\n1,alpha\n");
+    }
+
+    /// The three characters that make a field ambiguous, and the one
+    /// escape there is.
+    #[test]
+    fn ambiguous_fields_are_quoted() {
+        let r = result(
+            &["a"],
+            &[
+                &["plain"],
+                &["has,comma"],
+                &["has\"quote"],
+                &["has\nnewline"],
+                &["has\rreturn"],
+            ],
+        );
+        assert_eq!(
+            encode(&r),
+            "a\nplain\n\"has,comma\"\n\"has\"\"quote\"\n\"has\nnewline\"\n\"has\rreturn\"\n"
+        );
+    }
+
+    /// A quote inside a quoted field doubles. Getting this wrong produces
+    /// a file that parses, with the columns after it shifted.
+    #[test]
+    fn a_quote_doubles_rather_than_escaping() {
+        let r = result(&["a"], &[&["say \"hi\", then go"]]);
+        assert_eq!(encode(&r), "a\n\"say \"\"hi\"\", then go\"\n");
+    }
+
+    #[test]
+    fn an_empty_result_is_still_a_header() {
+        let r = result(&["id"], &[]);
+        assert_eq!(encode(&r), "id\n");
+    }
+
+    /// Every way the export can be less than the truth has to announce
+    /// itself; a silent partial export is the failure this is guarding.
+    #[test]
+    fn every_kind_of_incompleteness_is_reported() {
+        assert!(caveats(&result(&["a"], &[&["x"]])).is_empty());
+
+        let mut capped = result(&["a"], &[&["x"]]);
+        capped.truncated = true;
+        assert_eq!(caveats(&capped).len(), 1);
+
+        let mut cancelled = result(&["a"], &[&["x"]]);
+        cancelled.cancelled = true;
+        assert_eq!(caveats(&cancelled).len(), 1);
+
+        let cut = result(&["a"], &[&[&format!("long{ELIDED}")]]);
+        assert_eq!(caveats(&cut).len(), 1);
+
+        let mut all = cut;
+        all.truncated = true;
+        all.cancelled = true;
+        assert_eq!(caveats(&all).len(), 3, "all three must be reported at once");
+    }
+
+    #[test]
+    fn a_filename_cannot_escape_its_directory() {
+        let name = filename("../../etc/pass wd");
+        assert!(!name.contains('/'), "{name}");
+        assert!(!name.contains(".."), "{name}");
+        assert!(name.starts_with("adit-"), "{name}");
+        assert_eq!(
+            std::path::Path::new(&name)
+                .extension()
+                .and_then(|e| e.to_str()),
+            Some("csv"),
+            "{name}"
+        );
+    }
+}

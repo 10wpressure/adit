@@ -246,3 +246,46 @@ async fn structure_on_a_table_does_not_touch_the_running_query() {
     assert!(a.running.is_some(), "s must not clear the running query");
     assert!(!token.is_cancelled(), "s must not cancel the running query");
 }
+
+#[test]
+fn exporting_nothing_says_so() {
+    let mut a = app(Focus::Results, EditorMode::Normal);
+    a.result = QueryResult::default();
+    a.widths = draw::column_widths(&a.result);
+    press(&mut a, "e");
+    assert_eq!(a.status, "nothing to export");
+    press(&mut a, "w");
+    assert_eq!(a.status, "nothing to export");
+}
+
+/// A file export never replaces one that is already there — the name
+/// carries a timestamp only to the second, so two exports in the same
+/// second must not cost the user the first one.
+#[test]
+fn a_second_export_does_not_overwrite_the_first() {
+    let dir = std::env::temp_dir().join(format!("adit-csv-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let first = write_new(&dir, "adit-x.csv", "a\n1\n").expect("first write");
+    let second = write_new(&dir, "adit-x.csv", "a\n2\n").expect("second write");
+    assert_ne!(first, second, "the second export reused the first name");
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), "a\n1\n");
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), "a\n2\n");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A truncated result must not export as though it were whole. This is
+/// the failure the caveats exist for.
+#[test]
+fn a_truncated_export_says_it_is_truncated() {
+    let mut a = app(Focus::Results, EditorMode::Normal);
+    a.result.truncated = true;
+    let dir = std::env::temp_dir().join(format!("adit-csv-t-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let text = crate::ui::csv::encode(&a.result);
+    let path = write_new(&dir, "adit-t.csv", &text).expect("write");
+    let said = with_caveats(format!("wrote to {path}"), &a.result);
+    assert!(said.contains("not the whole result"), "got {said:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}

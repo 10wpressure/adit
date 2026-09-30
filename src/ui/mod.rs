@@ -9,6 +9,7 @@
 
 mod catalog;
 mod clip;
+pub mod csv;
 mod draw;
 mod filter;
 mod keys;
@@ -513,6 +514,75 @@ fn copy_to_clipboard(app: &mut App, what: &str, text: &str) {
         Ok(()) => clip::describe(what, text),
         Err(e) => format!("could not copy: {e:#}"),
     };
+}
+
+/// The whole result as CSV, on the clipboard.
+fn export_clipboard(app: &mut App) {
+    if app.result.columns.is_empty() {
+        app.status = "nothing to export".into();
+        return;
+    }
+    let text = csv::encode(&app.result);
+    let rows = app.result.rows.len();
+    let bytes = text.len();
+    app.status = match clip::copy(&text) {
+        Ok(()) => with_caveats(
+            format!("copied {rows} rows as CSV · {bytes} bytes"),
+            &app.result,
+        ),
+        Err(e) => format!("could not copy: {e:#}"),
+    };
+}
+
+/// The whole result as CSV, in a file beside wherever adit was started.
+fn export_file(app: &mut App) {
+    if app.result.columns.is_empty() {
+        app.status = "nothing to export".into();
+        return;
+    }
+    let text = csv::encode(&app.result);
+    let rows = app.result.rows.len();
+    let dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    app.status = match write_new(&dir, &csv::filename(&app.result_from), &text) {
+        Ok(path) => with_caveats(format!("wrote {rows} rows to {path}"), &app.result),
+        Err(e) => format!("could not write: {e:#}"),
+    };
+}
+
+/// Never over an existing file. The name carries a timestamp to the
+/// second, so a collision means two exports in the same second rather than
+/// anything sinister — but silently replacing a file the user exported
+/// moments ago is not a thing a tool should do.
+fn write_new(dir: &std::path::Path, name: &str, text: &str) -> anyhow::Result<String> {
+    use anyhow::Context;
+    use std::io::Write;
+    for attempt in 0..100 {
+        let path = match attempt {
+            0 => dir.join(name),
+            n => dir.join(name.replace(".csv", &format!("-{n}.csv"))),
+        };
+        match std::fs::File::create_new(&path) {
+            Ok(mut f) => {
+                f.write_all(text.as_bytes())
+                    .with_context(|| format!("writing {}", path.display()))?;
+                return Ok(path.display().to_string());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!("creating {}", path.display())));
+            }
+        }
+    }
+    anyhow::bail!("100 files with that name already exist")
+}
+
+fn with_caveats(head: String, r: &QueryResult) -> String {
+    let caveats = csv::caveats(r);
+    if caveats.is_empty() {
+        head
+    } else {
+        format!("{head} · {}", caveats.join(" · "))
+    }
 }
 
 fn describe(r: &QueryResult) -> String {
