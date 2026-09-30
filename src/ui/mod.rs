@@ -15,6 +15,7 @@ mod keys;
 mod leader;
 mod picker;
 mod restore;
+mod sql;
 pub mod theme;
 
 use anyhow::Result;

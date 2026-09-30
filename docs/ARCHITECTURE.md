@@ -216,9 +216,19 @@ The default is terminal ANSI, so adit inherits whatever scheme the terminal
 is already right in, including light ones, with no configuration. Concrete
 themes are later work: mapping base16/base24 onto this struct buys
 Catppuccin, Tokyo Night and the rest wholesale, rather than hand-porting
-each. Roles for editor highlighting (`keyword`, `string`, `number`,
-`comment`) are already in the struct and unused — adding roles later means
-revisiting every theme that exists by then.
+each. The editor's `keyword`, `string`, `number` and `comment` roles feed a small
+SQL lexer in `ui::sql`, not syntect. edtui ships syntect and it was already
+in the binary, but its highlighter emits `Color::Rgb`, so a syntect theme
+paints fixed colours over whatever scheme the terminal is using — and the
+editor should not be the one pane that ignores a light terminal. edtui
+accepts arbitrary `Highlight` ranges carrying ratatui styles, so the lexer
+feeds the palette directly and `syntax-highlighting` is switched off,
+taking syntect and nineteen crates out of the tree.
+
+It lexes rather than parses: it has to be right about where a string ends,
+not about what the query means. A doubled quote does not end a string, a
+block comment crosses lines, and a keyword inside quotes is not a keyword —
+which is the lie highlighting exists to avoid.
 
 ## Startup cost
 

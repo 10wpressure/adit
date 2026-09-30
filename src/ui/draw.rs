@@ -297,6 +297,11 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
         .title(format!(" query · {mode} "));
     let inner = block.inner(area);
     f.render_widget(block, area);
+
+    // relexed per frame: a query is a kilobyte at most, and the alternative
+    // is a cache that can disagree with the buffer
+    let text = app.sql();
+    app.editor.highlights = crate::ui::sql::highlights(&text, app.theme);
     f.render_widget(EditorView::new(&mut app.editor), inner);
 }
 

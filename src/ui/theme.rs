@@ -114,6 +114,24 @@ impl Palette {
             .add_modifier(Modifier::BOLD)
     }
 
+    pub fn keyword_style(self) -> Style {
+        Style::default().fg(self.keyword)
+    }
+
+    pub fn string_style(self) -> Style {
+        Style::default().fg(self.string)
+    }
+
+    pub fn number_style(self) -> Style {
+        Style::default().fg(self.number)
+    }
+
+    pub fn comment_style(self) -> Style {
+        Style::default()
+            .fg(self.comment)
+            .add_modifier(Modifier::ITALIC)
+    }
+
     pub fn hint(self) -> Style {
         Style::default().add_modifier(Modifier::DIM)
     }
