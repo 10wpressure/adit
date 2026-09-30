@@ -111,6 +111,7 @@ run = [
   "cargo run --bin adit -- --cancel-check",
   "cargo run --bin adit -- --readonly-check",
   "cargo run --bin adit -- --switch-check",
+  "cargo run --bin adit -- --structure-check",
 ]
 
 [tasks.check]

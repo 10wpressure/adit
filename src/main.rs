@@ -67,6 +67,9 @@ async fn main() -> Result<()> {
     if std::env::args().any(|a| a == "--switch-check") {
         return checks::switch::switch_check().await;
     }
+    if std::env::args().any(|a| a == "--structure-check") {
+        return checks::structure::structure_check().await;
+    }
     if std::env::args().any(|a| a == "--readonly-check") {
         return checks::read_only::read_only_check().await;
     }

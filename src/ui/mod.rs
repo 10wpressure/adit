@@ -564,6 +564,30 @@ fn spawn_tables(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, name: String, origin: Orig
     });
 }
 
+/// The structure of one table, into the results pane.
+///
+/// Not through `start_query`: it is not the user's statement, so it must
+/// not take over `running` — pressing `s` should never be the thing that
+/// cancels a query, and `esc` afterwards should still cancel whatever the
+/// user actually started.
+fn spawn_structure(
+    db: &Arc<Db>,
+    tx: &mpsc::Sender<Msg>,
+    database: String,
+    table: String,
+    origin: Origin,
+) {
+    let (db, tx) = (db.clone(), tx.clone());
+    tokio::spawn(async move {
+        let work = Work::Query(Box::new(
+            db.structure(&database, &table)
+                .await
+                .map_err(|e| format!("{e:#}")),
+        ));
+        let _ = tx.send(Msg::Work(origin, work)).await;
+    });
+}
+
 fn spawn_query(
     db: &Arc<Db>,
     tx: &mpsc::Sender<Msg>,

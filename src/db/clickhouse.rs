@@ -204,6 +204,25 @@ impl ClickHouseDb {
         Ok(r.rows.into_iter().filter_map(|mut c| c.pop()).collect())
     }
 
+    /// Columns, types, nullability and key membership.
+    ///
+    /// `ClickHouse` carries nullability inside the type — `Nullable(String)` —
+    /// so it is derived here rather than read from a column, to keep the
+    /// shape identical across the three engines and out of the UI.
+    pub async fn structure(&self, database: &str, table: &str) -> Result<QueryResult> {
+        let sql = format!(
+            "SELECT name AS `name`, type AS `type`, \
+             if(startsWith(type, 'Nullable('), 'YES', 'NO') AS `nullable`, \
+             if(is_in_primary_key, 'PK', '') AS `key`, \
+             default_expression AS `default` \
+             FROM system.columns WHERE database = '{}' AND table = '{}' \
+             ORDER BY position",
+            database.replace('\'', "''"),
+            table.replace('\'', "''")
+        );
+        self.query(&sql).await
+    }
+
     pub async fn tables(&self, database: &str) -> Result<Vec<String>> {
         let sql = format!(
             "SELECT name FROM system.tables WHERE database = '{}' ORDER BY name",

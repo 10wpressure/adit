@@ -251,6 +251,21 @@ impl Db {
         }
     }
 
+    /// One table's columns, as a result grid.
+    ///
+    /// A `QueryResult` rather than a typed struct: it renders in the pane
+    /// that already exists, scrolls and copies with the keys already bound,
+    /// and cannot drift out of step with a second renderer. The five
+    /// columns are the same on every engine — name, type, nullable, key,
+    /// default — so no UI code branches on backend.
+    pub async fn structure(&self, database: &str, table: &str) -> Result<QueryResult> {
+        match self {
+            Db::ClickHouse(c) => c.structure(database, table).await,
+            Db::Postgres(p) => p.structure(database, table).await,
+            Db::MySql(m) => m.structure(database, table).await,
+        }
+    }
+
     pub async fn tables(&self, database: &str) -> Result<Vec<String>> {
         match self {
             Db::ClickHouse(c) => c.tables(database).await,

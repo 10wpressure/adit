@@ -196,3 +196,53 @@ fn copying_an_empty_result_says_so_rather_than_panicking() {
     a.row = 5;
     assert_eq!(selected_cell(&a), None, "an out-of-range row was accepted");
 }
+
+/// `s` is for a table. Pressed on a database it has to say so rather than
+/// quietly doing nothing, which is how the catalog looked before the
+/// layout fix and is exactly as confusing.
+#[test]
+fn structure_on_a_database_explains_itself() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let g = a.origin("ch-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Databases(vec!["adit_dev".into()])),
+    );
+    press(&mut a, "s");
+    assert!(
+        a.status.contains("structure is for a table"),
+        "got {:?}",
+        a.status
+    );
+    assert!(!a.busy, "nothing should have been fetched");
+}
+
+/// On a table it starts the fetch, and — the part worth pinning — it does
+/// not take over `running`, so pressing `s` never cancels the query the
+/// user started and `esc` still reaches that query.
+#[tokio::test]
+async fn structure_on_a_table_does_not_touch_the_running_query() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let g = a.origin("ch-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Databases(vec!["adit_dev".into()])),
+    );
+    let g = a.origin("ch-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Tables("adit_dev".into(), vec!["users".into()])),
+    );
+    // open the database so its tables are on screen, then move onto one
+    press(&mut a, "\r");
+    press(&mut a, "j");
+
+    let token = tokio_util::sync::CancellationToken::new();
+    a.running = Some(("q1".into(), token.clone()));
+
+    press(&mut a, "s");
+    assert!(a.status.contains("adit_dev.users"), "got {:?}", a.status);
+    assert!(a.busy);
+    assert!(a.running.is_some(), "s must not clear the running query");
+    assert!(!token.is_cancelled(), "s must not cancel the running query");
+}

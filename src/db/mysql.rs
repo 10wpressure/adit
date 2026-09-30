@@ -1,4 +1,4 @@
-//! MySQL over sqlx.
+//! `MySQL` over sqlx.
 //!
 //! Shares the typed-row shape with Postgres but differs in catalog depth,
 //! identifier quoting and TLS handling.
@@ -242,6 +242,26 @@ impl MySqlDb {
             )
             .await?;
         Ok(r.rows.into_iter().filter_map(|mut c| c.pop()).collect())
+    }
+
+    /// Columns, types, nullability and key membership.
+    ///
+    /// `COLUMN_TYPE` rather than `DATA_TYPE`, so `varchar(64)` and
+    /// `tinyint(1)` keep the length that distinguishes them; `COLUMN_KEY`
+    /// distinguishes PRI, UNI and MUL, which the other two engines cannot.
+    pub async fn structure(&self, database: &str, table: &str) -> Result<QueryResult> {
+        let sql = format!(
+            "SELECT COLUMN_NAME AS `name`, COLUMN_TYPE AS `type`, \
+             IS_NULLABLE AS `nullable`, COLUMN_KEY AS `key`, \
+             COALESCE(COLUMN_DEFAULT, '') AS `default` \
+             FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}' \
+             ORDER BY ORDINAL_POSITION",
+            database.replace('\'', "''"),
+            table.replace('\'', "''")
+        );
+        self.query_cancellable(&sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
+            .await
     }
 
     pub async fn tables(&self, database: &str) -> Result<Vec<String>> {

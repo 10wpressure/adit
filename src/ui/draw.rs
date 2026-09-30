@@ -403,7 +403,9 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     }
 
     let hints = match app.focus {
-        Focus::Catalog => "j/k move  ⏎ open  / filter  y copy  r reload  ^E run  ␣ menu  q quit",
+        Focus::Catalog => {
+            "j/k move  ⏎ open  s structure  / filter  y copy  r reload  ␣ menu  q quit"
+        }
         Focus::Editor => match app.editor.mode {
             EditorMode::Insert => "esc normal  ^E run  ⇥ pane",
             _ => "i insert  hjkl move  ^E run  ␣ menu  ⇥ pane  q quit",

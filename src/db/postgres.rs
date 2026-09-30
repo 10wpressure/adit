@@ -219,6 +219,35 @@ impl PgDb {
         Ok(r.rows.into_iter().filter_map(|mut c| c.pop()).collect())
     }
 
+    /// Columns, types, nullability and key membership.
+    ///
+    /// The catalogs rather than `information_schema`: `format_type` gives
+    /// the type as declared — `numeric(18,4)`, `text[]` — where
+    /// `information_schema` flattens those to `numeric` and `ARRAY`, which
+    /// is the detail someone opens this view to see.
+    pub async fn structure(&self, schema: &str, table: &str) -> Result<QueryResult> {
+        let sql = format!(
+            "SELECT a.attname AS \"name\", \
+             format_type(a.atttypid, a.atttypmod) AS \"type\", \
+             CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS \"nullable\", \
+             CASE WHEN c.contype = 'p' THEN 'PK' ELSE '' END AS \"key\", \
+             COALESCE(pg_get_expr(d.adbin, d.adrelid), '') AS \"default\" \
+             FROM pg_attribute a \
+             JOIN pg_class t ON t.oid = a.attrelid \
+             JOIN pg_namespace n ON n.oid = t.relnamespace \
+             LEFT JOIN pg_attrdef d ON d.adrelid = t.oid AND d.adnum = a.attnum \
+             LEFT JOIN pg_constraint c ON c.conrelid = t.oid \
+               AND c.contype = 'p' AND a.attnum = ANY(c.conkey) \
+             WHERE n.nspname = '{}' AND t.relname = '{}' \
+               AND a.attnum > 0 AND NOT a.attisdropped \
+             ORDER BY a.attnum",
+            schema.replace('\'', "''"),
+            table.replace('\'', "''")
+        );
+        self.query_cancellable(&sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
+            .await
+    }
+
     pub async fn tables(&self, schema: &str) -> Result<Vec<String>> {
         let sql = format!(
             "SELECT tablename FROM pg_tables WHERE schemaname = '{}' ORDER BY tablename",

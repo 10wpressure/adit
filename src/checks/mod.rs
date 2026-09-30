@@ -6,6 +6,7 @@
 pub mod cancel;
 pub mod key_probe;
 pub mod read_only;
+pub mod structure;
 pub mod switch;
 
 use adit::config::{Backend, Config, Profile};

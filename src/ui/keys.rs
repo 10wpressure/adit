@@ -2,7 +2,7 @@
 
 use super::{
     App, Msg, answer, copy_to_clipboard, request_access, request_switch, selected_cell,
-    selected_row, spawn_databases, spawn_tables, start_query,
+    selected_row, spawn_databases, spawn_structure, spawn_tables, start_query,
 };
 use crate::conn::Registry;
 use crate::ui::catalog::Node;
@@ -352,6 +352,32 @@ fn picker_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc:
     }
 }
 
+/// `s` on a table: its columns, types, nullability and keys.
+///
+/// It lands in the results pane rather than a pane of its own. The grid
+/// already scrolls, already copies with `y`, and already handles a table
+/// wider than the terminal — a second renderer for five columns would be
+/// one more thing to keep in step for no gain. The query buffer is left
+/// alone, so `^E` still re-runs whatever was written there.
+fn structure(app: &mut App, tx: &mpsc::Sender<Msg>) {
+    let Some(idx) = app.catalog_mut().selected_node() else {
+        app.status = "nothing matches".into();
+        return;
+    };
+    let node = app.catalog_mut().nodes.get(idx).cloned();
+    let Some(Node::Table { database, name }) = node else {
+        app.status = "structure is for a table; ⏎ opens a database".into();
+        return;
+    };
+    let Some(db) = app.db.clone() else {
+        app.status = "not connected · ␣p to pick a profile".into();
+        return;
+    };
+    app.busy = true;
+    app.status = format!("structure of {database}.{name}");
+    spawn_structure(&db, tx, database, name, app.origin(&app.active));
+}
+
 fn catalog_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) {
     // while the filter is open it takes the printable keys; movement and
     // opening still work, because a filter you have to close to use is a
@@ -410,6 +436,7 @@ fn catalog_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) {
                 None => app.status = "nothing selected".into(),
             }
         }
+        KeyCode::Char('s') => structure(app, tx),
         KeyCode::Char('r') => {
             // an explicit refetch, for a catalog that changed under us
             app.catalog_mut().loaded = false;
