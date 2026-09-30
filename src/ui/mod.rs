@@ -100,6 +100,7 @@ struct App {
     access: Access,
     /// every colour in the UI, by role. Widgets ask for meaning.
     theme: theme::Palette,
+    langmap: langmap::LangMap,
     /// The active connection's query. The others are parked.
     editor: EditorState,
     /// One buffer per connection, so a query survives a trip to another
@@ -241,6 +242,7 @@ impl App {
 pub async fn run(
     reg: Registry,
     active: &str,
+    langmap: langmap::LangMap,
     db: Option<Arc<Db>>,
     opening_failed: Option<String>,
     started: std::time::Instant,
@@ -261,6 +263,7 @@ pub async fn run(
         epochs: HashMap::new(),
         access: db.as_ref().map_or(Access::ReadOnly, |d| d.access()),
         theme: theme::Palette::default(),
+        langmap,
         db,
         editor: EditorState::new(Lines::from("SELECT 1")),
         parked: HashMap::new(),

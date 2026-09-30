@@ -96,6 +96,30 @@ pub struct Profile {
     pub production: Option<bool>,
 }
 
+/// One keyboard layout, as the characters it produces and the keys those
+/// sit on. See `ui::langmap` for why adit needs to know.
+///
+/// Both strings are read character by character and paired in order, so
+/// they must be the same length. Include the shifted characters too — they
+/// are separate characters, and a layout that only maps the lowercase ones
+/// leaves `G` and `Y` unreachable.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Layout {
+    /// what your keyboard sends
+    pub from: String,
+    /// the key each one sits on, on a US keyboard
+    pub to: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Keys {
+    /// Added to the built-in Cyrillic table rather than replacing it. An
+    /// entry here wins for the characters it names, so a layout that
+    /// disagrees with the built-in can correct it by listing those keys.
+    #[serde(default)]
+    pub layouts: BTreeMap<String, Layout>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -107,6 +131,8 @@ pub struct Config {
     pub default_access: DefaultAccess,
     #[serde(default)]
     pub profiles: BTreeMap<String, Profile>,
+    #[serde(default)]
+    pub keys: Keys,
 }
 
 impl Config {

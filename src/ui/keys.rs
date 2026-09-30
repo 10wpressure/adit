@@ -88,7 +88,7 @@ pub fn translate(app: &App, key: KeyEvent) -> Translated {
     if !key.modifiers.contains(KeyModifiers::CONTROL) && is_text(app) {
         return plain;
     }
-    match crate::ui::langmap::latin(c) {
+    match app.langmap.latin(c) {
         Some(latin) => Translated {
             key: KeyEvent {
                 code: KeyCode::Char(latin),

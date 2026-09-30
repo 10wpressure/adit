@@ -85,3 +85,38 @@ password_command = "printf adit"
 # require_secure_transport is rejected outright by Rust's TLS) and
 # connect-timeout=5 (so a dropped route fails instead of hanging). A stored
 # `jdbc:mysql://…` will be refused with advice; adit wants the driver scheme.
+
+
+# ---------------------------------------------------------------------------
+# Keyboard layouts
+# ---------------------------------------------------------------------------
+#
+# adit's commands are Latin letters. On a non-Latin keyboard the h key sends
+# a different character, so every binding goes quiet at once — and a key that
+# is not bound says nothing, which reads as a dead application.
+#
+# Russian and Ukrainian are built in and need no configuration. Other 1:1
+# layouts — Greek, Hebrew, Arabic, Thai, Armenian, Georgian, Serbian — go
+# here. Chinese, Japanese and Korean do not need this: they are input methods
+# over a Latin layout, and in alphanumeric mode h is already h.
+#
+# `from` is what your keyboard sends; `to` is the key each character sits on.
+# They are paired in order, so they must be the same length, and the shifted
+# characters are separate characters that need their own entries.
+#
+# [keys.layouts.greek]
+# from = "ςερτυθιοπασδφγηξκλζχψωβνμΣΕΡΤΥΘΙΟΠΑΣΔΦΓΗΞΚΛΖΧΨΩΒΝΜ"
+# to   = "wertyuiopasdfghjklzxcvbnmWERTYUIOPASDFGHJKLZXCVBNM"
+#
+# Entries win over the built-in table for the characters they name, so a
+# Cyrillic layout that disagrees with it — Bulgarian puts р on the r key —
+# corrects it by listing those keys. Two layouts that map one character two
+# different ways are refused: nothing in a keystroke says which keyboard it
+# came from.
+#
+# An ASCII character in `from` is refused too. The Windows Cyrillic layout
+# sends `.` from the / key, and translating `.` would open the filter for
+# someone on a US keyboard.
+#
+# `adit --key-probe` prints what your terminal actually reports per keypress,
+# which is the fastest way to work out what belongs here.

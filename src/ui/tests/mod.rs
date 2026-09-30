@@ -39,6 +39,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         db: Some(test_db()),
         access: Access::ReadOnly,
         theme: theme::Palette::default(),
+        langmap: langmap::LangMap::default(),
         editor,
         parked: HashMap::new(),
         autofilled: true,
