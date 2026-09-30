@@ -55,6 +55,14 @@ async fn main() -> Result<()> {
         .await?;
         return checks::cancel::cancel_check(&ch).await;
     }
+    if std::env::args().any(|a| a == "--key-probe") {
+        let flags = std::env::args()
+            .skip_while(|a| a != "--key-probe")
+            .nth(1)
+            .and_then(|a| a.parse().ok())
+            .unwrap_or(checks::key_probe::DEFAULT_FLAGS);
+        return checks::key_probe::key_probe(flags);
+    }
     if std::env::args().any(|a| a == "--switch-check") {
         return checks::switch::switch_check().await;
     }

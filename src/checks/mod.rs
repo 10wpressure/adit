@@ -4,6 +4,7 @@
 //! `adit --readonly-check`. Both are wired into `mise run smoke`.
 
 pub mod cancel;
+pub mod key_probe;
 pub mod read_only;
 pub mod switch;
 
