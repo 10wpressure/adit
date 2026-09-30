@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// A resolved credential. Deliberately not `Debug`-printable.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -301,14 +302,59 @@ fn one_of(field: &str, literal: &str, command: Option<&str>, env: Option<&str>) 
     Ok(Secret(literal.to_owned()))
 }
 
+/// How long a secret command may take before adit gives up on it.
+///
+/// Generous, because the legitimate slow case is a human: `gopass` with a
+/// cold GPG agent opens a pinentry dialog and waits to be typed into.
+/// Short enough that the illegitimate case ends — a pinentry that cannot
+/// reach a terminal, an agent waiting on a socket nobody is answering, a
+/// command reading from stdin that will never arrive.
+const SECRET_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Run a command and take its stdout as a secret. Used for both the
 /// password and the whole URL; neither value is ever logged.
 fn run_secret_command(cmd: &str) -> Result<Secret> {
-    let out = std::process::Command::new("sh")
+    run_secret_command_within(cmd, SECRET_TIMEOUT)
+}
+
+fn run_secret_command_within(cmd: &str, limit: Duration) -> Result<Secret> {
+    use std::process::Stdio;
+
+    let mut child = std::process::Command::new("sh")
         .arg("-c")
         .arg(cmd)
-        .output()
+        .stdin(Stdio::null()) // a helper that reads stdin waits forever otherwise
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .with_context(|| format!("running: {cmd}"))?;
+
+    // Polled rather than a blocking wait, because `wait_with_output` has no
+    // deadline and there is no way to interrupt it. The poll also bounds
+    // output as a side effect: a command that floods its pipe blocks on a
+    // full buffer, never exits, and is killed here.
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().context("waiting for the secret command")? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait(); // reap it rather than leaving a zombie
+            bail!(
+                "secret command did not finish within {}s: {cmd}\n\
+                 If it needs a passphrase, unlock the store first — adit owns \
+                 the terminal and a prompt cannot reach you here.",
+                limit.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let out = child
+        .wait_with_output()
+        .with_context(|| format!("reading output of: {cmd}"))?;
+    let out = std::process::Output { status, ..out };
     if !out.status.success() {
         // stderr may name the secret store entry; the value itself is not here
         let err = String::from_utf8_lossy(&out.stderr);
@@ -397,6 +443,45 @@ password_env = "ADIT_TEST_PW"
 
     /// Loading must not run password commands — four profiles must not mean
     /// four GPG prompts at startup.
+    /// The failure this guards: `gopass` with a cold agent opens a
+    /// pinentry that cannot reach the terminal adit is holding, and waits.
+    /// Without a deadline that profile never opens and never says why.
+    #[test]
+    fn a_hanging_secret_command_is_killed_and_reported() {
+        let start = std::time::Instant::now();
+        let e = run_secret_command_within("sleep 30", Duration::from_millis(200))
+            .expect_err("a command past its deadline must fail");
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(5), "it waited {took:?}");
+        let msg = format!("{e:#}");
+        assert!(msg.contains("did not finish"), "{msg}");
+        assert!(
+            msg.contains("unlock the store"),
+            "the error must say what to do: {msg}"
+        );
+    }
+
+    /// A command reading stdin would otherwise block forever on a terminal
+    /// adit has already taken over.
+    #[test]
+    fn a_secret_command_gets_no_stdin() {
+        let e = run_secret_command_within("cat", Duration::from_millis(500))
+            .expect_err("reading stdin must not hang");
+        // closed stdin means `cat` exits with no output, not a timeout
+        assert!(
+            format!("{e:#}").contains("no output"),
+            "expected empty output, got {e:#}"
+        );
+    }
+
+    /// The deadline has to leave the ordinary case alone.
+    #[test]
+    fn a_prompt_command_still_works() {
+        let s = run_secret_command_within("printf hunter2", Duration::from_secs(5))
+            .expect("a fast command must succeed");
+        assert_eq!(s.expose(), "hunter2");
+    }
+
     #[test]
     fn loading_resolves_nothing() {
         let dir = std::env::temp_dir().join(format!("adit-cfg-{}", std::process::id()));
