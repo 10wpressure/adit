@@ -122,6 +122,22 @@ async fn one(reg: &mut Registry, e: &Engine) -> Result<String> {
         r.rows.first().map(|row| &row[0])
     );
 
+    // The fixture the decimal regression check reads. `--dump` guards that
+    // check with `if the table exists`, because --dump also runs against
+    // real databases that have no such table — which means a fixture that
+    // failed to load would make the check silently not run, and --dump
+    // would still exit 0. MySQL's healthcheck is `mysqladmin ping`, which
+    // answers before /docker-entrypoint-initdb.d has finished, so that is
+    // a real race on a cold stack and not a hypothetical one. Asserting it
+    // here turns a silent skip into a loud failure.
+    let precision = db.structure(e.database, "types_precision").await?;
+    ensure!(
+        precision.rows.iter().any(|row| row[0] == "money"),
+        "types_precision has no `money` column ({} rows) — fixtures did not \
+         load, and the decimal regression check would have skipped in silence",
+        precision.rows.len()
+    );
+
     // a table that does not exist must come back empty, not error and not
     // silently return another table's columns
     let missing = db.structure(e.database, "no_such_table_here").await?;
@@ -133,7 +149,7 @@ async fn one(reg: &mut Registry, e: &Engine) -> Result<String> {
 
     let _ = dev_creds();
     Ok(format!(
-        "{} columns, id {} {}, missing table empty",
+        "{} columns, id {} {}, precision fixture present, missing table empty",
         r.rows.len(),
         e.id_type,
         e.id_key
