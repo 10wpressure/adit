@@ -127,11 +127,183 @@ pub fn generate(users: usize, orders: usize, events: usize) -> Dataset {
     }
 }
 
+/// Quote for `ClickHouse` and `MySQL`, which both treat a backslash as an
+/// escape inside a string literal.
 fn sq(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
+/// Quote for Postgres, which does **not**. With
+/// `standard_conforming_strings` on — the default since 9.1 — a backslash
+/// is an ordinary character and a quote is escaped by doubling it.
+/// Using `sq` here would store `it\\'s` as five characters instead of four
+/// and silently break the cross-engine comparison, which is exactly the
+/// class of bug that comparison exists to catch.
+fn pq(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
 impl Dataset {
+    /// Normalised, with keys and indexes: the shape Postgres actually has.
+    /// `numeric(38,18)` and plain `timestamp` deliberately match
+    /// `ClickHouse`'s `Decimal(38,18)` and `DateTime`, because the point of
+    /// one dataset over three engines is that the same value renders the
+    /// same. `timestamptz` would render an offset and only Postgres would
+    /// have one.
+    pub fn postgres_sql(&self) -> String {
+        let mut out = String::from(
+            "DROP TABLE IF EXISTS events CASCADE;\n\
+             DROP TABLE IF EXISTS orders CASCADE;\n\
+             DROP TABLE IF EXISTS users CASCADE;\n\
+             DROP TABLE IF EXISTS torture CASCADE;\n\
+             CREATE TABLE users (id integer PRIMARY KEY, name text NOT NULL, \
+             email text NOT NULL, company text NOT NULL, \
+             created_at timestamp NOT NULL);\n\
+             CREATE TABLE orders (id integer PRIMARY KEY, \
+             user_id integer NOT NULL REFERENCES users(id), \
+             amount numeric(38,18) NOT NULL, currency text NOT NULL, \
+             status text NOT NULL, note text, created_at timestamp NOT NULL);\n\
+             CREATE INDEX orders_user_id_idx ON orders (user_id);\n\
+             CREATE TABLE events (id integer PRIMARY KEY, \
+             user_id integer NOT NULL REFERENCES users(id), \
+             kind text NOT NULL, ts timestamp NOT NULL);\n\
+             CREATE INDEX events_user_id_idx ON events (user_id);\n\
+             CREATE TABLE torture (name text PRIMARY KEY, value text NOT NULL);\n",
+        );
+        for c in self.users.chunks(1000) {
+            out.push_str("INSERT INTO users VALUES ");
+            let vals: Vec<String> = c
+                .iter()
+                .map(|u| {
+                    format!(
+                        "({},'{}','{}','{}','{}')",
+                        u.id,
+                        pq(&u.name),
+                        pq(&u.email),
+                        pq(&u.company),
+                        u.created_at
+                    )
+                })
+                .collect();
+            out.push_str(&vals.join(","));
+            out.push_str(";\n");
+        }
+        for c in self.orders.chunks(1000) {
+            out.push_str("INSERT INTO orders VALUES ");
+            let vals: Vec<String> = c
+                .iter()
+                .map(|o| {
+                    let note = match &o.note {
+                        Some(n) => format!("'{}'", pq(n)),
+                        None => "NULL".into(),
+                    };
+                    format!(
+                        "({},{},{},'{}','{}',{},'{}')",
+                        o.id, o.user_id, o.amount, o.currency, o.status, note, o.created_at
+                    )
+                })
+                .collect();
+            out.push_str(&vals.join(","));
+            out.push_str(";\n");
+        }
+        for c in self.events.chunks(2000) {
+            out.push_str("INSERT INTO events VALUES ");
+            let vals: Vec<String> = c
+                .iter()
+                .map(|e| format!("({},{},'{}','{}')", e.id, e.user_id, e.kind, e.ts))
+                .collect();
+            out.push_str(&vals.join(","));
+            out.push_str(";\n");
+        }
+        out.push_str("INSERT INTO torture VALUES ");
+        let vals: Vec<String> = torture_rows()
+            .iter()
+            .map(|(k, v)| format!("('{k}','{}')", pq(v)))
+            .collect();
+        out.push_str(&vals.join(","));
+        out.push_str(";\n");
+        out
+    }
+
+    /// Same logical data, MySQL's shape. `TEXT` rather than `VARCHAR` for
+    /// `value`, because one torture row is 5000 characters and utf8mb4
+    /// charges four bytes each against the row limit.
+    pub fn mysql_sql(&self) -> String {
+        let mut out = String::from(
+            "DROP TABLE IF EXISTS events;\n\
+             DROP TABLE IF EXISTS orders;\n\
+             DROP TABLE IF EXISTS users;\n\
+             DROP TABLE IF EXISTS torture;\n\
+             CREATE TABLE users (id INT UNSIGNED PRIMARY KEY, \
+             name VARCHAR(128) NOT NULL, email VARCHAR(128) NOT NULL, \
+             company VARCHAR(128) NOT NULL, created_at DATETIME NOT NULL);\n\
+             CREATE TABLE orders (id INT UNSIGNED PRIMARY KEY, \
+             user_id INT UNSIGNED NOT NULL, amount DECIMAL(38,18) NOT NULL, \
+             currency VARCHAR(8) NOT NULL, status VARCHAR(16) NOT NULL, \
+             note VARCHAR(128) NULL, created_at DATETIME NOT NULL, \
+             KEY orders_user_id_idx (user_id), \
+             CONSTRAINT orders_user_fk FOREIGN KEY (user_id) REFERENCES users(id));\n\
+             CREATE TABLE events (id INT UNSIGNED PRIMARY KEY, \
+             user_id INT UNSIGNED NOT NULL, kind VARCHAR(16) NOT NULL, \
+             ts DATETIME NOT NULL, KEY events_user_id_idx (user_id), \
+             CONSTRAINT events_user_fk FOREIGN KEY (user_id) REFERENCES users(id));\n\
+             CREATE TABLE torture (name VARCHAR(64) PRIMARY KEY, value TEXT NOT NULL);\n",
+        );
+        for c in self.users.chunks(1000) {
+            out.push_str("INSERT INTO users VALUES ");
+            let vals: Vec<String> = c
+                .iter()
+                .map(|u| {
+                    format!(
+                        "({},'{}','{}','{}','{}')",
+                        u.id,
+                        sq(&u.name),
+                        sq(&u.email),
+                        sq(&u.company),
+                        u.created_at
+                    )
+                })
+                .collect();
+            out.push_str(&vals.join(","));
+            out.push_str(";\n");
+        }
+        for c in self.orders.chunks(1000) {
+            out.push_str("INSERT INTO orders VALUES ");
+            let vals: Vec<String> = c
+                .iter()
+                .map(|o| {
+                    let note = match &o.note {
+                        Some(n) => format!("'{}'", sq(n)),
+                        None => "NULL".into(),
+                    };
+                    format!(
+                        "({},{},{},'{}','{}',{},'{}')",
+                        o.id, o.user_id, o.amount, o.currency, o.status, note, o.created_at
+                    )
+                })
+                .collect();
+            out.push_str(&vals.join(","));
+            out.push_str(";\n");
+        }
+        for c in self.events.chunks(2000) {
+            out.push_str("INSERT INTO events VALUES ");
+            let vals: Vec<String> = c
+                .iter()
+                .map(|e| format!("({},{},'{}','{}')", e.id, e.user_id, e.kind, e.ts))
+                .collect();
+            out.push_str(&vals.join(","));
+            out.push_str(";\n");
+        }
+        out.push_str("INSERT INTO torture VALUES ");
+        let vals: Vec<String> = torture_rows()
+            .iter()
+            .map(|(k, v)| format!("('{k}','{}')", sq(v)))
+            .collect();
+        out.push_str(&vals.join(","));
+        out.push_str(";\n");
+        out
+    }
+
     pub fn clickhouse_sql(&self) -> String {
         let mut out = String::from(
             "CREATE DATABASE IF NOT EXISTS adit_dev;\n\
@@ -276,5 +448,41 @@ mod tests {
     fn sql_escaping_survives_quotes_and_backslashes() {
         assert_eq!(sq(r"it's"), r"it\'s");
         assert_eq!(sq(r"a\b"), r"a\\b");
+    }
+
+    /// The dialects disagree, and getting it wrong stores a different
+    /// string in one engine — which looks like a cell-model bug rather
+    /// than a seeding bug, and is much harder to find from that end.
+    #[test]
+    fn postgres_quotes_differently_from_the_other_two() {
+        // a quote doubles rather than taking a backslash
+        assert_eq!(pq(r"it's"), r"it''s");
+        // and a backslash is an ordinary character, left alone
+        assert_eq!(pq(r"a\b"), r"a\b");
+        assert_ne!(pq(r"it's"), sq(r"it's"));
+    }
+
+    /// Every engine must be given the same logical rows, and the one
+    /// value that most easily diverges is the decimal.
+    #[test]
+    fn all_three_dialects_write_the_same_values() {
+        let d = generate(5, 5, 5);
+        let sqls = [d.clickhouse_sql(), d.postgres_sql(), d.mysql_sql()];
+        for o in &d.orders {
+            for (engine, sql) in ["clickhouse", "postgres", "mysql"].iter().zip(&sqls) {
+                assert!(
+                    sql.contains(&o.amount),
+                    "{engine} is missing the exact amount {}",
+                    o.amount
+                );
+            }
+        }
+        // and the same scale, so the three render identically
+        for sql in &sqls {
+            assert!(
+                sql.contains("(38,18)"),
+                "a differing decimal scale would make the engines disagree"
+            );
+        }
     }
 }

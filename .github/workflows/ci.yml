@@ -61,6 +61,14 @@ jobs:
         env:
           XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
         run: ./target/debug/adit --switch-check
+      - name: the same data in all three, for the comparison below
+        env:
+          XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
+        run: cargo run --bin seed
+      - name: one value, read from three engines, must be one value
+        env:
+          XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
+        run: ./target/debug/adit --cross-engine-check
       - name: one structure view over three catalogs
         env:
           XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg

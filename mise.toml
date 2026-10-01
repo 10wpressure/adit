@@ -110,6 +110,8 @@ run = [
   # git records 644 and cannot record anything narrower, so a fresh
   # checkout would print the world-readable warning on every run
   "chmod 600 dev/xdg/adit/config.toml",
+  # the cross-engine check reads generated rows, not fixtures
+  "cargo run --bin seed",
   # every engine, because the decimal check only covers the profile it runs
   # against and it is the one assertion that must never quietly drift
   "cargo run --bin adit -- -p ch-dev --dump",
@@ -119,6 +121,7 @@ run = [
   "cargo run --bin adit -- --readonly-check",
   "cargo run --bin adit -- --switch-check",
   "cargo run --bin adit -- --structure-check",
+  "cargo run --bin adit -- --cross-engine-check",
 ]
 
 [tasks.check]
