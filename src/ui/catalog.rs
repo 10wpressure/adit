@@ -21,6 +21,10 @@ pub struct Catalog {
     pub nodes: Vec<Node>,
     /// tables per database, so collapse/expand does not re-query
     pub tables: HashMap<String, Vec<String>>,
+    /// columns per (database, table), filled only when completion asks.
+    /// Per connection like everything else here, and cleared by `r` with
+    /// the rest of the tree.
+    pub columns: HashMap<(String, String), Vec<String>>,
     pub state: ListState,
     /// whether the database list has been fetched, so switching back to a
     /// connection does not re-query what is already on screen

@@ -61,6 +61,8 @@ enum Msg {
 enum Work {
     Databases(Vec<String>),
     Tables(String, Vec<String>),
+    /// columns of one table, fetched because completion asked
+    Columns(String, String, Vec<String>),
     /// a query outcome, success or failure — the one thing that clears
     /// `running`, so a catalog reply arriving mid-query cannot silently
     /// discard the handle that would have cancelled it
@@ -149,6 +151,8 @@ struct App {
     picker: Option<Picker>,
     /// a question the next keypress answers
     confirm: Option<Confirm>,
+    /// the completion menu, open only in the editor's insert mode
+    menu: Option<complete::Menu>,
     /// the leader is pending: the next key is a command, not input
     leader: bool,
     /// set by `<space>q`, since a leader command cannot break the loop
@@ -289,6 +293,7 @@ pub async fn run(
         running: None,
         picker: None,
         confirm: None,
+        menu: None,
         leader: false,
         quit: false,
     };
@@ -411,6 +416,9 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             if origin.profile == app.active {
                 app.status = format!("{n} databases");
             }
+        }
+        Work::Columns(database, table, names) => {
+            columns_arrived(app, &origin, database, table, names);
         }
         Work::Tables(parent, names) => {
             app.busy = app.running.is_some();
@@ -641,6 +649,147 @@ fn spawn_tables(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, name: String, origin: Orig
 /// not take over `running` — pressing `s` should never be the thing that
 /// cancels a query, and `esc` afterwards should still cancel whatever the
 /// user actually started.
+/// One table's column names, for completion.
+///
+/// Reuses `structure`, which already answers identically on all three
+/// engines and takes a schema for Postgres — the same argument the
+/// catalog passes, so the one mistake available here is already made
+/// everywhere else or nowhere.
+/// Cache a column reply, and refresh an open menu that was waiting on it.
+fn columns_arrived(
+    app: &mut App,
+    origin: &Origin,
+    database: String,
+    table: String,
+    names: Vec<String>,
+) {
+    app.busy = app.running.is_some();
+    app.catalog_of(&origin.profile)
+        .columns
+        .insert((database, table), names);
+    if origin.profile == app.active && app.menu.is_some() {
+        refresh_menu(app);
+    }
+}
+
+/// Open the menu, or rebuild it in place when a column reply arrives.
+///
+/// Fetching happens here and never in the render loop: a context that
+/// needs columns adit does not have yet opens with what it does have and
+/// fills in when the reply lands.
+fn open_menu(app: &mut App, tx: &mpsc::Sender<Msg>) {
+    let text = app.sql();
+    let cursor = complete::offset_of(&text, app.editor.cursor.row, app.editor.cursor.col);
+    let Some(ctx) = complete::context(&text, cursor) else {
+        app.menu = None;
+        return;
+    };
+
+    let (tables, columns) = match app.catalogs.get(&app.active) {
+        Some(c) => (c.tables.clone(), c.columns.clone()),
+        None => (HashMap::new(), HashMap::new()),
+    };
+    let (items, missing) = complete::candidates(&ctx.want, &tables, &columns);
+    let ranked = complete::rank(&ctx.prefix, items);
+
+    if ranked.is_empty() && missing.is_empty() {
+        app.menu = None;
+        return;
+    }
+    let mut menu = complete::Menu::new(ranked, ctx.prefix, ctx.replace_from);
+    if let Some(db) = app.db.clone() {
+        let origin = app.origin(&app.active);
+        for (database, table) in missing {
+            menu.pending.push(complete::Qualified {
+                database: Some(database.clone()),
+                table: table.clone(),
+            });
+            spawn_columns(&db, tx, database, table, origin.clone());
+        }
+    }
+    app.menu = Some(menu);
+}
+
+/// Rebuild an open menu from the catalog, keeping it open and keeping the
+/// selection at the top. Called when columns arrive late.
+fn refresh_menu(app: &mut App) {
+    let Some(menu) = app.menu.as_ref() else {
+        return;
+    };
+    let (prefix, replace_from) = (menu.prefix.clone(), menu.replace_from);
+    let text = app.sql();
+    let cursor = complete::offset_of(&text, app.editor.cursor.row, app.editor.cursor.col);
+    let Some(ctx) = complete::context(&text, cursor) else {
+        return;
+    };
+    // the user has typed on since the fetch started; that keystroke has
+    // already rebuilt the menu and this reply is stale
+    if ctx.prefix != prefix || ctx.replace_from != replace_from {
+        return;
+    }
+    let (tables, columns) = match app.catalogs.get(&app.active) {
+        Some(c) => (c.tables.clone(), c.columns.clone()),
+        None => return,
+    };
+    let (items, _) = complete::candidates(&ctx.want, &tables, &columns);
+    let ranked = complete::rank(&ctx.prefix, items);
+    if !ranked.is_empty() {
+        app.menu = Some(complete::Menu::new(ranked, prefix, replace_from));
+    }
+}
+
+/// Put the selected candidate into the buffer, replacing what was typed.
+///
+/// `lines` and `cursor` are set directly because edtui keeps its action
+/// structs private, so there is no public edit to compose. The
+/// cost is that this is one undo step for the whole replacement.
+fn accept_completion(app: &mut App) {
+    let Some(menu) = app.menu.take() else { return };
+    let Some(choice) = menu.selected().map(|c| c.text.clone()) else {
+        return;
+    };
+    let text = app.sql();
+    let chars: Vec<char> = text.chars().collect();
+    let cursor = complete::offset_of(&text, app.editor.cursor.row, app.editor.cursor.col);
+    let from = menu.replace_from.min(chars.len());
+    let to = cursor.max(from).min(chars.len());
+
+    let mut next: String = chars[..from].iter().collect();
+    next.push_str(&choice);
+    next.extend(chars[to..].iter());
+
+    let at = from + choice.chars().count();
+    let (row, col) = complete::position_of(&next, at);
+    app.editor.lines = Lines::from(next.as_str());
+    app.editor.cursor = edtui::Index2::new(row, col);
+}
+
+fn spawn_columns(
+    db: &Arc<Db>,
+    tx: &mpsc::Sender<Msg>,
+    database: String,
+    table: String,
+    origin: Origin,
+) {
+    let (db, tx) = (db.clone(), tx.clone());
+    tokio::spawn(async move {
+        let work = match db.structure(&database, &table).await {
+            Ok(r) => Work::Columns(
+                database,
+                table,
+                r.rows
+                    .into_iter()
+                    .filter_map(|c| c.into_iter().next())
+                    .collect(),
+            ),
+            // a failed fetch is not worth a status line: the menu simply
+            // offers what it has, and the next keystroke tries again
+            Err(_) => Work::Columns(database, table, Vec::new()),
+        };
+        let _ = tx.send(Msg::Work(origin, work)).await;
+    });
+}
+
 fn spawn_structure(
     db: &Arc<Db>,
     tx: &mpsc::Sender<Msg>,

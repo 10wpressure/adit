@@ -18,6 +18,19 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
+/// Everything the results pane's appearance depends on. A tuple because
+/// it is only ever compared, never read.
+type ResultsKey = (
+    u64,
+    usize,
+    usize,
+    usize,
+    bool,
+    (bool, usize, usize),
+    u16,
+    u16,
+);
+
 /// What each pane's appearance depends on, as of the last frame.
 ///
 /// `always_redraw` exists because ratatui's diff leaves the trailing half of
@@ -31,7 +44,7 @@ use unicode_width::UnicodeWidthStr;
 /// picture — the safe direction for a cache key to be wrong in.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Drawn {
-    results: (u64, usize, usize, usize, bool, u16, u16),
+    results: ResultsKey,
     catalog: (u64, usize, bool, u16, u16),
 }
 
@@ -173,6 +186,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_editor(f, app, right[0]);
     draw_results(f, app, right[1]);
     draw_status(f, app, right[2]);
+    draw_menu(f, app, right[0]);
     // both panes draw server-supplied text, which may be wide; re-send
     // each only when it actually changed
     let catalog_now = (
@@ -182,12 +196,16 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         cols[0].width,
         cols[0].height,
     );
+    let menu_now = app.menu.as_ref().map_or((false, 0, 0), |m| {
+        (true, m.state.selected().unwrap_or(0), m.items.len())
+    });
     let results_now = (
         app.result_epoch,
         app.row,
         app.row_offset,
         app.col_offset,
         app.focus == Focus::Results,
+        menu_now,
         right[1].width,
         right[1].height,
     );
@@ -306,6 +324,68 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(view, inner);
 }
 
+/// The completion menu.
+///
+/// Anchored under the editor rather than to the cursor. edtui keeps
+/// `cursor_screen_position` `pub(crate)`, so the cursor's place on screen
+/// is not knowable from out here, and a popup placed from `cursor.row`
+/// alone lands in the wrong place the moment the buffer scrolls. Under
+/// the pane is always right; a getter upstream would make it prettier.
+fn draw_menu(f: &mut Frame, app: &mut App, editor: Rect) {
+    let Some(menu) = app.menu.as_mut() else {
+        return;
+    };
+    if menu.items.is_empty() {
+        return;
+    }
+    let rows = u16::try_from(menu.items.len()).unwrap_or(u16::MAX).min(8);
+    let width = menu
+        .items
+        .iter()
+        .take(64)
+        .map(|c| c.text.chars().count() + c.detail.chars().count() + 4)
+        .max()
+        .unwrap_or(20);
+    let width = u16::try_from(width)
+        .unwrap_or(40)
+        .clamp(16, 48)
+        .min(editor.width);
+    let area = Rect {
+        x: editor.x,
+        y: editor.y + editor.height,
+        width,
+        height: (rows + 2).min(f.area().height.saturating_sub(editor.y + editor.height)),
+    };
+    if area.height < 3 {
+        return;
+    }
+
+    let items: Vec<ListItem> = menu
+        .items
+        .iter()
+        .map(|c| {
+            ListItem::new(Line::from(vec![
+                Span::raw(display(&c.text).into_owned()),
+                Span::styled(format!("  {}", display(&c.detail)), app.theme.hint()),
+            ]))
+        })
+        .collect();
+
+    f.render_widget(Clear, area);
+    f.render_stateful_widget(
+        List::new(items)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(app.theme.border(true))
+                    .title(" complete "),
+            )
+            .highlight_style(app.theme.selection(true)),
+        area,
+        &mut menu.state,
+    );
+}
+
 fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
     // two borders and a header line; the rest is data
     let window = area.height.saturating_sub(3) as usize;
@@ -407,7 +487,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             "j/k move  ⏎ open  s structure  / filter  y copy  r reload  ␣ menu  q quit"
         }
         Focus::Editor => match app.editor.mode {
-            EditorMode::Insert => "esc normal  ^E run  ⇥ pane",
+            EditorMode::Insert => "esc normal  ^N complete  ^E run  ⇥ pane",
             _ => "i insert  hjkl move  ^E run  ␣ menu  ⇥ pane  q quit",
         },
         Focus::Results => "j/k row  h/l col  y/Y copy  e csv  w write  ␣ menu  ⇥ pane  q quit",

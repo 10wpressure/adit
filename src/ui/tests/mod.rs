@@ -2,6 +2,7 @@
 //! subject: tree shaping in `catalog`, scoring in `filter`, styles in
 //! `theme`. The helpers here are shared by the files below.
 
+mod completion;
 mod connections;
 mod editing;
 mod filter;
@@ -59,6 +60,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         running: None,
         picker: None,
         confirm: None,
+        menu: None,
         leader: false,
         quit: false,
     }
@@ -150,6 +152,21 @@ fn press(a: &mut App, keys: &str) -> bool {
         keys::handle_key(a, t.key, &reg, &tx);
     }
     false
+}
+
+/// `press`, but for chords. Same path: translate, quit-check, dispatch.
+fn press_keys(a: &mut App, keys: &[KeyEvent]) {
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+    let reg = Arc::new(Mutex::new(crate::conn::Registry::new(
+        crate::config::Config::default(),
+    )));
+    for k in keys {
+        let t = keys::translate(a, *k);
+        if let Some(note) = t.note {
+            a.status = note;
+        }
+        keys::handle_key(a, t.key, &reg, &tx);
+    }
 }
 
 fn press_catalog(a: &mut App, keys: &str) {

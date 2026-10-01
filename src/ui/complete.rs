@@ -311,6 +311,176 @@ pub fn keyword_candidates() -> Vec<Candidate> {
         .collect()
 }
 
+/// The open menu.
+pub struct Menu {
+    pub items: Vec<Candidate>,
+    pub state: ratatui::widgets::ListState,
+    /// what the items were ranked against, so a column reply that lands
+    /// after the prefix moved on can be ignored
+    pub prefix: String,
+    /// char offset the accepted text replaces from
+    pub replace_from: usize,
+    /// tables whose columns were asked for and have not arrived
+    pub pending: Vec<Qualified>,
+}
+
+impl Menu {
+    pub fn new(items: Vec<Candidate>, prefix: String, replace_from: usize) -> Self {
+        let mut state = ratatui::widgets::ListState::default();
+        if !items.is_empty() {
+            state.select(Some(0));
+        }
+        Self {
+            items,
+            state,
+            prefix,
+            replace_from,
+            pending: Vec::new(),
+        }
+    }
+
+    pub fn selected(&self) -> Option<&Candidate> {
+        self.items.get(self.state.selected()?)
+    }
+
+    pub fn next(&mut self) {
+        self.state.select_next();
+    }
+
+    pub fn previous(&mut self) {
+        self.state.select_previous();
+    }
+}
+
+/// Tables per database, as the catalog holds them.
+pub type Tables = std::collections::HashMap<String, Vec<String>>;
+/// Column names per `(database, table)`.
+pub type Columns = std::collections::HashMap<(String, String), Vec<String>>;
+/// A concrete table: the database it is in, and its name.
+pub type Located = (String, String);
+
+/// Which concrete `(database, table)` pairs a reference names.
+///
+/// The rule, written down rather than left to emerge: a qualified name is
+/// taken as given; an unqualified one is looked up across every database
+/// the catalog has loaded, and *all* matches are returned. Offering
+/// `orders` from two databases is a keystroke; offering neither is the
+/// feature not working.
+pub fn locate(q: &Qualified, tables: &Tables) -> Vec<Located> {
+    if let Some(db) = &q.database {
+        if q.table.is_empty() {
+            // a bare qualifier that matched no alias — treat it as a
+            // database name and offer everything in it
+            return tables
+                .get(db)
+                .into_iter()
+                .flatten()
+                .map(|t| (db.clone(), t.clone()))
+                .collect();
+        }
+        return vec![(db.clone(), q.table.clone())];
+    }
+    tables
+        .iter()
+        .filter(|(_, ts)| ts.iter().any(|t| t.eq_ignore_ascii_case(&q.table)))
+        .map(|(db, _)| (db.clone(), q.table.clone()))
+        .collect()
+}
+
+/// Everything that could be inserted here, plus the tables whose columns
+/// are not cached yet and must be fetched.
+pub fn candidates(
+    want: &Want,
+    tables: &Tables,
+    columns: &Columns,
+) -> (Vec<Candidate>, Vec<Located>) {
+    let mut out = Vec::new();
+    let mut missing = Vec::new();
+
+    let push_columns = |q: &Qualified, out: &mut Vec<Candidate>, missing: &mut Vec<_>| {
+        for (db, table) in locate(q, tables) {
+            match columns.get(&(db.clone(), table.clone())) {
+                Some(cols) => out.extend(cols.iter().map(|c| Candidate {
+                    text: c.clone(),
+                    detail: table.clone(),
+                })),
+                None => missing.push((db, table)),
+            }
+        }
+    };
+
+    match want {
+        Want::Tables => out.extend(table_candidates(tables)),
+        Want::ColumnsOf(qs) => {
+            for q in qs {
+                push_columns(q, &mut out, &mut missing);
+            }
+        }
+        Want::Anything { tables: qs } => {
+            for q in qs {
+                push_columns(q, &mut out, &mut missing);
+            }
+            out.extend(table_candidates(tables));
+            out.extend(keyword_candidates());
+        }
+    }
+
+    // a column offered twice because two databases hold the same table is
+    // noise, not information
+    out.dedup_by(|a, b| a.text == b.text && a.detail == b.detail);
+    (out, missing)
+}
+
+fn table_candidates(tables: &std::collections::HashMap<String, Vec<String>>) -> Vec<Candidate> {
+    let mut names: Vec<(&String, &String)> = tables
+        .iter()
+        .flat_map(|(db, ts)| ts.iter().map(move |t| (db, t)))
+        .collect();
+    names.sort();
+    names
+        .into_iter()
+        .map(|(db, t)| Candidate {
+            text: t.clone(),
+            detail: db.clone(),
+        })
+        .collect()
+}
+
+/// Char offset of a row/column position in `text`.
+///
+/// edtui addresses the cursor by row and column; everything here works in
+/// char offsets, and the two have to be converted somewhere rather than
+/// everywhere.
+pub fn offset_of(text: &str, row: usize, col: usize) -> usize {
+    let mut off = 0;
+    for (i, line) in text.split('\n').enumerate() {
+        if i == row {
+            return off + col.min(line.chars().count());
+        }
+        off += line.chars().count() + 1;
+    }
+    text.chars().count()
+}
+
+/// The inverse: row and column of a char offset.
+pub fn position_of(text: &str, offset: usize) -> (usize, usize) {
+    let mut seen = 0;
+    for (row, line) in text.split('\n').enumerate() {
+        let len = line.chars().count();
+        if offset <= seen + len {
+            return (row, offset - seen);
+        }
+        seen += len + 1;
+    }
+    let row = text.split('\n').count().saturating_sub(1);
+    (
+        row,
+        text.split('\n')
+            .next_back()
+            .map_or(0, |l| l.chars().count()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,5 +661,106 @@ mod tests {
         let got: Vec<String> = rank("co", items).into_iter().map(|c| c.text).collect();
         assert_eq!(got.first().map(String::as_str), Some("company"));
         assert!(!got.contains(&"id".to_string()), "id does not match 'co'");
+    }
+
+    fn map(pairs: &[(&str, &[&str])]) -> std::collections::HashMap<String, Vec<String>> {
+        pairs
+            .iter()
+            .map(|(db, ts)| {
+                (
+                    (*db).to_string(),
+                    ts.iter().map(|t| (*t).to_string()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_qualified_name_is_taken_as_given() {
+        let t = map(&[("adit_dev", &["orders"]), ("other", &["orders"])]);
+        let q = Qualified {
+            database: Some("adit_dev".into()),
+            table: "orders".into(),
+        };
+        assert_eq!(
+            locate(&q, &t),
+            [("adit_dev".to_string(), "orders".to_string())]
+        );
+    }
+
+    /// Two databases holding the same table name: offer both rather than
+    /// guessing, which costs a keystroke instead of the feature.
+    #[test]
+    fn an_unqualified_name_is_looked_up_everywhere() {
+        let t = map(&[("a", &["orders"]), ("b", &["orders"]), ("c", &["users"])]);
+        let q = Qualified {
+            database: None,
+            table: "orders".into(),
+        };
+        let mut got = locate(&q, &t);
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                ("a".to_string(), "orders".to_string()),
+                ("b".to_string(), "orders".to_string())
+            ]
+        );
+    }
+
+    /// Columns that are not cached are reported as needed rather than
+    /// fetched here — nothing in this module may touch the network.
+    #[test]
+    fn missing_columns_are_reported_not_fetched() {
+        let t = map(&[("db", &["orders"])]);
+        let mut cols = std::collections::HashMap::new();
+        let want = Want::ColumnsOf(vec![Qualified {
+            database: Some("db".into()),
+            table: "orders".into(),
+        }]);
+
+        let (items, missing) = candidates(&want, &t, &cols);
+        assert!(items.is_empty());
+        assert_eq!(missing, [("db".to_string(), "orders".to_string())]);
+
+        cols.insert(
+            ("db".to_string(), "orders".to_string()),
+            vec!["id".to_string(), "amount".to_string()],
+        );
+        let (items, missing) = candidates(&want, &t, &cols);
+        assert!(missing.is_empty());
+        assert_eq!(
+            items.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            ["id", "amount"]
+        );
+    }
+
+    #[test]
+    fn after_from_only_tables_are_offered() {
+        let t = map(&[("db", &["orders", "users"])]);
+        let (items, _) = candidates(&Want::Tables, &t, &std::collections::HashMap::new());
+        let texts: Vec<&str> = items.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["orders", "users"]);
+        assert!(!texts.contains(&"SELECT"), "no keywords after FROM");
+    }
+
+    #[test]
+    fn offsets_and_positions_round_trip() {
+        let text = "SELECT o.x\nFROM orders o\nWHERE 1=1";
+        for off in 0..=text.chars().count() {
+            let (r, c) = position_of(text, off);
+            assert_eq!(offset_of(text, r, c), off, "offset {off} -> ({r},{c})");
+        }
+    }
+
+    /// Non-ASCII earlier in the line must not shift the conversion.
+    #[test]
+    fn offsets_count_characters_not_bytes() {
+        let text = "SELECT 'привет', o.x\nFROM orders o";
+        // line 1 starts at F regardless of the Cyrillic on line 0
+        let off = offset_of(text, 1, 0);
+        assert_eq!(text.chars().nth(off), Some('F'), "landed on the wrong char");
+        // and a byte-based conversion would have been 12 chars further on
+        assert_eq!(off, text.chars().take_while(|c| *c != '\n').count() + 1);
     }
 }

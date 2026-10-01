@@ -1,9 +1,9 @@
 //! Key handling. The picker, when open, takes every key before the panes do.
 
 use super::{
-    App, Msg, answer, copy_to_clipboard, export_clipboard, export_file, request_access,
-    request_switch, selected_cell, selected_row, spawn_databases, spawn_structure, spawn_tables,
-    start_query,
+    App, Msg, accept_completion, answer, copy_to_clipboard, export_clipboard, export_file,
+    open_menu, request_access, request_switch, selected_cell, selected_row, spawn_databases,
+    spawn_structure, spawn_tables, start_query,
 };
 use crate::conn::Registry;
 use crate::ui::catalog::Node;
@@ -159,26 +159,22 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
         return;
     }
 
+    // Completion owns these keys while SQL is being typed, and takes them
+    // before the legacy chords: `^P` is Profiles everywhere else, but in
+    // insert mode it is the vim spelling of "previous completion", and a
+    // profile picker is not what a half-typed column name wants.
+    if app.focus == Focus::Editor
+        && app.editor.mode == EditorMode::Insert
+        && complete_key(app, k, tx)
+    {
+        return;
+    }
+
     if ctrl && legacy_chord(app, k.code, reg, tx) {
         return;
     }
 
-    // the last message, wherever you are: an error you cannot copy is an
-    // error you retype into a bug report by hand
-    if ctrl && matches!(k.code, KeyCode::Char('y')) {
-        let status = app.status.clone();
-        copy_to_clipboard(app, "message", &status);
-        return;
-    }
-
-    // execute works from anywhere, in any mode
-    if ctrl && matches!(k.code, KeyCode::Char('e')) {
-        let sql = app.sql();
-        if sql.trim().is_empty() {
-            app.status = "nothing to run".into();
-            return;
-        }
-        start_query(app, tx, sql);
+    if ctrl && global_chord(app, k.code, tx) {
         return;
     }
     // Space opens the leader, but only where it is not a character being
@@ -251,6 +247,29 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
             KeyCode::Char('0') => app.col_offset = 0,
             _ => {}
         },
+    }
+}
+
+/// The two chords that work from anywhere, in any mode.
+fn global_chord(app: &mut App, code: KeyCode, tx: &mpsc::Sender<Msg>) -> bool {
+    match code {
+        // an error you cannot copy is an error you retype into a bug
+        // report by hand
+        KeyCode::Char('y') => {
+            let status = app.status.clone();
+            copy_to_clipboard(app, "message", &status);
+            true
+        }
+        KeyCode::Char('e') => {
+            let sql = app.sql();
+            if sql.trim().is_empty() {
+                app.status = "nothing to run".into();
+            } else {
+                start_query(app, tx, sql);
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -354,6 +373,56 @@ fn picker_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc:
             }
         }
         _ => {}
+    }
+}
+
+/// Keys the completion menu claims, in the editor's insert mode only.
+///
+/// Returns whether the key was taken. `^N` and `^P` open and cycle as
+/// they do in vim; `⏎` accepts; `esc` closes the menu and leaves the
+/// editor in insert mode, because dropping out of insert as well would
+/// make dismissing a suggestion cost two keystrokes.
+///
+/// Every other key closes the menu and falls through, so typing carries
+/// on and the next keystroke rebuilds it against the longer prefix.
+fn complete_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) -> bool {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    match k.code {
+        KeyCode::Char('n') if ctrl => {
+            match app.menu.as_mut() {
+                Some(m) => m.next(),
+                None => open_menu(app, tx),
+            }
+            true
+        }
+        KeyCode::Char('p') if ctrl => {
+            match app.menu.as_mut() {
+                Some(m) => m.previous(),
+                None => open_menu(app, tx),
+            }
+            true
+        }
+        KeyCode::Enter if app.menu.is_some() => {
+            accept_completion(app);
+            true
+        }
+        KeyCode::Esc if app.menu.is_some() => {
+            app.menu = None;
+            true
+        }
+        _ => {
+            // `.` is the one automatic trigger: after a qualifier there is
+            // exactly one useful answer, and a menu that opens unbidden
+            // anywhere else is its own annoyance in a modal editor.
+            let dot = k.code == KeyCode::Char('.') && !ctrl;
+            app.menu = None;
+            if dot {
+                app.events.on_key_event(k, &mut app.editor);
+                open_menu(app, tx);
+                return true;
+            }
+            false
+        }
     }
 }
 
