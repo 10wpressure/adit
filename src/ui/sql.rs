@@ -103,22 +103,93 @@ const KEYWORDS: &[&str] = &[
     "sample",
 ];
 
+/// What a token is, as far as anything downstream needs to care.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Keyword,
+    /// an identifier, or any word that is not a keyword
+    Word,
+    /// a quoted string or quoted identifier, quotes included in `text`
+    Quoted,
+    Number,
+    Comment,
+    /// a single character that is none of the above and not whitespace
+    Punct,
+}
+
+#[derive(Debug, Clone)]
+pub struct Token {
+    pub kind: Kind,
+    /// exactly as written, quotes and all
+    pub text: String,
+    /// char offsets, half-open. Chars rather than bytes because the
+    /// editor's cursor is a column, and a Cyrillic identifier makes the
+    /// two disagree.
+    pub start: usize,
+    pub end: usize,
+    at: Index2,
+    to: Index2,
+}
+
+impl Token {
+    /// The identifier without its quotes, for comparing against a catalog.
+    pub fn name(&self) -> &str {
+        match self.kind {
+            Kind::Quoted => {
+                let mut c = self.text.chars();
+                let open = c.next();
+                let rest = c.as_str();
+                match open {
+                    Some(q) => rest.strip_suffix(q).unwrap_or(rest),
+                    None => &self.text,
+                }
+            }
+            _ => &self.text,
+        }
+    }
+
+    /// Does this token look like a name rather than punctuation or prose?
+    pub fn is_name(&self) -> bool {
+        matches!(self.kind, Kind::Word | Kind::Quoted)
+    }
+}
+
+/// The whole buffer, once.
+///
+/// One scanner for highlighting and completion both. Two would disagree
+/// about where a string ends, and completion's whole job is knowing it is
+/// not inside one.
+pub fn tokens(text: &str) -> Vec<Token> {
+    let mut lex = Lexer {
+        chars: text.chars().collect(),
+        i: 0,
+        row: 0,
+        col: 0,
+        out: Vec::new(),
+    };
+    lex.run();
+    lex.out
+}
+
 /// Ranges to colour, in the order they appear.
 ///
 /// Recomputed from the whole text rather than per line, because a `/* */`
 /// comment and a string both run across line ends and a line-at-a-time
 /// lexer gets them wrong in opposite directions.
 pub fn highlights(text: &str, theme: Palette) -> Vec<Highlight> {
-    let mut lex = Lexer {
-        chars: text.chars().collect(),
-        i: 0,
-        row: 0,
-        col: 0,
-        theme,
-        out: Vec::new(),
-    };
-    lex.run();
-    lex.out
+    tokens(text)
+        .into_iter()
+        .filter_map(|t| {
+            let style = match t.kind {
+                Kind::Keyword => theme.keyword_style(),
+                Kind::Quoted => theme.string_style(),
+                Kind::Number => theme.number_style(),
+                Kind::Comment => theme.comment_style(),
+                Kind::Word | Kind::Punct => return None,
+            };
+            Some(Highlight::new(t.at, t.to, style))
+        })
+        .collect()
 }
 
 struct Lexer {
@@ -128,8 +199,7 @@ struct Lexer {
     /// addressed by row and column rather than by offset
     row: usize,
     col: usize,
-    theme: Palette,
-    out: Vec<Highlight>,
+    out: Vec<Token>,
 }
 
 impl Lexer {
@@ -150,25 +220,30 @@ impl Lexer {
     fn run(&mut self) {
         while let Some(c) = self.at(0) {
             let start = Index2::new(self.row, self.col);
+            let from = self.i;
             match c {
-                '-' if self.at(1) == Some('-') => self.line_comment(start),
-                '/' if self.at(1) == Some('*') => self.block_comment(start),
-                '\'' | '"' | '`' => self.quoted(start, c),
-                c if c.is_ascii_digit() => self.number(start),
-                c if c.is_alphabetic() || c == '_' => self.word(start),
-                _ => self.step(),
+                '-' if self.at(1) == Some('-') => self.line_comment(start, from),
+                '/' if self.at(1) == Some('*') => self.block_comment(start, from),
+                '\'' | '"' | '`' => self.quoted(start, from, c),
+                c if c.is_ascii_digit() => self.number(start, from),
+                c if c.is_alphabetic() || c == '_' => self.word(start, from),
+                c if c.is_whitespace() => self.step(),
+                _ => {
+                    self.step();
+                    self.emit(start, from, Kind::Punct);
+                }
             }
         }
     }
 
-    fn line_comment(&mut self, start: Index2) {
+    fn line_comment(&mut self, start: Index2, from: usize) {
         while self.at(0).is_some_and(|c| c != '\n') {
             self.step();
         }
-        self.emit(start, self.theme.comment_style());
+        self.emit(start, from, Kind::Comment);
     }
 
-    fn block_comment(&mut self, start: Index2) {
+    fn block_comment(&mut self, start: Index2, from: usize) {
         self.step();
         self.step();
         while self.at(0).is_some() && !(self.at(0) == Some('*') && self.at(1) == Some('/')) {
@@ -179,10 +254,10 @@ impl Lexer {
                 self.step();
             }
         }
-        self.emit(start, self.theme.comment_style());
+        self.emit(start, from, Kind::Comment);
     }
 
-    fn quoted(&mut self, start: Index2, quote: char) {
+    fn quoted(&mut self, start: Index2, from: usize, quote: char) {
         self.step();
         while let Some(c) = self.at(0) {
             if c == quote {
@@ -197,43 +272,60 @@ impl Lexer {
             }
             self.step();
         }
-        self.emit(start, self.theme.string_style());
+        self.emit(start, from, Kind::Quoted);
     }
 
-    fn number(&mut self, start: Index2) {
+    fn number(&mut self, start: Index2, from: usize) {
         while self
             .at(0)
             .is_some_and(|c| c.is_ascii_alphanumeric() || c == '.')
         {
             self.step();
         }
-        self.emit(start, self.theme.number_style());
+        self.emit(start, from, Kind::Number);
     }
 
-    fn word(&mut self, start: Index2) {
-        let mut word = String::new();
-        while let Some(c) = self.at(0) {
-            if !c.is_alphanumeric() && c != '_' {
-                break;
-            }
-            word.push(c);
+    fn word(&mut self, start: Index2, from: usize) {
+        while self.at(0).is_some_and(|c| c.is_alphanumeric() || c == '_') {
             self.step();
         }
-        if KEYWORDS.contains(&word.to_ascii_lowercase().as_str()) {
-            self.emit(start, self.theme.keyword_style());
-        }
+        let word: String = self.chars[from..self.i].iter().collect();
+        let kind = if KEYWORDS.contains(&word.to_ascii_lowercase().as_str()) {
+            Kind::Keyword
+        } else {
+            Kind::Word
+        };
+        self.emit(start, from, kind);
     }
 
     /// `Highlight`'s end is inclusive, and the cursor has already stepped
     /// past the token's last character.
-    fn emit(&mut self, start: Index2, style: ratatui::style::Style) {
+    fn emit(&mut self, start: Index2, from: usize, kind: Kind) {
         let end = if self.col == 0 {
             Index2::new(self.row.saturating_sub(1), usize::MAX)
         } else {
             Index2::new(self.row, self.col - 1)
         };
-        self.out.push(Highlight::new(start, end, style));
+        self.out.push(Token {
+            kind,
+            text: self.chars[from..self.i].iter().collect(),
+            start: from,
+            end: self.i,
+            at: start,
+            to: end,
+        });
     }
+}
+
+/// Is this word a SQL keyword? Shared with completion, so an alias cannot
+/// be `LIMIT` and the two cannot disagree about what a keyword is.
+pub fn is_keyword(word: &str) -> bool {
+    KEYWORDS.contains(&word.to_ascii_lowercase().as_str())
+}
+
+/// Every keyword, for completing them.
+pub fn keywords() -> &'static [&'static str] {
+    KEYWORDS
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@
 
 mod catalog;
 mod clip;
+pub mod complete;
 pub mod csv;
 mod draw;
 mod filter;
