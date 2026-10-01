@@ -731,11 +731,25 @@ fn refresh_menu(app: &mut App) {
         Some(c) => (c.tables.clone(), c.columns.clone()),
         None => return,
     };
-    let (items, _) = complete::candidates(&ctx.want, &tables, &columns);
+    let (items, missing) = complete::candidates(&ctx.want, &tables, &columns);
     let ranked = complete::rank(&ctx.prefix, items);
-    if !ranked.is_empty() {
-        app.menu = Some(complete::Menu::new(ranked, prefix, replace_from));
+    if ranked.is_empty() && missing.is_empty() {
+        // the fetch came back empty: no such table, or no permission to
+        // read its columns. Saying nothing here leaves a menu that waits
+        // for ever on something that already finished.
+        app.menu = None;
+        app.status = "no columns to complete here".into();
+        return;
     }
+    let mut next = complete::Menu::new(ranked, prefix, replace_from);
+    next.pending = missing
+        .into_iter()
+        .map(|(database, table)| complete::Qualified {
+            database: Some(database),
+            table,
+        })
+        .collect();
+    app.menu = Some(next);
 }
 
 /// Put the selected candidate into the buffer, replacing what was typed.

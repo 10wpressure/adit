@@ -335,17 +335,23 @@ fn draw_menu(f: &mut Frame, app: &mut App, editor: Rect) {
     let Some(menu) = app.menu.as_mut() else {
         return;
     };
-    if menu.items.is_empty() {
+    // Waiting on a column fetch. Without this the menu draws nothing at
+    // all until the reply lands, which is indistinguishable from the key
+    // not having worked — and, if the fetch fails, from it never working.
+    let waiting = menu.items.is_empty() && !menu.pending.is_empty();
+    if menu.items.is_empty() && !waiting {
         return;
     }
-    let rows = u16::try_from(menu.items.len()).unwrap_or(u16::MAX).min(8);
+    let rows = u16::try_from(menu.items.len().max(1))
+        .unwrap_or(u16::MAX)
+        .min(8);
     let width = menu
         .items
         .iter()
         .take(64)
         .map(|c| c.text.chars().count() + c.detail.chars().count() + 4)
         .max()
-        .unwrap_or(20);
+        .unwrap_or(21);
     let width = u16::try_from(width)
         .unwrap_or(40)
         .clamp(16, 48)
@@ -360,16 +366,22 @@ fn draw_menu(f: &mut Frame, app: &mut App, editor: Rect) {
         return;
     }
 
-    let items: Vec<ListItem> = menu
-        .items
-        .iter()
-        .map(|c| {
-            ListItem::new(Line::from(vec![
-                Span::raw(display(&c.text).into_owned()),
-                Span::styled(format!("  {}", display(&c.detail)), app.theme.hint()),
-            ]))
-        })
-        .collect();
+    let items: Vec<ListItem> = if waiting {
+        vec![ListItem::new(Span::styled(
+            "fetching columns…",
+            app.theme.hint(),
+        ))]
+    } else {
+        menu.items
+            .iter()
+            .map(|c| {
+                ListItem::new(Line::from(vec![
+                    Span::raw(display(&c.text).into_owned()),
+                    Span::styled(format!("  {}", display(&c.detail)), app.theme.hint()),
+                ]))
+            })
+            .collect()
+    };
 
     f.render_widget(Clear, area);
     f.render_stateful_widget(

@@ -172,3 +172,63 @@ fn ctrl_p_outside_insert_still_opens_the_picker() {
     press_keys(&mut a, &[ctrl('p')]);
     assert!(a.picker.is_some(), "normal mode must keep the legacy chord");
 }
+
+/// The menu has to appear on screen, which no test above checks: they
+/// all assert on state. A popup that is built correctly and drawn
+/// nowhere is the same as no popup.
+#[test]
+fn the_menu_is_actually_drawn() {
+    let mut a = editing("SELECT * FROM ");
+    press_keys(&mut a, &[ctrl('n')]);
+    assert!(a.menu.is_some(), "nothing to draw");
+
+    let screen = render(&mut a, 100, 30);
+    // the block's own title, not the word in the hint bar, and not
+    // `orders` in the catalog pane behind it
+    assert!(
+        screen.contains("┌ complete "),
+        "the menu's border is not on screen:\n{screen}"
+    );
+    assert!(
+        screen.contains("orders  adit_dev"),
+        "the candidate and its detail are not on screen:\n{screen}"
+    );
+}
+
+/// And it has to go away again.
+#[test]
+fn the_menu_leaves_no_residue_when_closed() {
+    let mut a = editing("SELECT * FROM ");
+    press_keys(&mut a, &[ctrl('n')]);
+    let _ = render(&mut a, 100, 30);
+    press_keys(&mut a, &[plain(KeyCode::Esc)]);
+    let screen = render(&mut a, 100, 30);
+    assert!(
+        !screen.contains("┌ complete "),
+        "the menu is still drawn after esc:\n{screen}"
+    );
+}
+
+/// A context whose columns are not cached yet must still show something.
+/// Drawing nothing until the reply lands is indistinguishable from the
+/// key not having worked — which is exactly how this read in use.
+#[tokio::test]
+async fn a_pending_fetch_says_it_is_fetching() {
+    let mut a = editing("SELECT u. FROM users u");
+    // `users` columns were deliberately not cached by `editing`
+    a.editor.cursor = edtui::Index2::new(0, "SELECT u.".chars().count());
+    press_keys(&mut a, &[ctrl('n')]);
+
+    let menu = a
+        .menu
+        .as_ref()
+        .expect("a menu, even with nothing in it yet");
+    assert!(menu.items.is_empty(), "columns should not be cached");
+    assert!(!menu.pending.is_empty(), "it should be waiting on a fetch");
+
+    let screen = render(&mut a, 100, 30);
+    assert!(
+        screen.contains("fetching columns"),
+        "a waiting menu must say so:\n{screen}"
+    );
+}
