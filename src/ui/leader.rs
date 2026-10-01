@@ -12,6 +12,11 @@
 //! multiplexer. Space is claimed by no multiplexer, and Neovim's terminal
 //! forwards it — it reserves only `^\^N`.
 //!
+//! The `^P`/`^R`/`^B` aliases are gone as of 2026-10-01: they duplicated
+//! leader bindings, two never worked in a multiplexer, and `^P` was
+//! wanted by completion. `^E` and `^C` are the only chords left, because
+//! the leader is normal-mode only and both have to work while typing.
+//!
 //! Space is normal-mode only, as in vim. In insert mode you press `Esc`
 //! first, which nvim users do without thinking.
 
@@ -32,6 +37,8 @@ pub enum Cmd {
     SwapAccess,
     PreviousConnection,
     CancelQuery,
+    /// the last status line, for pasting into a bug report
+    CopyMessage,
     Quit,
 }
 
@@ -45,6 +52,7 @@ pub const KEYS: &[(char, Cmd, &str)] = &[
     ('r', Cmd::SwapAccess, "ro/rw"),
     ('b', Cmd::PreviousConnection, "back"),
     ('c', Cmd::CancelQuery, "cancel"),
+    ('y', Cmd::CopyMessage, "message"),
     ('q', Cmd::Quit, "quit"),
 ];
 
@@ -57,17 +65,19 @@ pub fn lookup(c: char) -> Option<Cmd> {
     KEYS.iter().find(|(k, ..)| *k == c).map(|(_, cmd, _)| *cmd)
 }
 
-/// How the menu groups the bindings. The four directions collapse into one
-/// entry because `hjkl` needs no spelling out to anyone who wanted
-/// directional panes, and the bar has to fit beside a profile name and a
-/// status on an eighty-column terminal.
+/// How the menu groups the bindings. The four directions and `⇥` collapse
+/// into one entry — they all move between panes, and `hjkl` needs no
+/// spelling out to anyone who wanted directional panes. The bar has to
+/// fit beside a profile name and a status on an eighty-column terminal,
+/// which is what `the_menu_fits_a_narrow_terminal` is for; it caught this
+/// going over the moment `y` was added.
 const MENU: &[(&str, &str)] = &[
-    ("hjkl", "pane"),
-    ("⇥", "next"),
+    ("hjkl/⇥", "pane"),
     ("p", "profiles"),
     ("r", "ro/rw"),
     ("b", "back"),
     ("c", "cancel"),
+    ("y", "msg"),
     ("q", "quit"),
 ];
 

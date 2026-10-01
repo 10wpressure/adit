@@ -79,13 +79,19 @@ they reach any program running inside them.
 
 | | |
 | --- | --- |
-| `␣ h j k l` | move between panes |
-| `␣ ⇥` | next pane, when you would rather not think about the layout |
+| `␣ h j k l`, `␣ ⇥` | move between panes — aimed, or just the next one |
 | `␣ p` | switch connection |
 | `␣ r` | toggle read-only / read-write |
+| `␣ b` | back to the previous connection |
 | `␣ c` | cancel the running query |
+| `␣ y` | copy the last message, for pasting into a bug report |
 | `␣ q`, `^C` | quit |
 | `^E` | run — from any pane, in any mode |
+
+Everything global is on the leader. `^E` is the one exception, because
+the leader is normal-mode only — in insert mode space is a character you
+are typing — and running a query mid-sentence is the point of it. `^C`
+is the terminal's convention rather than ours.
 
 **Catalog** — `j`/`k` move, `⏎` opens a database or loads a table,
 `s` shows a table's columns, types, nullability and keys, `/` filters

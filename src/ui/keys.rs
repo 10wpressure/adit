@@ -173,10 +173,6 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
         return;
     }
 
-    if ctrl && legacy_chord(app, k.code, reg, tx) {
-        return;
-    }
-
     if ctrl && global_chord(app, k.code, tx) {
         return;
     }
@@ -249,16 +245,15 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
     }
 }
 
-/// The two chords that work from anywhere, in any mode.
+/// The one chord left, and why it is not on the leader.
+///
+/// Everything global lives under `␣` now. Running a query cannot,
+/// because the leader is normal-mode only — in insert mode space is a
+/// character you are typing — and the whole point of `^E` is that it
+/// works mid-sentence without leaving insert first. `^C` is the other
+/// exception, and it is a terminal convention rather than ours.
 fn global_chord(app: &mut App, code: KeyCode, tx: &mpsc::Sender<Msg>) -> bool {
     match code {
-        // an error you cannot copy is an error you retype into a bug
-        // report by hand
-        KeyCode::Char('y') => {
-            let status = app.status.clone();
-            copy_to_clipboard(app, "message", &status);
-            true
-        }
         KeyCode::Char('e') => {
             let sql = app.sql();
             if sql.trim().is_empty() {
@@ -270,29 +265,6 @@ fn global_chord(app: &mut App, code: KeyCode, tx: &mpsc::Sender<Msg>) -> bool {
         }
         _ => false,
     }
-}
-
-/// `^P`, `^R` and `^B`, kept as aliases for the leader forms.
-///
-/// They are not the documented spelling any more, and two of them never
-/// worked where adit is usually run: tmux takes `^B` as its prefix and
-/// Zellij takes `^P`. Retained because fingers learned them, and removable
-/// once the leader is habit.
-fn legacy_chord(
-    app: &mut App,
-    code: KeyCode,
-    reg: &Arc<Mutex<Registry>>,
-    tx: &mpsc::Sender<Msg>,
-) -> bool {
-    use crate::ui::leader::Cmd;
-    let cmd = match code {
-        KeyCode::Char('p') => Cmd::Profiles,
-        KeyCode::Char('r') => Cmd::SwapAccess,
-        KeyCode::Char('b') => Cmd::PreviousConnection,
-        _ => return false,
-    };
-    run_leader(app, cmd, reg, tx);
-    true
 }
 
 /// `⏎` on a table.
@@ -353,6 +325,10 @@ fn run_leader(
             None => app.status = "nothing running".into(),
         },
         Cmd::NextPane => app.focus = next_focus(app.focus),
+        Cmd::CopyMessage => {
+            let status = app.status.clone();
+            copy_to_clipboard(app, "message", &status);
+        }
         Cmd::Quit => app.quit = true,
     }
 }
