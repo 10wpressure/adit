@@ -25,6 +25,9 @@ pub struct Catalog {
     /// Per connection like everything else here, and cleared by `r` with
     /// the rest of the tree.
     pub columns: HashMap<(String, String), Vec<String>>,
+    /// tables whose columns have been asked for, so completion firing on
+    /// every keystroke does not fire a query on every keystroke
+    pub requested: std::collections::HashSet<(String, String)>,
     pub state: ListState,
     /// whether the database list has been fetched, so switching back to a
     /// connection does not re-query what is already on screen

@@ -1,9 +1,9 @@
 //! Key handling. The picker, when open, takes every key before the panes do.
 
 use super::{
-    App, Msg, accept_completion, answer, copy_to_clipboard, export_clipboard, export_file,
-    open_menu, request_access, request_switch, selected_cell, selected_row, spawn_databases,
-    spawn_structure, spawn_tables, start_query,
+    App, Msg, accept_completion, after_typing, answer, copy_to_clipboard, export_clipboard,
+    export_file, open_menu, request_access, request_switch, selected_cell, selected_row,
+    spawn_databases, spawn_structure, spawn_tables, start_query,
 };
 use crate::conn::Registry;
 use crate::ui::catalog::Node;
@@ -217,6 +217,7 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
     match app.focus {
         Focus::Editor => {
             app.events.on_key_event(k, &mut app.editor);
+            after_typing(app, tx);
         }
         Focus::Catalog => catalog_key(app, k, tx),
         Focus::Results => match k.code {
@@ -378,15 +379,17 @@ fn picker_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc:
 
 /// Keys the completion menu claims, in the editor's insert mode only.
 ///
-/// Returns whether the key was taken. `^N` and `^P` open and cycle as
-/// they do in vim; `⏎` accepts; `esc` closes the menu and leaves the
-/// editor in insert mode, because dropping out of insert as well would
-/// make dismissing a suggestion cost two keystrokes.
+/// Returns whether the key was taken. Only the keys that *drive* the menu
+/// are listed here — everything else falls through to the editor, and
+/// `after_typing` reconsiders the menu once the character has landed.
+/// That is what makes the list narrow as you type instead of vanishing.
 ///
-/// Every other key closes the menu and falls through, so typing carries
-/// on and the next keystroke rebuilds it against the longer prefix.
+/// `⇥` and `⏎` both accept, which is what every editor here does;
+/// `^N`/`^P` cycle and also open on demand, for the times the automatic
+/// trigger has not fired yet.
 fn complete_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) -> bool {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let open = app.menu.is_some();
     match k.code {
         KeyCode::Char('n') if ctrl => {
             match app.menu.as_mut() {
@@ -402,27 +405,27 @@ fn complete_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) -> bool {
             }
             true
         }
-        KeyCode::Enter if app.menu.is_some() => {
+        KeyCode::Down if open => {
+            if let Some(m) = app.menu.as_mut() {
+                m.next();
+            }
+            true
+        }
+        KeyCode::Up if open => {
+            if let Some(m) = app.menu.as_mut() {
+                m.previous();
+            }
+            true
+        }
+        KeyCode::Tab | KeyCode::Enter if open => {
             accept_completion(app);
             true
         }
-        KeyCode::Esc if app.menu.is_some() => {
+        KeyCode::Esc if open => {
             app.menu = None;
             true
         }
-        _ => {
-            // `.` is the one automatic trigger: after a qualifier there is
-            // exactly one useful answer, and a menu that opens unbidden
-            // anywhere else is its own annoyance in a modal editor.
-            let dot = k.code == KeyCode::Char('.') && !ctrl;
-            app.menu = None;
-            if dot {
-                app.events.on_key_event(k, &mut app.editor);
-                open_menu(app, tx);
-                return true;
-            }
-            false
-        }
+        _ => false,
     }
 }
 

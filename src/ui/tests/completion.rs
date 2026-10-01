@@ -140,18 +140,76 @@ fn undo_after_accepting_does_not_corrupt_the_buffer() {
     );
 }
 
-/// Typing on past the menu must rebuild it, not leave a stale list.
+/// The behaviour that makes this feel like completion rather than a
+/// command: no chord at all. Two characters of a word and the menu is
+/// there, which is Helix's `completion-trigger-len` default.
 #[test]
-fn typing_closes_the_stale_menu() {
+fn typing_two_characters_opens_the_menu_by_itself() {
     let mut a = editing("SELECT * FROM ");
-    press_keys(&mut a, &[ctrl('n')]);
-    assert!(a.menu.is_some());
     press_keys(&mut a, &[plain(KeyCode::Char('o'))]);
-    assert!(
-        a.menu.is_none(),
-        "the old list no longer matches what is typed"
+    assert!(a.menu.is_none(), "one character is too eager");
+
+    press_keys(&mut a, &[plain(KeyCode::Char('r'))]);
+    let items = offered(&a);
+    assert_eq!(items, ["orders"], "two should open it, narrowed: {items:?}");
+}
+
+/// And it narrows as the word grows, rather than vanishing.
+#[test]
+fn typing_on_narrows_the_list_instead_of_closing_it() {
+    let mut a = editing("SELECT * FROM ");
+    press_keys(
+        &mut a,
+        &[plain(KeyCode::Char('u')), plain(KeyCode::Char('s'))],
     );
-    assert!(a.sql().ends_with('o'));
+    assert_eq!(offered(&a), ["users"]);
+
+    press_keys(&mut a, &[plain(KeyCode::Char('e'))]);
+    assert_eq!(offered(&a), ["users"], "it should still be open");
+    assert_eq!(a.sql(), "SELECT * FROM use");
+}
+
+/// Deleting back below the trigger length puts it away again.
+#[test]
+fn backspacing_below_the_trigger_closes_it() {
+    let mut a = editing("SELECT * FROM ");
+    press_keys(
+        &mut a,
+        &[plain(KeyCode::Char('o')), plain(KeyCode::Char('r'))],
+    );
+    assert!(a.menu.is_some());
+    press_keys(&mut a, &[plain(KeyCode::Backspace)]);
+    assert!(a.menu.is_none(), "one character left, so no menu");
+}
+
+/// Tab is what most people reach for, and it is free here: the menu
+/// takes it before the pane switch does.
+#[test]
+fn tab_accepts_as_well_as_enter() {
+    let mut a = editing("SELECT * FROM ");
+    press_keys(
+        &mut a,
+        &[
+            plain(KeyCode::Char('o')),
+            plain(KeyCode::Char('r')),
+            plain(KeyCode::Tab),
+        ],
+    );
+    assert_eq!(a.sql(), "SELECT * FROM orders");
+    assert_eq!(a.focus, Focus::Editor, "tab must not have switched panes");
+}
+
+/// Completion now runs on every keystroke, so a table's columns must be
+/// asked for once and not once per character.
+#[tokio::test]
+async fn columns_are_requested_once_not_per_keystroke() {
+    let mut a = editing("SELECT * FROM users u WHERE u");
+    a.editor.cursor = edtui::Index2::new(0, a.sql().chars().count());
+    for c in ['.', 'n', 'a', 'm'] {
+        press_keys(&mut a, &[plain(KeyCode::Char(c))]);
+    }
+    let asked = &a.catalog_of("ch-dev").requested;
+    assert_eq!(asked.len(), 1, "one table, one query — got {asked:?}");
 }
 
 /// ^P is Profiles everywhere else. In insert mode it belongs to

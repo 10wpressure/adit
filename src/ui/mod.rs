@@ -672,6 +672,39 @@ fn columns_arrived(
     }
 }
 
+/// How much of a word has to be typed before the menu appears.
+///
+/// Two, which is Helix's `completion-trigger-len` default and roughly
+/// what blink.cmp does in Neovim. One would pop a menu on every letter;
+/// three is long enough that people stop expecting it.
+const TRIGGER_LEN: usize = 2;
+
+/// Reconsider the menu after the editor has taken a key.
+///
+/// This is what makes completion feel like completion rather than a
+/// command: the list appears once a word is two characters long, narrows
+/// as the word grows, and goes away when it stops being a word. A
+/// qualifier opens it immediately, since after `alias.` there is exactly
+/// one useful answer and no reason to wait for two more characters.
+fn after_typing(app: &mut App, tx: &mpsc::Sender<Msg>) {
+    if app.editor.mode != edtui::EditorMode::Insert {
+        app.menu = None;
+        return;
+    }
+    let text = app.sql();
+    let cursor = complete::offset_of(&text, app.editor.cursor.row, app.editor.cursor.col);
+    let Some(ctx) = complete::context(&text, cursor) else {
+        app.menu = None;
+        return;
+    };
+    let qualified = matches!(ctx.want, complete::Want::ColumnsOf(_));
+    if ctx.prefix.chars().count() < TRIGGER_LEN && !qualified {
+        app.menu = None;
+        return;
+    }
+    open_menu(app, tx);
+}
+
 /// Open the menu, or rebuild it in place when a column reply arrives.
 ///
 /// Fetching happens here and never in the render loop: a context that
@@ -704,7 +737,13 @@ fn open_menu(app: &mut App, tx: &mpsc::Sender<Msg>) {
                 database: Some(database.clone()),
                 table: table.clone(),
             });
-            spawn_columns(&db, tx, database, table, origin.clone());
+            // completion now runs on every keystroke, so without this
+            // typing `o.amount` would fire six identical queries
+            let key = (database.clone(), table.clone());
+            let active = app.active.clone();
+            if app.catalog_of(&active).requested.insert(key) {
+                spawn_columns(&db, tx, database, table, origin.clone());
+            }
         }
     }
     app.menu = Some(menu);

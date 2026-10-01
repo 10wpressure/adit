@@ -499,7 +499,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             "j/k move  ⏎ open  s structure  / filter  y copy  r reload  ␣ menu  q quit"
         }
         Focus::Editor => match app.editor.mode {
-            EditorMode::Insert => "esc normal  ^N complete  ^E run  ⇥ pane",
+            EditorMode::Insert => "esc normal  ⇥/⏎ accept  ^E run",
             _ => "i insert  hjkl move  ^E run  ␣ menu  ⇥ pane  q quit",
         },
         Focus::Results => "j/k row  h/l col  y/Y copy  e csv  w write  ␣ menu  ⇥ pane  q quit",
