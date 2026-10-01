@@ -25,6 +25,9 @@ pub enum Cmd {
     PaneDown,
     PaneUp,
     PaneRight,
+    /// `␣⇥` — the next pane round, for when you do not want to think
+    /// about the layout
+    NextPane,
     Profiles,
     SwapAccess,
     PreviousConnection,
@@ -45,6 +48,11 @@ pub const KEYS: &[(char, Cmd, &str)] = &[
     ('q', Cmd::Quit, "quit"),
 ];
 
+/// `␣⇥`. Not in `KEYS`, which is keyed by character, because Tab is not
+/// one — and bare Tab belongs to the editor now that it accepts a
+/// completion.
+pub const NEXT_PANE: Cmd = Cmd::NextPane;
+
 pub fn lookup(c: char) -> Option<Cmd> {
     KEYS.iter().find(|(k, ..)| *k == c).map(|(_, cmd, _)| *cmd)
 }
@@ -55,6 +63,7 @@ pub fn lookup(c: char) -> Option<Cmd> {
 /// status on an eighty-column terminal.
 const MENU: &[(&str, &str)] = &[
     ("hjkl", "pane"),
+    ("⇥", "next"),
     ("p", "profiles"),
     ("r", "ro/rw"),
     ("b", "back"),

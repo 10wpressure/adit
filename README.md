@@ -80,6 +80,7 @@ they reach any program running inside them.
 | | |
 | --- | --- |
 | `␣ h j k l` | move between panes |
+| `␣ ⇥` | next pane, when you would rather not think about the layout |
 | `␣ p` | switch connection |
 | `␣ r` | toggle read-only / read-write |
 | `␣ c` | cancel the running query |
@@ -92,6 +93,10 @@ fuzzily, `y` copies the name, `r` refetches.
 
 **Query** — modal vim editing via [edtui](https://github.com/preiter93/edtui),
 with SQL highlighted from the palette so it follows your terminal's colours.
+Completion appears as you type — two characters of a word, or straight
+away after `alias.` — and `⇥` or `⏎` accepts it. Tables and columns come
+from the connection you are on; `esc` dismisses it without leaving
+insert.
 
 **Results** — `j`/`k` by row, `h`/`l` by column, `y`/`Y` copy a cell or a
 row, `e` copies the whole result as CSV, `w` writes it to a file.

@@ -112,3 +112,40 @@ fn an_ascii_key_is_never_rewritten() {
         assert!(t.note.is_none());
     }
 }
+
+/// Pane movement lives under the leader, all of it. Bare `⇥` used to
+/// cycle panes as well, which stopped being tenable once it accepts a
+/// completion — one key cannot mean "next pane" and "take this
+/// suggestion" in the same breath.
+#[test]
+fn space_tab_cycles_panes() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+    let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+
+    press_keys(&mut a, &[space, tab]);
+    assert_eq!(a.focus, Focus::Editor);
+    press_keys(&mut a, &[space, tab]);
+    assert_eq!(a.focus, Focus::Results);
+    press_keys(&mut a, &[space, tab]);
+    assert_eq!(a.focus, Focus::Catalog, "it should wrap");
+}
+
+#[test]
+fn bare_tab_no_longer_moves_between_panes() {
+    for focus in [Focus::Catalog, Focus::Results] {
+        let mut a = app(focus, EditorMode::Normal);
+        press_keys(&mut a, &[KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)]);
+        assert_eq!(a.focus, focus, "bare tab moved from {focus:?}");
+    }
+}
+
+/// And in the editor with no menu open it must not jump away either —
+/// that was the behaviour that made Tab feel like it meant two things.
+#[test]
+fn tab_in_the_editor_stays_in_the_editor() {
+    let mut a = app(Focus::Editor, EditorMode::Insert);
+    assert!(a.menu.is_none());
+    press_keys(&mut a, &[KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)]);
+    assert_eq!(a.focus, Focus::Editor);
+}

@@ -495,14 +495,12 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     }
 
     let hints = match app.focus {
-        Focus::Catalog => {
-            "j/k move  ⏎ open  s structure  / filter  y copy  r reload  ␣ menu  q quit"
-        }
+        Focus::Catalog => "j/k move  ⏎ open  s structure  / filter  y copy  ␣ menu  q quit",
         Focus::Editor => match app.editor.mode {
-            EditorMode::Insert => "esc normal  ⇥/⏎ accept  ^E run",
-            _ => "i insert  hjkl move  ^E run  ␣ menu  ⇥ pane  q quit",
+            EditorMode::Insert => "esc normal  ⇥/⏎ accept completion  ^E run",
+            _ => "i insert  hjkl move  ^E run  ␣ menu  q quit",
         },
-        Focus::Results => "j/k row  h/l col  y/Y copy  e csv  w write  ␣ menu  ⇥ pane  q quit",
+        Focus::Results => "j/k row  h/l col  y/Y copy  e csv  w write  ␣ menu  q quit",
     };
     let left = Span::styled(
         if app.busy { " ⟳ " } else { " • " },

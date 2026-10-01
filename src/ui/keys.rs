@@ -149,9 +149,12 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
     // a pending leader owns the next key, and esc takes it back
     if app.leader {
         app.leader = false;
-        if let KeyCode::Char(c) = k.code
-            && let Some(cmd) = crate::ui::leader::lookup(c)
-        {
+        let cmd = match k.code {
+            KeyCode::Char(c) => crate::ui::leader::lookup(c),
+            KeyCode::Tab => Some(crate::ui::leader::NEXT_PANE),
+            _ => None,
+        };
+        if let Some(cmd) = cmd {
             run_leader(app, cmd, reg, tx);
         } else {
             app.status.clear();
@@ -206,11 +209,6 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
             }
             None => app.status = "nothing running".into(),
         }
-        return;
-    }
-
-    if k.code == KeyCode::Tab {
-        app.focus = next_focus(app.focus);
         return;
     }
 
@@ -354,6 +352,7 @@ fn run_leader(
             }
             None => app.status = "nothing running".into(),
         },
+        Cmd::NextPane => app.focus = next_focus(app.focus),
         Cmd::Quit => app.quit = true,
     }
 }
