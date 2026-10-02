@@ -4,15 +4,16 @@
 
 use super::App;
 use crate::config::Config;
-use crate::db::QueryResult;
+use crate::db::{Access, QueryResult};
 use crate::ui::catalog::Node;
 use crate::ui::keys::Focus;
 use crate::ui::theme::Palette;
+use crate::ui::workspace;
 use edtui::{EditorMode, EditorView};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Flex, Layout, Rect},
-    style::Stylize,
+    style::{Style, Stylize},
     text::{Line, Span},
     widgets::{Block, Borders, Cell, Clear, List, ListItem, Paragraph, Row, Table, TableState},
 };
@@ -45,7 +46,7 @@ type ResultsKey = (
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Drawn {
     results: ResultsKey,
-    catalog: (u64, usize, bool, u16, u16),
+    catalog: (u64, u64, usize, bool, u16, u16),
 }
 
 const MIN_COL: u16 = 4;
@@ -189,9 +190,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_menu(f, app, right[0]);
     // both panes draw server-supplied text, which may be wide; re-send
     // each only when it actually changed
+    // The workspace's own epoch, not the active catalog's: a reply
+    // landing in a *background* connection's subtree changes this pane
+    // too, and keying on the active one would leave the wide-glyph
+    // residue there with nothing to clear it.
     let catalog_now = (
-        app.catalog().map_or(0, |c| c.epoch),
-        app.catalog().and_then(|c| c.state.selected()).unwrap_or(0),
+        app.workspace.epoch,
+        app.catalogs.values().map(|c| c.epoch).sum::<u64>(),
+        app.workspace.selected(),
         app.focus == Focus::Catalog,
         cols[0].width,
         cols[0].height,
@@ -245,49 +251,122 @@ fn draw_confirm(f: &mut Frame, question: &str, theme: Palette) {
     );
 }
 
+/// A filter over whatever happens to be open looks authoritative and is
+/// not. With connections as roots there are two ways to be incomplete —
+/// a database not expanded, and a connection not opened at all — and the
+/// second is the easier one to forget.
+fn catalog_title(app: &App) -> String {
+    let Some(f) = app.workspace.filter.as_ref() else {
+        return " connections ".to_string();
+    };
+    let shut = app
+        .profiles
+        .iter()
+        .filter(|p| !app.dbs.contains_key(&p.name))
+        .count();
+    let (opened, databases) = app.catalogs.values().fold((0, 0), |(o, d), c| {
+        let dbs = c
+            .nodes
+            .iter()
+            .filter(|n| matches!(n, Node::Database { .. }))
+            .count();
+        let open = c
+            .nodes
+            .iter()
+            .filter(|n| matches!(n, Node::Database { expanded: true, .. }))
+            .count();
+        (o + open, d + dbs)
+    });
+    let mut caveat = String::new();
+    if opened < databases {
+        caveat = format!(" · {opened} of {databases} databases opened");
+    }
+    if shut > 0 {
+        use std::fmt::Write;
+        let _ = write!(caveat, " · {shut} not connected");
+    }
+    format!(" /{}{caveat} ", f.query)
+}
+
 fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Catalog;
-    let active = app.active.clone();
     let theme = app.theme;
-    let cat = app.catalog_mut();
-    let loaded = cat
-        .nodes
-        .iter()
-        .filter(|n| matches!(n, Node::Database { expanded: true, .. }))
-        .count();
-    let databases = cat
-        .nodes
-        .iter()
-        .filter(|n| matches!(n, Node::Database { .. }))
-        .count();
-    let title = match cat.filter.as_ref() {
-        // never claim to have searched what was never fetched: a filter over
-        // whatever happened to be expanded looks authoritative and is not
-        Some(f) if loaded < databases => format!(
-            " /{} · {} of {databases} databases opened ",
-            f.query, loaded
-        ),
-        Some(f) => format!(" /{} ", f.query),
-        None => format!(" catalog · {active} "),
-    };
-    let items: Vec<ListItem> = cat
-        .rows()
-        .map(|(_, n, matched)| match n {
-            // a table name is server-supplied text like any other
-            Node::Database { name, expanded } => ListItem::new(Line::from(highlight(
-                &format!("{} {}", if *expanded { "▾" } else { "▸" }, display(name)),
-                matched,
-                2,
-                theme,
-            ))),
-            Node::Table { name, .. } => ListItem::new(Line::from(highlight(
-                &format!("   {}", display(name)),
-                matched,
-                3,
-                theme,
-            ))),
-        })
-        .collect();
+    let active = app.active.clone();
+    app.rebuild_workspace();
+
+    let title = catalog_title(app);
+
+    let mut items: Vec<ListItem> = Vec::new();
+    for row in app.workspace.rows() {
+        match row.kind {
+            workspace::RowKind::Connection => {
+                let open = app.dbs.contains_key(&row.profile);
+                let live = app.workspace.live(&row.profile, open);
+                let production = app
+                    .profiles
+                    .iter()
+                    .any(|p| p.name == row.profile && p.production);
+                let expanded = app.workspace.is_expanded(&row.profile);
+                let mut spans = vec![
+                    Span::raw(match (open, expanded) {
+                        (true, true) => "▾ ",
+                        (true, false) => "▸ ",
+                        // nothing to expand yet; ⏎ is what opens it
+                        (false, _) => "· ",
+                    }),
+                    Span::styled(
+                        display(&row.profile).into_owned(),
+                        if row.profile == active {
+                            theme.border(true)
+                        } else {
+                            Style::default()
+                        },
+                    ),
+                ];
+                // what this connection may do, on the row, so the pane
+                // never has to be trusted on faith
+                if open {
+                    let access = app
+                        .dbs
+                        .get(&row.profile)
+                        .map_or(Access::ReadOnly, |d| d.access());
+                    spans.push(Span::styled(
+                        match access {
+                            Access::ReadOnly => "  ro",
+                            Access::ReadWrite => "  rw",
+                        },
+                        theme.access(access),
+                    ));
+                } else if live == workspace::Live::Idle {
+                    // closed by the idle sweep: it reopens on use, which
+                    // an unopened one has yet to be asked to do
+                    spans.push(Span::styled("  idle", theme.hint()));
+                }
+                if production {
+                    spans.push(Span::styled("  prod", theme.production_mark()));
+                }
+                items.push(ListItem::new(Line::from(spans)));
+            }
+            workspace::RowKind::Node(i) => {
+                let Some(node) = app.catalogs.get(&row.profile).and_then(|c| c.nodes.get(i)) else {
+                    continue;
+                };
+                items.push(ListItem::new(Line::from(match node {
+                    // a table name is server-supplied text like any other
+                    Node::Database { name, expanded } => highlight(
+                        &format!("  {} {}", if *expanded { "▾" } else { "▸" }, display(name)),
+                        &row.matched,
+                        4,
+                        theme,
+                    ),
+                    Node::Table { name, .. } => {
+                        highlight(&format!("     {}", display(name)), &row.matched, 5, theme)
+                    }
+                })));
+            }
+        }
+    }
+
     f.render_stateful_widget(
         List::new(items)
             .block(
@@ -298,7 +377,7 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
             )
             .highlight_style(theme.selection(focused)),
         area,
-        &mut cat.state,
+        &mut app.workspace.state,
     );
 }
 

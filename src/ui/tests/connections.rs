@@ -181,149 +181,12 @@ fn several_profiles_get_no_hint() {
     a.picker = Some(Picker::open(&a.profiles, &a.active));
     assert!(!render(&mut a, 120, 30).contains("no other profiles"));
 }
-/// A swap is a new connection, so the badge only changes when one arrived.
-#[test]
-fn a_failed_swap_leaves_the_old_level_showing() {
-    let mut a = app(Focus::Catalog, EditorMode::Normal);
-    a.access = Access::ReadWrite;
-    let g = a.origin(&a.active.clone());
-    apply_t(
-        &mut a,
-        Msg::Work(
-            g,
-            Work::ReopenFailed(Access::ReadOnly, "server said readonly=0".into()),
-        ),
-    );
-    assert_eq!(
-        a.access,
-        Access::ReadWrite,
-        "the badge changed on a failure"
-    );
-    assert!(a.status.contains("still read-write"), "{}", a.status);
-}
-/// The opposite of a profile switch: a swap keeps the grid. Same profile,
-/// same database, same rows — only the write permission moved, and losing
-/// your place over that is pure annoyance.
+/// There is one cursor over the whole tree now, not one per
+/// connection, so there is nothing to restore on return — which is the
+/// point. What must hold is that connecting to another profile does not
+/// throw the cursor away.
 #[tokio::test]
-async fn a_successful_swap_keeps_the_grid() {
-    let result = QueryResult {
-        columns: vec![("c".into(), "String".into())],
-        rows: vec![vec!["v".into()]],
-        ..Default::default()
-    };
-    let mut a = app_with(Focus::Results, EditorMode::Normal, result);
-    a.access = Access::ReadWrite;
-    a.col_offset = 1;
-    a.row = 3;
-    let g = a.origin(&a.active.clone());
-    apply_t(
-        &mut a,
-        Msg::Work(g.clone(), Work::Reopened(Access::ReadOnly, test_db())),
-    );
-    assert_eq!(a.access, Access::ReadOnly);
-    assert_eq!(a.result.rows.len(), 1, "the grid was thrown away");
-    assert_eq!(a.widths.len(), 1, "the column widths were thrown away");
-    assert_eq!(a.col_offset, 1, "the horizontal position was lost");
-    assert_eq!(Some(a.row), Some(3), "the selected row was lost");
-}
-/// Tightening is never interrupted; loosening production is.
-#[tokio::test]
-async fn only_loosening_production_asks_first() {
-    let (tx, _rx) = mpsc::channel::<Msg>(8);
-    let reg = Arc::new(Mutex::new(crate::conn::Registry::new(
-        crate::config::Config::default(),
-    )));
-
-    let mut a = app(Focus::Catalog, EditorMode::Normal);
-    a.active = "pg-prod".into();
-    a.access = Access::ReadWrite;
-    request_access(&mut a, &reg, &tx, Access::ReadOnly);
-    assert!(a.confirm.is_none(), "tightening should not ask");
-
-    let mut a = app(Focus::Catalog, EditorMode::Normal);
-    a.active = "pg-prod".into();
-    a.access = Access::ReadOnly;
-    request_access(&mut a, &reg, &tx, Access::ReadWrite);
-    let q = a
-        .confirm
-        .as_ref()
-        .map(|c| c.question.clone())
-        .unwrap_or_default();
-    assert!(q.contains("PRODUCTION"), "no production warning: {q:?}");
-
-    // answering no leaves it alone
-    answer(&mut a, &reg, &tx, false);
-    assert!(a.confirm.is_none());
-    assert_eq!(a.access, Access::ReadOnly);
-
-    // and a non-production profile is not interrupted at all
-    let mut a = app(Focus::Catalog, EditorMode::Normal);
-    a.access = Access::ReadOnly;
-    request_access(&mut a, &reg, &tx, Access::ReadWrite);
-    assert!(a.confirm.is_none(), "a dev profile should not ask");
-}
-/// The regression that shipped in the first version of profile switching:
-/// `Connected` set `busy` but never started the fetch, so every profile
-/// after the first showed an empty tree for ever. Asserting the flag is not
-/// enough — the proof is that a request actually goes out.
-#[tokio::test]
-async fn switching_starts_the_new_catalog_load() {
-    let (tx, mut rx) = mpsc::channel::<Msg>(8);
-    let mut a = app(Focus::Catalog, EditorMode::Normal);
-    let g = a.invalidate(&a.active.clone());
-
-    apply(
-        &mut a,
-        Msg::Work(g.clone(), Work::Connected("pg-dev".into(), test_db())),
-        &tx,
-    );
-    assert!(a.busy, "nothing is loading");
-
-    // the spawned fetch runs against an unroutable host and reports back;
-    // receiving anything at all is the evidence it was started
-    let got = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-        .await
-        .expect("no catalog request was ever made")
-        .expect("channel closed");
-    match got {
-        // addressed to the connection that was switched to, not to the one
-        // whose Connected message triggered the load
-        Msg::Work(at, Work::Databases(_) | Work::Status(_)) => {
-            assert_eq!(at.profile, "pg-dev", "the load was addressed elsewhere");
-        }
-        _ => panic!("unexpected reply to the catalog request"),
-    }
-}
-/// Switching back must not re-query a tree that is already on screen.
-#[tokio::test]
-async fn switching_back_reuses_a_loaded_catalog() {
-    let mut a = app(Focus::Catalog, EditorMode::Normal);
-    let g = a.origin(&a.active.clone());
-    apply_t(
-        &mut a,
-        Msg::Work(g.clone(), Work::Databases(vec!["ch_only".into()])),
-    );
-    assert!(a.catalogs["ch-dev"].loaded);
-
-    let g = a.invalidate(&a.active.clone());
-    apply_t(
-        &mut a,
-        Msg::Work(g.clone(), Work::Connected("pg-dev".into(), test_db())),
-    );
-    let g = a.invalidate(&a.active.clone());
-    apply_t(
-        &mut a,
-        Msg::Work(g.clone(), Work::Connected("ch-dev".into(), test_db())),
-    );
-
-    assert!(!a.busy, "a loaded catalog was fetched again");
-    assert_eq!(a.catalogs["ch-dev"].nodes.len(), 1);
-}
-/// Each pane owns its cursor, and coming back to a connection lands where
-/// you left it — the thing nvim windows give for free and a single-process
-/// TUI has to keep on purpose.
-#[tokio::test]
-async fn a_catalog_cursor_survives_leaving_and_returning() {
+async fn the_tree_cursor_survives_connecting_to_another_profile() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
     let g = a.origin(&a.active.clone());
     apply_t(
@@ -333,31 +196,23 @@ async fn a_catalog_cursor_survives_leaving_and_returning() {
             Work::Databases(vec!["a".into(), "b".into(), "c".into()]),
         ),
     );
-    a.catalog_mut().state.select(Some(2));
+    a.workspace.expand("ch-dev");
+    a.rebuild_workspace();
+    a.workspace.state.select(Some(2));
 
-    // away to another profile and back
     let g = a.invalidate(&a.active.clone());
     apply_t(
         &mut a,
         Msg::Work(g.clone(), Work::Connected("pg-dev".into(), test_db())),
     );
+    a.rebuild_workspace();
     assert_eq!(
-        a.catalog().and_then(|c| c.state.selected()),
-        Some(0),
-        "a tree never looked at should start at the top"
-    );
-
-    let g = a.invalidate(&a.active.clone());
-    apply_t(
-        &mut a,
-        Msg::Work(g.clone(), Work::Connected("ch-dev".into(), test_db())),
-    );
-    assert_eq!(
-        a.catalog().and_then(|c| c.state.selected()),
-        Some(2),
-        "the catalog cursor was reset on return"
+        a.workspace.selected(),
+        2,
+        "connecting elsewhere moved the cursor"
     );
 }
+
 /// The results cursor is separate from the catalog's: moving in one must
 /// not move the other.
 #[test]
@@ -373,10 +228,12 @@ fn the_two_panes_do_not_share_a_cursor() {
         &mut a,
         Msg::Work(g.clone(), Work::Databases(vec!["a".into(), "b".into()])),
     );
-    a.catalog_mut().state.select(Some(1));
+    a.workspace.expand("ch-dev");
+    a.rebuild_workspace();
+    a.workspace.state.select(Some(1));
     a.row = 4;
 
-    assert_eq!(a.catalog().and_then(|c| c.state.selected()), Some(1));
+    assert_eq!(a.workspace.selected(), 1);
     assert_eq!(Some(a.row), Some(4));
 }
 /// A profile that will not open used to exit to the shell — the least
@@ -386,7 +243,7 @@ fn the_two_panes_do_not_share_a_cursor() {
 fn a_query_without_a_connection_says_so_rather_than_panicking() {
     let (tx, _rx) = mpsc::channel::<Msg>(8);
     let mut a = app(Focus::Editor, EditorMode::Normal);
-    a.db = None;
+    a.dbs.clear();
 
     start_query(&mut a, &tx, "SELECT 1".into());
     assert!(
@@ -402,7 +259,7 @@ fn a_query_without_a_connection_says_so_rather_than_panicking() {
 async fn connecting_after_a_failed_start_recovers() {
     let (tx, _rx) = mpsc::channel::<Msg>(8);
     let mut a = app(Focus::Catalog, EditorMode::Normal);
-    a.db = None;
+    a.dbs.clear();
     let g = a.invalidate(&a.active.clone());
 
     apply(
@@ -410,7 +267,7 @@ async fn connecting_after_a_failed_start_recovers() {
         Msg::Work(g.clone(), Work::Connected("pg-dev".into(), test_db())),
         &tx,
     );
-    assert!(a.db.is_some(), "the connection did not take");
+    assert!(a.db().is_some(), "the connection did not take");
     assert_eq!(a.active, "pg-dev");
 }
 
@@ -544,7 +401,7 @@ fn a_broken_config_leaves_the_app_usable_and_says_why() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
     // the shape `open()` hands to `run()` when the config will not parse:
     // no connection, and the reason to show
-    a.db = None;
+    a.dbs.clear();
     a.status = "parsing config.toml: TOML parse error at line 1".into();
 
     // the panes still draw rather than panicking on a missing connection

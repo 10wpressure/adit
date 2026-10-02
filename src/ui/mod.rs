@@ -91,6 +91,15 @@ fn verbose(a: Access) -> &'static str {
 struct App {
     /// one per profile; there is no shared cache to leak between connections
     catalogs: HashMap<String, Catalog>,
+    /// the cursor and the filter, over every connection at once. The
+    /// cursor is deliberately *not* `active`: moving it must not carry
+    /// the query buffer to another database.
+    workspace: workspace::Workspace,
+    /// every open connection, not only the one the editor runs against,
+    /// so an action on a row in another connection's subtree acts on
+    /// that connection rather than on this one.
+    dbs: HashMap<String, Arc<Db>>,
+    /// which connection the editor runs against
     active: String,
     /// snapshotted once: drawing a frame must never wait on the registry lock
     profiles: Vec<ProfileRow>,
@@ -98,10 +107,6 @@ struct App {
     previous: Option<String>,
     /// per connection, because two can be loading at once
     epochs: HashMap<String, Generation>,
-    /// `None` until something opens. A profile that will not connect — the
-    /// tunnel is down, the password command failed — used to exit to the
-    /// shell, which is the least useful moment to be thrown out of the app.
-    db: Option<Arc<Db>>,
     /// what this connection may do; shown so the pane never has to be
     /// trusted on faith
     access: Access,
@@ -182,21 +187,26 @@ pub(crate) enum Pending {
 }
 
 impl App {
-    fn sql(&self) -> String {
-        self.editor.lines.flatten(&Some('\n')).into_iter().collect()
+    /// The connection the editor runs against, if it is open.
+    fn db(&self) -> Option<Arc<Db>> {
+        self.dbs.get(&self.active).cloned()
     }
 
+    /// The active connection's tree, if it has one yet.
     fn catalog(&self) -> Option<&Catalog> {
         self.catalogs.get(&self.active)
     }
 
-    fn catalog_mut(&mut self) -> &mut Catalog {
-        self.catalogs.entry(self.active.clone()).or_default()
+    fn sql(&self) -> String {
+        self.editor.lines.flatten(&Some('\n')).into_iter().collect()
     }
 
-    /// The tree belonging to a named connection, which is not necessarily
-    /// the one on screen — a reply can arrive for a connection the user has
-    /// navigated away from and still belongs in its own tree.
+    /// Recompute the drawn tree. Cheap, and done every frame and before
+    /// every key, so the list and the catalogs behind it cannot drift.
+    fn rebuild_workspace(&mut self) {
+        self.workspace.rebuild(&self.profiles, &self.catalogs);
+    }
+
     /// Park the active connection's query and bring out `to`'s.
     ///
     /// A connection never visited inherits whatever is on screen, so the
@@ -218,6 +228,9 @@ impl App {
         self.autofilled = autofilled;
     }
 
+    /// The tree belonging to a named connection, which is not necessarily
+    /// the one the editor is on — a reply can arrive for a connection the
+    /// cursor has moved away from and still belongs in its own tree.
     fn catalog_of(&mut self, profile: &str) -> &mut Catalog {
         self.catalogs.entry(profile.to_owned()).or_default()
     }
@@ -260,6 +273,19 @@ impl App {
     }
 }
 
+/// What the first frame shows: the connection that opened, expanded,
+/// and the way out when none did.
+fn start_showing(app: &mut App, failed: bool) {
+    if app.db().is_some() {
+        app.workspace.expand(&app.active);
+        app.workspace.opened(&app.active);
+    }
+    app.rebuild_workspace();
+    if failed {
+        app.picker = Some(Picker::open(&app.profiles, &app.active));
+    }
+}
+
 pub async fn run(
     reg: Registry,
     active: &str,
@@ -278,6 +304,12 @@ pub async fn run(
 
     let mut app = App {
         catalogs: HashMap::new(),
+        workspace: workspace::Workspace::default(),
+        dbs: db
+            .clone()
+            .map(|d| (active.to_owned(), d))
+            .into_iter()
+            .collect(),
         active: active.to_owned(),
         profiles,
         previous: None,
@@ -285,7 +317,6 @@ pub async fn run(
         access: db.as_ref().map_or(Access::ReadOnly, |d| d.access()),
         theme: theme::Palette::default(),
         langmap,
-        db,
         editor: EditorState::new(Lines::from("SELECT 1")),
         parked: HashMap::new(),
         autofilled: true,
@@ -312,12 +343,8 @@ pub async fn run(
         leader: false,
         quit: false,
     };
-    app.catalog_mut().state.select(Some(0));
-    // nothing opened, so offer the way out rather than an empty screen
-    if opening_failed.is_some() {
-        app.picker = Some(Picker::open(&app.profiles, &app.active));
-    }
-    if let Some(db) = app.db.clone() {
+    start_showing(&mut app, opening_failed.is_some());
+    if let Some(db) = app.db() {
         spawn_databases(&db, &tx, app.origin(&app.active));
     }
 
@@ -369,7 +396,7 @@ pub async fn run(
         crate::timing("first frame", at);
     }
 
-    if let Some(db) = app.db.clone() {
+    if let Some(db) = app.db() {
         cancel_in_flight(&db, app.running.take()).await;
     }
     reg.lock().await.close_all().await;
@@ -462,18 +489,15 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             app.swap_buffer(&name);
             app.previous = Some(std::mem::replace(&mut app.active, name));
             app.access = db.access();
-            app.db = Some(db);
+            app.dbs.insert(app.active.clone(), db);
             // the grid belongs to the connection that produced it
             app.result = QueryResult::default();
             app.result_epoch += 1;
             app.widths.clear();
             app.col_offset = 0;
             app.status = format!("switched to {} · {}", app.active, verbose(app.access));
-            // only a tree that has never been looked at starts at the top;
-            // coming back to a connection should land where you left it
-            if app.catalog_mut().state.selected().is_none() {
-                app.catalog_mut().state.select(Some(0));
-            }
+            app.workspace.expand(&app.active);
+            app.workspace.opened(&app.active);
             load_catalog_if_needed(app, tx);
         }
         Work::SwitchFailed(name, why) => {
@@ -484,7 +508,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             app.busy = false;
             app.running = None;
             app.access = access;
-            app.db = Some(db);
+            app.dbs.insert(app.active.clone(), db);
             // the grid is deliberately left alone. A profile switch clears it
             // because the rows came from another server; a swap is the same
             // profile, the same database and the same rows, with only the
@@ -513,7 +537,7 @@ fn load_catalog_if_needed(app: &mut App, tx: &mpsc::Sender<Msg>) {
     if app.catalog().is_some_and(|c| c.loaded) {
         return;
     }
-    let Some(db) = app.db.clone() else { return };
+    let Some(db) = app.db() else { return };
     app.busy = true;
     app.status = format!("{} · loading catalog…", app.active);
     spawn_databases(&db, tx, app.origin(&app.active));
@@ -746,7 +770,7 @@ fn open_menu(app: &mut App, tx: &mpsc::Sender<Msg>) {
         return;
     }
     let mut menu = complete::Menu::new(ranked, ctx.prefix, ctx.replace_from);
-    if let Some(db) = app.db.clone() {
+    if let Some(db) = app.db() {
         let origin = app.origin(&app.active);
         for (database, table) in missing {
             menu.pending.push(complete::Qualified {
@@ -910,7 +934,7 @@ fn spawn_query(
 }
 
 fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
-    let Some(db) = app.db.clone() else {
+    let Some(db) = app.db() else {
         app.status = "not connected · ^P to pick a profile".into();
         return;
     };
@@ -935,7 +959,7 @@ fn request_switch(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<M
         return;
     }
 
-    if let (Some(running), Some(db)) = (app.running.take(), app.db.clone()) {
+    if let (Some(running), Some(db)) = (app.running.take(), app.db()) {
         tokio::spawn(async move { cancel_in_flight(&db, Some(running)).await });
     }
 
@@ -1063,7 +1087,7 @@ fn create_config(
 }
 
 fn reopen(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, access: Access) {
-    if let (Some(running), Some(db)) = (app.running.take(), app.db.clone()) {
+    if let (Some(running), Some(db)) = (app.running.take(), app.db()) {
         tokio::spawn(async move { cancel_in_flight(&db, Some(running)).await });
     }
     // the same connection at a different access level is a new connection

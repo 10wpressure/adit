@@ -20,24 +20,31 @@ fn the_filter_narrows_the_tree_and_the_cursor_follows() {
             ]),
         ),
     );
-    assert_eq!(a.catalog_mut().visible_len(), 3);
+    a.workspace.expand("ch-dev");
+    a.rebuild_workspace();
+    // two connection rows — the other profile is listed too — plus
+    // ch-dev's three databases
+    assert_eq!(a.workspace.len(), 5);
 
     press_catalog(&mut a, "/ue");
-    assert_eq!(
-        a.catalog_mut().visible_len(),
-        1,
-        "ue should find user_events"
-    );
-    // the cursor indexes the filtered view; the node it points at is the
-    // one in the tree, not the first row of it
-    let picked = a.catalog_mut().selected_node().expect("a match");
-    match &a.catalog_mut().nodes[picked] {
+    // the match, plus the connection it hangs from
+    assert_eq!(a.workspace.len(), 2, "ue should find user_events");
+    let row = a
+        .workspace
+        .rows()
+        .iter()
+        .find(|r| matches!(r.kind, crate::ui::workspace::RowKind::Node(_)))
+        .expect("a match");
+    let crate::ui::workspace::RowKind::Node(i) = row.kind else {
+        unreachable!()
+    };
+    match &a.catalogs[&row.profile].nodes[i] {
         catalog::Node::Database { name, .. } => assert_eq!(name, "user_events"),
         catalog::Node::Table { .. } => panic!("expected a database"),
     }
 
     press_catalog(&mut a, "\u{1b}");
-    assert_eq!(a.catalog_mut().visible_len(), 3, "esc should clear it");
+    assert_eq!(a.workspace.len(), 5, "esc should clear it");
 }
 /// A filter over only the databases that happen to be expanded looks
 /// authoritative and is not, so the title says how many were opened.
@@ -49,6 +56,7 @@ fn the_filter_says_what_it_could_not_search() {
         &mut a,
         Msg::Work(g, Work::Databases(vec!["a".into(), "b".into(), "c".into()])),
     );
+    a.workspace.expand("ch-dev");
     press_catalog(&mut a, "/x");
     let out = render(&mut a, 90, 20);
     assert!(
@@ -71,7 +79,7 @@ fn filter_text_does_not_reload_or_quit() {
     assert!(!keys::quits(&a, &key('q', false)));
     press_catalog(&mut a, "e");
     assert_eq!(
-        a.catalog_mut().filter.as_ref().map(|f| f.query.clone()),
+        a.workspace.filter.as_ref().map(|f| f.query.clone()),
         Some("re".to_string()),
         "a plain key was eaten by a binding instead of the filter"
     );

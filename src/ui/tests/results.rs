@@ -233,9 +233,14 @@ async fn structure_on_a_table_does_not_touch_the_running_query() {
         &mut a,
         Msg::Work(g, Work::Tables("adit_dev".into(), vec!["users".into()])),
     );
-    // open the database so its tables are on screen, then move onto one
-    press(&mut a, "\r");
-    press(&mut a, "j");
+    // connection row, then its database, then its table: the tree has a
+    // root per connection now
+    a.workspace.expand("ch-dev");
+    a.rebuild_workspace();
+    a.workspace.state.select(Some(1));
+    press(&mut a, "\r"); // expand adit_dev
+    a.rebuild_workspace();
+    a.workspace.state.select(Some(2)); // users
 
     let token = tokio_util::sync::CancellationToken::new();
     a.running = Some(("q1".into(), token.clone()));

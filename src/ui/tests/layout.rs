@@ -76,13 +76,14 @@ fn the_filter_keeps_what_was_typed() {
         &mut a,
         Msg::Work(g, Work::Databases(vec!["события".into(), "orders".into()])),
     );
+    a.workspace.expand("ch-dev");
     press(&mut a, "/соб");
     assert_eq!(
-        a.catalog_mut().filter.as_ref().map(|f| f.query.as_str()),
+        a.workspace.filter.as_ref().map(|f| f.query.as_str()),
         Some("соб"),
         "the filter must take the letters, not commands"
     );
-    assert_eq!(a.catalog_mut().visible_len(), 1);
+    assert_eq!(a.workspace.len(), 2, "the match plus its connection");
 }
 
 /// A layout with no table used to be indistinguishable from a broken

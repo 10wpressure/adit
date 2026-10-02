@@ -64,10 +64,7 @@ fn is_text(app: &App) -> bool {
     }
     match app.focus {
         Focus::Editor => matches!(app.editor.mode, EditorMode::Insert | EditorMode::Search),
-        Focus::Catalog => app
-            .catalogs
-            .get(&app.active)
-            .is_some_and(|c| c.filter.is_some()),
+        Focus::Catalog => app.workspace.filter.is_some(),
         Focus::Results => false,
     }
 }
@@ -116,11 +113,7 @@ pub fn quits(app: &App, k: &KeyEvent) -> bool {
     // Normal. edtui binds nothing to `q`, so in Normal it is free, and the
     // editor being the one pane you cannot leave with `q` is a surprise.
     let typing = app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal;
-    let filtering = app.focus == Focus::Catalog
-        && app
-            .catalogs
-            .get(&app.active)
-            .is_some_and(|c| c.filter.is_some());
+    let filtering = app.focus == Focus::Catalog && app.workspace.filter.is_some();
     app.picker.is_none()
         && app.confirm.is_none()
         && !typing
@@ -178,7 +171,7 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
     // Space opens the leader, but only where it is not a character being
     // typed: not in insert mode, and not into an open filter
     let space_is_text = (app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal)
-        || (app.focus == Focus::Catalog && app.catalog_mut().filter.is_some());
+        || (app.focus == Focus::Catalog && app.workspace.filter.is_some());
     if k.code == KeyCode::Char(' ') && !ctrl && !space_is_text {
         app.leader = true;
         app.status = crate::ui::leader::menu();
@@ -187,10 +180,9 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
 
     // an open filter takes esc before the query-cancel does, or the only
     // way out of it is to backspace the query away
-    if k.code == KeyCode::Esc && app.focus == Focus::Catalog && app.catalog_mut().filter.is_some() {
-        let cat = app.catalog_mut();
-        cat.filter = None;
-        cat.refilter();
+    if k.code == KeyCode::Esc && app.focus == Focus::Catalog && app.workspace.filter.is_some() {
+        app.workspace.filter = None;
+        app.rebuild_workspace();
         return;
     }
 
@@ -212,7 +204,7 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
             app.events.on_key_event(k, &mut app.editor);
             after_typing(app, tx);
         }
-        Focus::Catalog => catalog_key(app, k, tx),
+        Focus::Catalog => catalog_key(app, k, reg, tx),
         Focus::Results => match k.code {
             // y and Y where vim puts them; the editor keeps its own, since
             // edtui owns yank in that pane
@@ -411,50 +403,64 @@ fn complete_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) -> bool {
 /// one more thing to keep in step for no gain. The query buffer is left
 /// alone, so `^E` still re-runs whatever was written there.
 fn structure(app: &mut App, tx: &mpsc::Sender<Msg>) {
-    let Some(idx) = app.catalog_mut().selected_node() else {
-        app.status = "nothing matches".into();
+    let Some((profile, Some(idx))) = cursor(app) else {
+        app.status = "structure is for a table; ⏎ opens a connection".into();
         return;
     };
-    let node = app.catalog_mut().nodes.get(idx).cloned();
+    let node = app
+        .catalogs
+        .get(&profile)
+        .and_then(|c| c.nodes.get(idx))
+        .cloned();
     let Some(Node::Table { database, name }) = node else {
         app.status = "structure is for a table; ⏎ opens a database".into();
         return;
     };
-    let Some(db) = app.db.clone() else {
-        app.status = "not connected · ␣p to pick a profile".into();
+    // that row's connection, not the editor's: reading a table's shape
+    // must not move the query buffer to another database
+    let Some(db) = app.dbs.get(&profile).cloned() else {
+        app.status = format!("{profile} is not open");
         return;
     };
     app.busy = true;
     app.status = format!("structure of {database}.{name}");
-    spawn_structure(&db, tx, database, name, app.origin(&app.active));
+    let origin = app.origin(&profile);
+    spawn_structure(&db, tx, database, name, origin);
 }
 
-fn catalog_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) {
+fn cursor(app: &App) -> Option<(String, Option<usize>)> {
+    let row = app.workspace.row()?;
+    Some(match row.kind {
+        crate::ui::workspace::RowKind::Connection => (row.profile.clone(), None),
+        crate::ui::workspace::RowKind::Node(i) => (row.profile.clone(), Some(i)),
+    })
+}
+
+fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
+    app.rebuild_workspace();
+
     // while the filter is open it takes the printable keys; movement and
     // opening still work, because a filter you have to close to use is a
     // filter you stop using
-    if app.catalog_mut().filter.is_some() {
+    if app.workspace.filter.is_some() {
         match k.code {
             KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
-                let cat = app.catalog_mut();
-                if let Some(f) = cat.filter.as_mut() {
+                if let Some(f) = app.workspace.filter.as_mut() {
                     f.push(c);
                 }
-                cat.refilter();
+                app.rebuild_workspace();
                 return;
             }
             KeyCode::Backspace => {
-                let cat = app.catalog_mut();
-                if let Some(f) = cat.filter.as_mut() {
+                if let Some(f) = app.workspace.filter.as_mut() {
                     f.pop();
                 }
-                cat.refilter();
+                app.rebuild_workspace();
                 return;
             }
             KeyCode::Esc => {
-                let cat = app.catalog_mut();
-                cat.filter = None;
-                cat.refilter();
+                app.workspace.filter = None;
+                app.rebuild_workspace();
                 return;
             }
             _ => {}
@@ -463,24 +469,25 @@ fn catalog_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) {
 
     match k.code {
         KeyCode::Char('/') => {
-            app.catalog_mut().filter = Some(crate::ui::filter::Filter::default());
-            app.catalog_mut().state.select(Some(0));
+            app.workspace.filter = Some(crate::ui::filter::Filter::default());
+            app.workspace.state.select(Some(0));
             app.status = "filter: type to narrow, esc to clear".into();
         }
-        KeyCode::Char('j') | KeyCode::Down => app.catalog_mut().state.select_next(),
-        KeyCode::Char('k') | KeyCode::Up => app.catalog_mut().state.select_previous(),
-        KeyCode::Char('g') => app.catalog_mut().state.select_first(),
-        KeyCode::Char('G') => app.catalog_mut().state.select_last(),
-        // the qualified name, which is what you want in a query elsewhere
+        KeyCode::Char('j') | KeyCode::Down => app.workspace.state.select_next(),
+        KeyCode::Char('k') | KeyCode::Up => app.workspace.state.select_previous(),
+        KeyCode::Char('g') => app.workspace.state.select_first(),
+        KeyCode::Char('G') => app.workspace.state.select_last(),
+        // the qualified name, which is what you want in a query elsewhere.
+        // Quoted by *that row's* engine, since backticks and double
+        // quotes are not interchangeable.
         KeyCode::Char('y') => {
-            let node = app
-                .catalog_mut()
-                .selected_node()
-                .and_then(|i| app.catalog_mut().nodes.get(i).cloned());
-            let name = app.db.clone().and_then(|db| match node {
-                Some(Node::Database { name, .. }) => Some(db.quote(&[&name])),
-                Some(Node::Table { database, name }) => Some(db.quote(&[&database, &name])),
-                None => None,
+            let name = cursor(app).and_then(|(profile, idx)| {
+                let db = app.dbs.get(&profile)?;
+                match idx.and_then(|i| app.catalogs.get(&profile)?.nodes.get(i)) {
+                    Some(Node::Database { name, .. }) => Some(db.quote(&[name])),
+                    Some(Node::Table { database, name }) => Some(db.quote(&[database, name])),
+                    None => Some(profile.clone()),
+                }
             });
             match name {
                 Some(n) => copy_to_clipboard(app, "name", &n),
@@ -488,50 +495,99 @@ fn catalog_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) {
             }
         }
         KeyCode::Char('s') => structure(app, tx),
-        KeyCode::Char('r') => {
-            // an explicit refetch, for a catalog that changed under us
-            app.catalog_mut().loaded = false;
-            app.busy = true;
-            app.status = "reloading catalog…".into();
-            if let Some(db) = app.db.clone() {
-                spawn_databases(&db, tx, app.origin(&app.active));
-            }
-        }
-        KeyCode::Enter | KeyCode::Char('o') => {
-            let Some(idx) = app.catalog_mut().selected_node() else {
-                app.status = "nothing matches".into();
-                return;
-            };
-            let node = app.catalog_mut().nodes.get(idx).cloned();
-            match node {
-                Some(Node::Database {
-                    name,
-                    expanded: true,
-                }) => app.catalog_mut().collapse_at(idx, &name),
-                Some(Node::Database {
-                    name,
-                    expanded: false,
-                }) => {
-                    // already fetched once: expand without a round trip
-                    let cached = app.catalog_mut().tables.get(&name).cloned();
-                    if let Some(tables) = cached {
-                        app.catalog_mut().expand_at(idx, &name, &tables);
-                    } else {
-                        app.busy = true;
-                        app.status = format!("loading {name}…");
-                        if let Some(db) = app.db.clone() {
-                            spawn_tables(&db, tx, name, app.origin(&app.active));
-                        }
-                    }
-                }
-                Some(Node::Table { database, name }) => {
-                    let Some(db) = app.db.clone() else { return };
-                    let quoted = db.quote(&[&database, &name]);
-                    open_table(app, tx, &quoted);
-                }
-                None => {}
-            }
-        }
+        KeyCode::Char('r') => reload(app, tx),
+        KeyCode::Enter | KeyCode::Char('o') => open_row(app, reg, tx),
         _ => {}
     }
+}
+
+/// Refetch the catalog of the connection under the cursor.
+fn reload(app: &mut App, tx: &mpsc::Sender<Msg>) {
+    let Some((profile, _)) = cursor(app) else {
+        app.status = "nothing selected".into();
+        return;
+    };
+    let Some(db) = app.dbs.get(&profile).cloned() else {
+        app.status = format!("{profile} is not open");
+        return;
+    };
+    let cat = app.catalog_of(&profile);
+    cat.loaded = false;
+    cat.tables.clear();
+    cat.columns.clear();
+    cat.requested.clear();
+    app.busy = true;
+    app.status = format!("reloading {profile}…");
+    let origin = app.origin(&profile);
+    spawn_databases(&db, tx, origin);
+}
+
+/// `⏎`: open a connection, expand a database, or load a table.
+///
+/// On a closed connection this connects — the tree *is* the interface,
+/// and connecting is a side effect of opening a node exactly as
+/// expanding a database is.
+fn open_row(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
+    let Some((profile, idx)) = cursor(app) else {
+        app.status = "nothing matches".into();
+        return;
+    };
+
+    let Some(idx) = idx else {
+        // a connection row
+        if app.dbs.contains_key(&profile) {
+            if app.workspace.is_expanded(&profile) {
+                app.workspace.collapse(&profile);
+            } else {
+                app.workspace.expand(&profile);
+            }
+        } else {
+            app.workspace.expand(&profile);
+            request_switch(app, reg, tx, profile);
+        }
+        return;
+    };
+
+    let node = app
+        .catalogs
+        .get(&profile)
+        .and_then(|c| c.nodes.get(idx))
+        .cloned();
+    match node {
+        Some(Node::Database {
+            name,
+            expanded: true,
+        }) => app.catalog_of(&profile).collapse_at(idx, &name),
+        Some(Node::Database {
+            name,
+            expanded: false,
+        }) => {
+            let cached = app.catalog_of(&profile).tables.get(&name).cloned();
+            if let Some(tables) = cached {
+                app.catalog_of(&profile).expand_at(idx, &name, &tables);
+            } else if let Some(db) = app.dbs.get(&profile).cloned() {
+                app.busy = true;
+                app.status = format!("loading {name}…");
+                let origin = app.origin(&profile);
+                spawn_tables(&db, tx, name, origin);
+            }
+        }
+        Some(Node::Table { database, name }) => {
+            // opening a table is a deliberate act, so this is one of the
+            // two places `active` may move — and moving it carries the
+            // query buffer, which is why the cursor alone never does.
+            let Some(db) = app.dbs.get(&profile).cloned() else {
+                app.status = format!("{profile} is not open");
+                return;
+            };
+            if profile != app.active {
+                app.swap_buffer(&profile);
+                app.active = profile;
+            }
+            let quoted = db.quote(&[&database, &name]);
+            open_table(app, tx, &quoted);
+        }
+        None => {}
+    }
+    app.rebuild_workspace();
 }
