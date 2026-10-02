@@ -233,14 +233,23 @@ async fn structure_on_a_table_does_not_touch_the_running_query() {
         &mut a,
         Msg::Work(g, Work::Tables("adit_dev".into(), vec!["users".into()])),
     );
-    // connection row, then its database, then its table: the tree has a
-    // root per connection now
+    // put the cursor on the table rather than counting rows: the tables
+    // reply expands its database on arrival, so the row numbers depend
+    // on something this test is not about
     a.workspace.expand("ch-dev");
     a.rebuild_workspace();
-    a.workspace.state.select(Some(1));
-    press(&mut a, "\r"); // expand adit_dev
-    a.rebuild_workspace();
-    a.workspace.state.select(Some(2)); // users
+    let at = a
+        .workspace
+        .rows()
+        .iter()
+        .position(|r| match r.kind {
+            crate::ui::workspace::RowKind::Node(i) => {
+                matches!(a.catalogs[&r.profile].nodes[i], catalog::Node::Table { .. })
+            }
+            crate::ui::workspace::RowKind::Connection => false,
+        })
+        .expect("a table row");
+    a.workspace.state.select(Some(at));
 
     let token = tokio_util::sync::CancellationToken::new();
     a.running = Some(("q1".into(), token.clone()));

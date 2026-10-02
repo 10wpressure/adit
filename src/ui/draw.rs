@@ -575,7 +575,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
 
     let hints = match app.focus {
         Focus::Catalog => {
-            "j/k move  ⏎ open  d close  s structure  / filter  y copy  ␣ menu  q quit"
+            "j/k move  ⏎/o open  x close  s structure  / filter  y copy  ␣ menu  q quit"
         }
         Focus::Editor => match app.editor.mode {
             EditorMode::Insert => "esc normal  ⇥/⏎ accept completion  ^E run",

@@ -150,3 +150,34 @@ fn tab_in_the_editor_stays_in_the_editor() {
     press_keys(&mut a, &[KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)]);
     assert_eq!(a.focus, Focus::Editor);
 }
+
+/// The arrows mean what hjkl mean. Nothing is gained by insisting on
+/// the vim spelling for a direction.
+#[test]
+fn the_leader_takes_arrows_as_well_as_hjkl() {
+    let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+    for (arrow, letter) in [
+        (KeyCode::Right, 'l'),
+        (KeyCode::Down, 'j'),
+        (KeyCode::Left, 'h'),
+        (KeyCode::Up, 'k'),
+    ] {
+        let mut by_arrow = app(Focus::Catalog, EditorMode::Normal);
+        press_keys(
+            &mut by_arrow,
+            &[space, KeyEvent::new(arrow, KeyModifiers::NONE)],
+        );
+        let mut by_letter = app(Focus::Catalog, EditorMode::Normal);
+        press_keys(
+            &mut by_letter,
+            &[
+                space,
+                KeyEvent::new(KeyCode::Char(letter), KeyModifiers::NONE),
+            ],
+        );
+        assert_eq!(
+            by_arrow.focus, by_letter.focus,
+            "{arrow:?} and {letter} should agree"
+        );
+    }
+}

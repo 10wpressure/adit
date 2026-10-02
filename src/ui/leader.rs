@@ -72,7 +72,7 @@ pub fn lookup(c: char) -> Option<Cmd> {
 /// which is what `the_menu_fits_a_narrow_terminal` is for; it caught this
 /// going over the moment `y` was added.
 const MENU: &[(&str, &str)] = &[
-    ("hjkl/⇥", "pane"),
+    ("hjkl/↔/⇥", "pane"),
     ("p", "profiles"),
     ("r", "ro/rw"),
     ("b", "back"),

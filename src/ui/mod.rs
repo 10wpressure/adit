@@ -180,6 +180,8 @@ pub(crate) struct Confirm {
 pub(crate) enum Pending {
     /// reopen the connection at this access level
     Reopen(Access),
+    /// let go of this connection, cancelling the query it is running
+    Disconnect(String),
     /// write the reference config at this path, where there is none.
     /// The path is carried rather than recomputed so the question and
     /// the action cannot disagree about which file they mean.
@@ -871,17 +873,33 @@ fn swept(app: &mut App, names: &[String]) {
 ///
 /// Deliberately not a toggle with `⏎`: the same key doing a harmless
 /// thing and a destructive one depending on invisible state is how you
-/// kill a running query by reflex. `d` is its own key, and it cancels
-/// server-side first — disconnecting is not cancelling, and a server
-/// keeps executing for a client that merely hung up.
-fn disconnect(app: &mut App, reg: &Arc<Mutex<Registry>>, profile: String) {
+/// kill a running query by reflex.
+///
+/// Closing is cheap and reversible — `⏎` opens it again — so it asks
+/// only in the one case that is not: when it would cancel a query this
+/// connection is running. Friction belongs on the irreversible part,
+/// not on the key.
+fn disconnect(app: &mut App, reg: &Arc<Mutex<Registry>>, _tx: &mpsc::Sender<Msg>, profile: String) {
     if !app.dbs.contains_key(&profile) {
         app.status = format!("{profile} is not open");
         return;
     }
-    // Only the active connection can have a user query in flight, so only
-    // it has anything to cancel. Taking `running` unconditionally would
-    // discard another connection's handle and leave its query orphaned.
+    // only the active connection can have a user query in flight
+    if profile == app.active && app.running.is_some() {
+        app.confirm = Some(Confirm {
+            question: format!("{profile} is running a query — close it anyway?  y / n"),
+            action: Pending::Disconnect(profile),
+        });
+        return;
+    }
+    close_now(app, reg, profile);
+}
+
+/// The close itself, once there is nothing left to ask about.
+fn close_now(app: &mut App, reg: &Arc<Mutex<Registry>>, profile: String) {
+    // Taking `running` unconditionally would discard the *active*
+    // connection's handle when closing some other connection, orphaning
+    // its query server-side.
     let running = (profile == app.active)
         .then(|| app.running.take())
         .flatten();
@@ -889,13 +907,15 @@ fn disconnect(app: &mut App, reg: &Arc<Mutex<Registry>>, profile: String) {
 
     app.catalogs.remove(&profile);
     app.workspace.collapse(&profile);
-    app.workspace.opened(&profile); // not idle — deliberately closed
+    app.workspace.opened(&profile); // deliberately closed, not swept
     app.invalidate(&profile);
     app.busy = app.running.is_some();
-    app.status = format!("disconnected {profile}");
+    app.status = format!("closed {profile} · ⏎ to open it again");
 
     let reg = reg.clone();
     tokio::spawn(async move {
+        // disconnecting is not cancelling: a server keeps executing for
+        // a client that merely hung up
         if let (Some(db), Some(running)) = (db, running) {
             cancel_in_flight(&db, Some(running)).await;
         }
@@ -1000,7 +1020,11 @@ fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
 /// away from is the abandoned-query problem again.
 fn request_switch(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, name: String) {
     app.picker = None;
-    if name == app.active {
+    // "Already on it" is only true while it is actually open. After `x`
+    // the active connection is a name with nothing behind it, and ⏎ on
+    // its row has to reconnect rather than congratulate you on being
+    // there already.
+    if name == app.active && app.dbs.contains_key(&name) {
         app.status = format!("already on {name}");
         return;
     }
@@ -1066,6 +1090,10 @@ fn answer(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, yes
     let Some(c) = app.confirm.take() else { return };
     match (yes, c.action) {
         (true, Pending::Reopen(access)) => reopen(app, reg, tx, access),
+        (true, Pending::Disconnect(profile)) => close_now(app, reg, profile),
+        (false, Pending::Disconnect(profile)) => {
+            app.status = format!("left {profile} alone");
+        }
         (true, Pending::CreateConfig(path)) => create_config(app, reg, tx, path),
         (false, Pending::Reopen(_)) => app.status = format!("left {}", verbose(app.access)),
         (false, Pending::CreateConfig(_)) => app.status = "left it alone".into(),

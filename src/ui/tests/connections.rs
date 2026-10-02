@@ -421,19 +421,19 @@ fn a_broken_config_leaves_the_app_usable_and_says_why() {
     );
 }
 
-/// `d` lets go of one connection. The reason it is its own key and not a
+/// `x` lets go of one connection. The reason it is its own key and not a
 /// toggle on `⏎`: the same key doing a harmless thing and a destructive
 /// one depending on invisible state is how a running query gets killed
-/// by reflex.
+/// by reflex. `x` rather than `d`, which in vim means delete.
 #[tokio::test]
-async fn d_disconnects_the_connection_under_the_cursor() {
+async fn x_closes_the_connection_under_the_cursor() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
     a.rebuild_workspace();
     assert!(a.dbs.contains_key("ch-dev"));
 
-    press(&mut a, "d");
+    press(&mut a, "x");
     assert!(!a.dbs.contains_key("ch-dev"), "it should be gone");
-    assert!(a.status.contains("disconnected"), "got {:?}", a.status);
+    assert!(a.status.contains("closed"), "got {:?}", a.status);
     // and it is listed as a root still, just not open
     a.rebuild_workspace();
     assert!(
@@ -463,7 +463,7 @@ async fn disconnecting_one_does_not_cancel_another_s_query() {
         .position(|r| r.profile == "pg-prod")
         .expect("pg-prod is listed");
     a.workspace.state.select(Some(at));
-    press(&mut a, "d");
+    press(&mut a, "x");
 
     assert!(!a.dbs.contains_key("pg-prod"), "pg-prod should have closed");
     assert!(a.dbs.contains_key("ch-dev"), "ch-dev must be untouched");
@@ -494,4 +494,55 @@ fn the_idle_sweep_marks_connections_rather_than_hiding_them() {
         a.workspace.live("pg-prod", false),
         crate::ui::workspace::Live::Idle
     );
+}
+
+/// Closing the active connection and pressing ⏎ on it must reconnect.
+/// It did not: `active` still named it, so the switch refused with
+/// "already on my-dev" and the row stayed dead.
+#[tokio::test]
+async fn the_active_connection_can_be_closed_and_reopened() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.rebuild_workspace();
+    assert_eq!(a.active, "ch-dev");
+
+    press(&mut a, "x");
+    assert!(!a.dbs.contains_key("ch-dev"));
+
+    press(&mut a, "\r");
+    assert!(
+        !a.status.contains("already on"),
+        "⏎ refused to reconnect: {:?}",
+        a.status
+    );
+    assert!(
+        a.status.contains("opening"),
+        "it should be connecting: {:?}",
+        a.status
+    );
+}
+
+/// Closing is cheap and reversible, so it does not ask — except in the
+/// one case that is not reversible, where it would cancel a query the
+/// connection is running.
+#[tokio::test]
+async fn closing_asks_only_when_it_would_cancel_a_query() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.rebuild_workspace();
+    press(&mut a, "x");
+    assert!(a.confirm.is_none(), "an idle connection should just close");
+
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.rebuild_workspace();
+    let token = tokio_util::sync::CancellationToken::new();
+    a.running = Some(("q1".into(), token.clone()));
+
+    press(&mut a, "x");
+    let q = a.confirm.as_ref().expect("it should ask");
+    assert!(q.question.contains("running a query"), "{}", q.question);
+    assert!(a.dbs.contains_key("ch-dev"), "it closed before asking");
+    assert!(!token.is_cancelled(), "it cancelled before asking");
+
+    press(&mut a, "n");
+    assert!(a.dbs.contains_key("ch-dev"), "declining still closed it");
+    assert!(!token.is_cancelled(), "declining still cancelled the query");
 }

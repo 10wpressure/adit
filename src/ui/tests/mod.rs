@@ -87,6 +87,20 @@ fn apply_t(app: &mut App, msg: Msg) {
     let (tx, _rx) = mpsc::channel::<Msg>(8);
     apply(app, msg, &tx);
 }
+/// `\r` and `\u{1b}` in a test string mean the keys they look like.
+/// They used to arrive as `Char('\r')`, which nothing matches — so a
+/// test that "pressed ⏎" pressed nothing and could still pass for an
+/// unrelated reason.
+fn key_for(ch: char) -> KeyEvent {
+    let code = match ch {
+        '\u{1b}' => KeyCode::Esc,
+        '\r' | '\n' => KeyCode::Enter,
+        '\t' => KeyCode::Tab,
+        c => KeyCode::Char(c),
+    };
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
 fn key(c: char, ctrl: bool) -> KeyEvent {
     KeyEvent::new(
         KeyCode::Char(c),
@@ -138,11 +152,7 @@ fn press(a: &mut App, keys: &str) -> bool {
         crate::config::Config::default(),
     )));
     for ch in keys.chars() {
-        let k = if ch == '\u{1b}' {
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
-        } else {
-            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)
-        };
+        let k = key_for(ch);
         let t = keys::translate(a, k);
         if let Some(note) = t.note {
             a.status = note;
@@ -176,11 +186,6 @@ fn press_catalog(a: &mut App, keys: &str) {
         crate::config::Config::default(),
     )));
     for ch in keys.chars() {
-        let k = if ch == '\u{1b}' {
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
-        } else {
-            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)
-        };
-        keys::handle_key(a, k, &reg, &tx);
+        keys::handle_key(a, key_for(ch), &reg, &tx);
     }
 }

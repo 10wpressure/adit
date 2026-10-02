@@ -144,6 +144,12 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
         let cmd = match k.code {
             KeyCode::Char(c) => crate::ui::leader::lookup(c),
             KeyCode::Tab => Some(crate::ui::leader::NEXT_PANE),
+            // the arrows mean what hjkl mean; nothing is gained by
+            // insisting on the vim spelling for a direction
+            KeyCode::Left => crate::ui::leader::lookup('h'),
+            KeyCode::Down => crate::ui::leader::lookup('j'),
+            KeyCode::Up => crate::ui::leader::lookup('k'),
+            KeyCode::Right => crate::ui::leader::lookup('l'),
             _ => None,
         };
         if let Some(cmd) = cmd {
@@ -496,8 +502,11 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
         }
         KeyCode::Char('s') => structure(app, tx),
         KeyCode::Char('r') => reload(app, tx),
-        KeyCode::Char('d') => match cursor(app) {
-            Some((profile, _)) => disconnect(app, reg, profile),
+        // `x`, not `d`: in vim `d` is delete, and a key that reads as
+        // "destroy this" for something that is only "let go of the
+        // socket" is a key people hesitate over.
+        KeyCode::Char('x') => match cursor(app) {
+            Some((profile, _)) => disconnect(app, reg, tx, profile),
             None => app.status = "nothing selected".into(),
         },
         KeyCode::Enter | KeyCode::Char('o') => open_row(app, reg, tx),
