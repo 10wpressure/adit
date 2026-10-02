@@ -114,7 +114,7 @@ async fn switching_clears_the_result_grid() {
 
     assert_eq!(a.active, "pg-dev");
     assert!(a.result.rows.is_empty(), "the old grid survived the switch");
-    assert!(a.widths.is_empty());
+    assert!(a.widths.is_empty(), "stale column widths: {:?}", a.widths);
 }
 /// A catalog reply arriving mid-query used to clear `running`, after which
 /// `esc` reported "nothing running" while the query carried on server-side.

@@ -115,7 +115,8 @@ mod tests {
 
     #[test]
     fn a_query_matching_nothing_returns_nothing() {
-        assert!(hits("zzzz", &["users", "orders"]).is_empty());
+        let none = hits("zzzz", &["users", "orders"]);
+        assert!(none.is_empty(), "zzzz matched {none:?}");
     }
 
     /// The highlight is most of what makes fuzzy matching feel accurate

@@ -268,6 +268,6 @@ mod stream_tests {
         let r = QueryResult::default();
         assert!(!r.truncated);
         assert!(!r.cancelled);
-        assert!(r.rows.is_empty());
+        assert!(r.rows.is_empty(), "a zero-row result carried {:?}", r.rows);
     }
 }

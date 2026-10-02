@@ -157,7 +157,8 @@ mod tests {
     /// itself; a silent partial export is the failure this is guarding.
     #[test]
     fn every_kind_of_incompleteness_is_reported() {
-        assert!(caveats(&result(&["a"], &[&["x"]])).is_empty());
+        let whole = caveats(&result(&["a"], &[&["x"]]));
+        assert!(whole.is_empty(), "a complete export caveated: {whole:?}");
 
         let mut capped = result(&["a"], &[&["x"]]);
         capped.truncated = true;

@@ -15,9 +15,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
+      # The mise pin is what a developer gets locally; `stable` is what
+      # this job gets. They drift, and a new pedantic lint lands as a red
+      # build rather than a surprise — which is the point, so neither is
+      # changed to match the other.
       # Unit tests only: everything here runs without a server. The claims
       # that need one are in the `databases` job below.
       - run: cargo test --all-features
+
+  msrv:
+    # Cargo.toml claims rust-version = 1.98. Nothing tested that, and an
+    # untested floor quietly stops being true the first time someone uses
+    # a newer feature — at which point it is a published lie rather than
+    # a build error.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: msrv
+        run: echo "v=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.v }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --all-features
 
   databases:
     # The interesting claims adit makes — read-only that is actually

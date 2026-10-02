@@ -419,6 +419,11 @@ mod tests {
 
     #[test]
     fn an_empty_buffer_has_nothing_to_colour() {
-        assert!(highlights("", Palette::default()).is_empty());
+        let spans = highlights("", Palette::default());
+        assert!(
+            spans.is_empty(),
+            "an empty buffer produced {} spans",
+            spans.len()
+        );
     }
 }

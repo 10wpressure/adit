@@ -720,7 +720,10 @@ mod tests {
         }]);
 
         let (items, missing) = candidates(&want, &t, &cols);
-        assert!(items.is_empty());
+        assert!(
+            items.is_empty(),
+            "nothing is cached, so {items:?} came from where?"
+        );
         assert_eq!(missing, [("db".to_string(), "orders".to_string())]);
 
         cols.insert(
@@ -728,7 +731,10 @@ mod tests {
             vec!["id".to_string(), "amount".to_string()],
         );
         let (items, missing) = candidates(&want, &t, &cols);
-        assert!(missing.is_empty());
+        assert!(
+            missing.is_empty(),
+            "still asking for {missing:?} after caching them"
+        );
         assert_eq!(
             items.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
             ["id", "amount"]
