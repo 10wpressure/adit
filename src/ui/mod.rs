@@ -420,10 +420,7 @@ pub async fn cancel_in_flight(db: &Db, running: Option<(String, CancellationToke
 /// had started, so every profile after the first showed an empty tree.
 fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
     let (origin, work) = match msg {
-        Msg::Closed(names) => {
-            app.status = format!("closed idle: {}", names.join(", "));
-            return;
-        }
+        Msg::Closed(names) => return swept(app, &names),
         Msg::Work(o, work) => (o, work),
     };
     // a reply from a connection that has since been closed, reopened or
@@ -855,6 +852,55 @@ fn accept_completion(app: &mut App) {
     let (row, col) = complete::position_of(&next, at);
     app.editor.lines = Lines::from(next.as_str());
     app.editor.cursor = edtui::Index2::new(row, col);
+}
+
+/// The idle sweep closed these.
+///
+/// A connection it closed reopens silently on next use, so the tree
+/// must not show it as one that was never opened — the second has not
+/// been tried and may yet prompt for a password.
+fn swept(app: &mut App, names: &[String]) {
+    for name in names {
+        app.dbs.remove(name);
+        app.workspace.went_idle(name);
+    }
+    app.status = format!("closed idle: {}", names.join(", "));
+}
+
+/// Let go of one connection.
+///
+/// Deliberately not a toggle with `⏎`: the same key doing a harmless
+/// thing and a destructive one depending on invisible state is how you
+/// kill a running query by reflex. `d` is its own key, and it cancels
+/// server-side first — disconnecting is not cancelling, and a server
+/// keeps executing for a client that merely hung up.
+fn disconnect(app: &mut App, reg: &Arc<Mutex<Registry>>, profile: String) {
+    if !app.dbs.contains_key(&profile) {
+        app.status = format!("{profile} is not open");
+        return;
+    }
+    // Only the active connection can have a user query in flight, so only
+    // it has anything to cancel. Taking `running` unconditionally would
+    // discard another connection's handle and leave its query orphaned.
+    let running = (profile == app.active)
+        .then(|| app.running.take())
+        .flatten();
+    let db = app.dbs.remove(&profile);
+
+    app.catalogs.remove(&profile);
+    app.workspace.collapse(&profile);
+    app.workspace.opened(&profile); // not idle — deliberately closed
+    app.invalidate(&profile);
+    app.busy = app.running.is_some();
+    app.status = format!("disconnected {profile}");
+
+    let reg = reg.clone();
+    tokio::spawn(async move {
+        if let (Some(db), Some(running)) = (db, running) {
+            cancel_in_flight(&db, Some(running)).await;
+        }
+        reg.lock().await.close(&profile).await;
+    });
 }
 
 fn spawn_columns(

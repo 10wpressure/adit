@@ -420,3 +420,78 @@ fn a_broken_config_leaves_the_app_usable_and_says_why() {
         a.status
     );
 }
+
+/// `d` lets go of one connection. The reason it is its own key and not a
+/// toggle on `⏎`: the same key doing a harmless thing and a destructive
+/// one depending on invisible state is how a running query gets killed
+/// by reflex.
+#[tokio::test]
+async fn d_disconnects_the_connection_under_the_cursor() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.rebuild_workspace();
+    assert!(a.dbs.contains_key("ch-dev"));
+
+    press(&mut a, "d");
+    assert!(!a.dbs.contains_key("ch-dev"), "it should be gone");
+    assert!(a.status.contains("disconnected"), "got {:?}", a.status);
+    // and it is listed as a root still, just not open
+    a.rebuild_workspace();
+    assert!(
+        a.workspace.rows().iter().any(|r| r.profile == "ch-dev"),
+        "a closed connection must stay in the tree"
+    );
+}
+
+/// The half that makes "leaves other connections untouched" mean
+/// something: disconnecting one must not cancel a query running on
+/// another. Taking `running` unconditionally would orphan it.
+#[tokio::test]
+async fn disconnecting_one_does_not_cancel_another_s_query() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.dbs.insert("pg-prod".into(), test_db());
+    a.rebuild_workspace();
+
+    // a query in flight on the active connection
+    let token = tokio_util::sync::CancellationToken::new();
+    a.running = Some(("q1".into(), token.clone()));
+
+    // cursor onto the *other* connection, then close it
+    let at = a
+        .workspace
+        .rows()
+        .iter()
+        .position(|r| r.profile == "pg-prod")
+        .expect("pg-prod is listed");
+    a.workspace.state.select(Some(at));
+    press(&mut a, "d");
+
+    assert!(!a.dbs.contains_key("pg-prod"), "pg-prod should have closed");
+    assert!(a.dbs.contains_key("ch-dev"), "ch-dev must be untouched");
+    assert!(a.running.is_some(), "ch-dev's query handle was taken");
+    assert!(!token.is_cancelled(), "ch-dev's query was cancelled");
+}
+
+/// An idle-closed connection must look different from one never opened:
+/// the first reopens silently on next use and the second has not been
+/// tried.
+#[test]
+fn the_idle_sweep_marks_connections_rather_than_hiding_them() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.rebuild_workspace();
+    assert_eq!(
+        a.workspace.live("ch-dev", a.dbs.contains_key("ch-dev")),
+        crate::ui::workspace::Live::Open
+    );
+
+    apply_t(&mut a, Msg::Closed(vec!["ch-dev".into()]));
+    assert!(!a.dbs.contains_key("ch-dev"), "the sweep closed it");
+    assert_eq!(
+        a.workspace.live("ch-dev", false),
+        crate::ui::workspace::Live::Idle,
+        "a swept connection must not read as never opened"
+    );
+    assert_ne!(
+        a.workspace.live("pg-prod", false),
+        crate::ui::workspace::Live::Idle
+    );
+}

@@ -1,9 +1,9 @@
 //! Key handling. The picker, when open, takes every key before the panes do.
 
 use super::{
-    App, Msg, accept_completion, after_typing, answer, copy_to_clipboard, export_clipboard,
-    export_file, open_menu, open_profiles, request_access, request_switch, selected_cell,
-    selected_row, spawn_databases, spawn_structure, spawn_tables, start_query,
+    App, Msg, accept_completion, after_typing, answer, copy_to_clipboard, disconnect,
+    export_clipboard, export_file, open_menu, open_profiles, request_access, request_switch,
+    selected_cell, selected_row, spawn_databases, spawn_structure, spawn_tables, start_query,
 };
 use crate::conn::Registry;
 use crate::ui::catalog::Node;
@@ -496,6 +496,10 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
         }
         KeyCode::Char('s') => structure(app, tx),
         KeyCode::Char('r') => reload(app, tx),
+        KeyCode::Char('d') => match cursor(app) {
+            Some((profile, _)) => disconnect(app, reg, profile),
+            None => app.status = "nothing selected".into(),
+        },
         KeyCode::Enter | KeyCode::Char('o') => open_row(app, reg, tx),
         _ => {}
     }

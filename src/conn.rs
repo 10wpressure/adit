@@ -235,6 +235,23 @@ impl Registry {
         }
     }
 
+    /// Close one connection now, by name.
+    ///
+    /// Distinct from the idle sweep: that one is adit tidying up and the
+    /// connection reopens silently on next use, while this is someone
+    /// saying "let go of that server" — the difference is visible in the
+    /// tree and the caller is responsible for cancelling anything in
+    /// flight first.
+    pub async fn close(&mut self, name: &str) -> bool {
+        match self.open.remove(name) {
+            Some(entry) => {
+                entry.db.close().await;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Close whatever has been idle too long. Returns the names closed, for
     /// the status line: a connection that vanished silently and reopened
     /// silently is indistinguishable from one that was never closed, and the
