@@ -166,7 +166,8 @@ mod tests {
         for (name, src) in [
             ("draw.rs", include_str!("draw.rs")),
             ("catalog.rs", include_str!("catalog.rs")),
-            ("picker.rs", include_str!("picker.rs")),
+            ("workspace.rs", include_str!("workspace.rs")),
+            ("complete.rs", include_str!("complete.rs")),
             ("keys.rs", include_str!("keys.rs")),
         ] {
             assert!(
