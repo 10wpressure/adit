@@ -1,0 +1,388 @@
+//! Every configured connection in one tree.
+//!
+//! The left pane used to show one connection's databases, with the others
+//! reachable only through a picker — so the shape of the workspace was
+//! invisible: what exists, what is open, what is read-only. Now each
+//! profile is a root, open or not, and connecting is what happens when
+//! you press `⏎` on one, exactly as expanding a database is.
+//!
+//! ## Why this is a view and not a tree
+//!
+//! The per-profile `Catalog` stays exactly as it was: the nodes, the
+//! fetched tables, the columns. Replies still route into their own
+//! catalog, which is the isolation `catalog.rs` exists to make
+//! unrepresentable rather than remembered.
+//!
+//! What moves here is the *view* — one cursor, one filter, one flattened
+//! list across all of them. A row either is a connection or points at a
+//! node in one connection's catalog. Nothing about a connection's
+//! contents lives here, so a reply arriving for a background connection
+//! cannot touch the foreground one by going through this.
+//!
+//! ## The cursor is not the active connection
+//!
+//! Moving the cursor over another connection's subtree must not change
+//! which connection the editor runs against. `active` drives the query
+//! buffer, the result grid and completion, and `swap_buffer` *moves* the
+//! buffer rather than copying it — so if `j` changed `active`, scrolling
+//! the tree would carry your half-written query to another database.
+//! `active` changes only on a deliberate action.
+
+use super::catalog::{Catalog, Node};
+use super::filter::Filter;
+use crate::conn::ProfileRow;
+use ratatui::widgets::ListState;
+use std::collections::{HashMap, HashSet};
+
+/// What a drawn row is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowKind {
+    /// a configured profile
+    Connection,
+    /// an index into that profile's `Catalog::nodes`
+    Node(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct Row {
+    pub profile: String,
+    pub kind: RowKind,
+    /// characters the filter matched, for the highlight
+    pub matched: Vec<u32>,
+}
+
+/// Whether a connection has ever been opened, and whether it still is.
+///
+/// Three states rather than two, because a connection the idle sweep
+/// closed has to look different from one never opened: the first reopens
+/// silently on use and the second is a connection attempt that has not
+/// happened yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Live {
+    Unopened,
+    Open,
+    Idle,
+}
+
+#[derive(Default)]
+pub struct Workspace {
+    pub state: ListState,
+    /// `/` narrowing, over every connection at once
+    pub filter: Option<Filter>,
+    /// connections whose subtree is showing
+    expanded: HashSet<String>,
+    /// connections that were open and are not any more
+    idle: HashSet<String>,
+    rows: Vec<Row>,
+    /// bumped by anything that changes the drawn list, including a reply
+    /// landing in a *background* connection's catalog — which the old
+    /// per-active-catalog redraw key could not see.
+    pub epoch: u64,
+}
+
+impl Workspace {
+    pub fn selected(&self) -> usize {
+        self.state.selected().unwrap_or(0)
+    }
+
+    pub fn row(&self) -> Option<&Row> {
+        self.rows.get(self.selected())
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn is_expanded(&self, profile: &str) -> bool {
+        self.expanded.contains(profile)
+    }
+
+    pub fn expand(&mut self, profile: &str) {
+        self.expanded.insert(profile.to_owned());
+        self.epoch += 1;
+    }
+
+    pub fn collapse(&mut self, profile: &str) {
+        self.expanded.remove(profile);
+        self.epoch += 1;
+    }
+
+    /// Mark a connection closed by the idle sweep, so it draws differently
+    /// from one that was never opened.
+    pub fn went_idle(&mut self, profile: &str) {
+        self.idle.insert(profile.to_owned());
+        self.epoch += 1;
+    }
+
+    pub fn opened(&mut self, profile: &str) {
+        self.idle.remove(profile);
+        self.epoch += 1;
+    }
+
+    pub fn live(&self, profile: &str, open: bool) -> Live {
+        if open {
+            Live::Open
+        } else if self.idle.contains(profile) {
+            Live::Idle
+        } else {
+            Live::Unopened
+        }
+    }
+
+    /// Recompute the drawn list from the profiles and their catalogs.
+    ///
+    /// Cheap and called every frame rather than invalidated by hand: the
+    /// previous design recomputed on every mutation precisely so the list
+    /// and the tree could not drift, and spreading that duty over a dozen
+    /// call sites is how one of them gets forgotten.
+    pub fn rebuild(&mut self, profiles: &[ProfileRow], catalogs: &HashMap<String, Catalog>) {
+        let mut rows = Vec::new();
+        let mut labels = Vec::new();
+        for p in profiles {
+            rows.push(Row {
+                profile: p.name.clone(),
+                kind: RowKind::Connection,
+                matched: Vec::new(),
+            });
+            labels.push(p.name.clone());
+            if !self.expanded.contains(&p.name) {
+                continue;
+            }
+            let Some(cat) = catalogs.get(&p.name) else {
+                continue;
+            };
+            for (i, node) in cat.nodes.iter().enumerate() {
+                rows.push(Row {
+                    profile: p.name.clone(),
+                    kind: RowKind::Node(i),
+                    matched: Vec::new(),
+                });
+                labels.push(label(node));
+            }
+        }
+
+        // A filter hides rows, and a connection row is how you reach a
+        // connection at all — but hiding it when its own children match
+        // would orphan them, so a connection survives if it matches or if
+        // any of its rows do.
+        if let Some(f) = self.filter.as_mut()
+            && !f.is_empty()
+        {
+            let hits = f.apply(labels.iter().map(String::as_str));
+            let mut keep: Vec<(usize, Vec<u32>)> =
+                hits.into_iter().map(|h| (h.index, h.matched)).collect();
+            let matched_profiles: HashSet<&str> = keep
+                .iter()
+                .map(|(i, _)| rows[*i].profile.as_str())
+                .collect();
+            for (i, r) in rows.iter().enumerate() {
+                if r.kind == RowKind::Connection
+                    && matched_profiles.contains(r.profile.as_str())
+                    && !keep.iter().any(|(k, _)| *k == i)
+                {
+                    keep.push((i, Vec::new()));
+                }
+            }
+            // back into tree order, so the list does not reshuffle as the
+            // tree below each connection is read top to bottom
+            keep.sort_by_key(|(i, _)| *i);
+            self.rows = keep
+                .into_iter()
+                .map(|(i, matched)| Row {
+                    matched,
+                    ..rows[i].clone()
+                })
+                .collect();
+        } else {
+            self.rows = rows;
+        }
+
+        let last = self.rows.len().saturating_sub(1);
+        match self.state.selected() {
+            Some(s) if s > last => self.state.select(Some(last)),
+            None if !self.rows.is_empty() => self.state.select(Some(0)),
+            _ => {}
+        }
+    }
+}
+
+/// What the filter matches a node against. A table carries its database,
+/// so `dev.users` finds it while the database is collapsed — otherwise a
+/// filter can only see what you happened to expand.
+fn label(node: &Node) -> String {
+    match node {
+        Node::Database { name, .. } => name.clone(),
+        Node::Table { database, name } => format!("{database}.{name}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profiles(names: &[&str]) -> Vec<ProfileRow> {
+        names
+            .iter()
+            .map(|n| ProfileRow {
+                name: (*n).to_string(),
+                production: false,
+            })
+            .collect()
+    }
+
+    fn with_databases(names: &[&str]) -> Catalog {
+        let mut c = Catalog::default();
+        c.set_databases(names.iter().map(|n| (*n).to_string()).collect());
+        c
+    }
+
+    fn built(expanded: &[&str]) -> (Workspace, Vec<ProfileRow>, HashMap<String, Catalog>) {
+        let ps = profiles(&["ch-dev", "pg-dev"]);
+        let mut cats = HashMap::new();
+        cats.insert(
+            "ch-dev".to_string(),
+            with_databases(&["adit_dev", "system"]),
+        );
+        cats.insert("pg-dev".to_string(), with_databases(&["public"]));
+        let mut w = Workspace::default();
+        for e in expanded {
+            w.expand(e);
+        }
+        w.rebuild(&ps, &cats);
+        (w, ps, cats)
+    }
+
+    fn shape(w: &Workspace) -> Vec<String> {
+        w.rows()
+            .iter()
+            .map(|r| match r.kind {
+                RowKind::Connection => format!("[{}]", r.profile),
+                RowKind::Node(i) => format!("{}:{i}", r.profile),
+            })
+            .collect()
+    }
+
+    /// Every configured profile is a root whether or not it is open —
+    /// that is the point: the shape of the workspace is visible.
+    #[test]
+    fn every_profile_is_a_root_even_unopened() {
+        let (w, ..) = built(&[]);
+        assert_eq!(shape(&w), ["[ch-dev]", "[pg-dev]"]);
+    }
+
+    #[test]
+    fn expanding_one_connection_shows_only_its_databases() {
+        let (w, ..) = built(&["ch-dev"]);
+        assert_eq!(
+            shape(&w),
+            ["[ch-dev]", "ch-dev:0", "ch-dev:1", "[pg-dev]"],
+            "pg-dev's databases must stay collapsed"
+        );
+    }
+
+    #[test]
+    fn two_expanded_connections_keep_their_rows_apart() {
+        let (w, ..) = built(&["ch-dev", "pg-dev"]);
+        assert_eq!(
+            shape(&w),
+            ["[ch-dev]", "ch-dev:0", "ch-dev:1", "[pg-dev]", "pg-dev:0"]
+        );
+    }
+
+    /// A node row points into *its own* connection's catalog. Getting
+    /// this wrong would show one engine's tables under another's root,
+    /// which is the bug the per-profile catalog exists to prevent.
+    #[test]
+    fn a_node_row_indexes_its_own_catalogue() {
+        let (w, _, cats) = built(&["ch-dev", "pg-dev"]);
+        for r in w.rows() {
+            if let RowKind::Node(i) = r.kind {
+                let cat = &cats[&r.profile];
+                assert!(i < cat.nodes.len(), "{} has no node {i}", r.profile);
+            }
+        }
+    }
+
+    /// Filtering across the whole workspace, which is the point of one
+    /// tree: a connection stays visible when its children match, or the
+    /// matches would have no root to hang from.
+    #[test]
+    fn a_filter_keeps_the_connection_its_matches_belong_to() {
+        let (mut w, ps, cats) = built(&["ch-dev", "pg-dev"]);
+        w.filter = Some(Filter::default());
+        for c in "public".chars() {
+            w.filter.as_mut().unwrap().push(c);
+        }
+        w.rebuild(&ps, &cats);
+
+        let rows = shape(&w);
+        assert!(rows.contains(&"[pg-dev]".to_string()), "got {rows:?}");
+        assert!(rows.contains(&"pg-dev:0".to_string()), "got {rows:?}");
+        assert!(
+            !rows.contains(&"ch-dev:0".to_string()),
+            "adit_dev does not match 'public': {rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_filtered_list_stays_in_tree_order() {
+        let (mut w, ps, cats) = built(&["ch-dev", "pg-dev"]);
+        w.filter = Some(Filter::default());
+        // matches both connections' names loosely
+        for c in "d".chars() {
+            w.filter.as_mut().unwrap().push(c);
+        }
+        w.rebuild(&ps, &cats);
+        let rows = shape(&w);
+        let ch = rows.iter().position(|r| r == "[ch-dev]");
+        let pg = rows.iter().position(|r| r == "[pg-dev]");
+        if let (Some(ch), Some(pg)) = (ch, pg) {
+            assert!(ch < pg, "connections reordered: {rows:?}");
+        }
+    }
+
+    /// Three states, because a connection the idle sweep closed reopens
+    /// silently and one never opened has not been tried.
+    #[test]
+    fn idle_is_distinct_from_never_opened() {
+        let (mut w, ..) = built(&[]);
+        assert_eq!(w.live("ch-dev", false), Live::Unopened);
+        assert_eq!(w.live("ch-dev", true), Live::Open);
+
+        w.went_idle("ch-dev");
+        assert_eq!(w.live("ch-dev", false), Live::Idle);
+        assert_eq!(w.live("pg-dev", false), Live::Unopened);
+
+        w.opened("ch-dev");
+        assert_eq!(w.live("ch-dev", true), Live::Open);
+        assert_eq!(w.live("ch-dev", false), Live::Unopened);
+    }
+
+    /// The cursor must survive the list changing under it rather than
+    /// landing past the end.
+    #[test]
+    fn the_cursor_is_clamped_when_the_tree_shrinks() {
+        let (mut w, ps, cats) = built(&["ch-dev", "pg-dev"]);
+        w.state.select(Some(w.len() - 1));
+        w.collapse("ch-dev");
+        w.rebuild(&ps, &cats);
+        assert!(w.selected() < w.len(), "cursor left the list");
+        assert!(w.row().is_some());
+    }
+
+    #[test]
+    fn an_empty_workspace_has_no_row_and_does_not_panic() {
+        let mut w = Workspace::default();
+        w.rebuild(&[], &HashMap::new());
+        assert_eq!(w.len(), 0);
+        assert!(w.row().is_none());
+    }
+}

@@ -20,6 +20,7 @@ mod picker;
 mod restore;
 mod sql;
 pub mod theme;
+pub mod workspace;
 
 use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyEventKind};
