@@ -215,31 +215,17 @@ async fn columns_are_requested_once_not_per_keystroke() {
 /// ^P is Profiles everywhere else. In insert mode it belongs to
 /// completion, and must not open the picker over a half-typed query.
 #[test]
-fn ctrl_p_in_insert_mode_is_completion_not_the_profile_picker() {
+fn ctrl_p_in_insert_mode_opens_completion() {
     let mut a = editing("SELECT * FROM ");
     press_keys(&mut a, &[ctrl('p')]);
-    assert!(a.picker.is_none(), "the profile picker took the key");
     assert!(a.menu.is_some(), "completion should have opened");
 }
 
-/// ...and outside insert it is now nothing at all. `^P` was an alias for
-/// `␣p` that never worked inside tmux or Zellij anyway; keeping it only
-/// so completion had something to take over from would have been silly.
+/// ...and outside insert it is nothing at all.
 #[test]
 fn ctrl_p_outside_insert_is_no_longer_bound() {
     let mut a = editing("SELECT 1");
     a.editor.mode = EditorMode::Normal;
     press_keys(&mut a, &[ctrl('p')]);
-    assert!(a.picker.is_none(), "^P should no longer open the picker");
-    assert!(a.menu.is_none(), "nor completion, outside insert");
-
-    // the leader is how you get there now
-    press_keys(
-        &mut a,
-        &[
-            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
-            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
-        ],
-    );
-    assert!(a.picker.is_some(), "␣p must open the picker");
+    assert!(a.menu.is_none(), "completion must not open outside insert");
 }

@@ -79,10 +79,8 @@ they reach any program running inside them.
 
 | | |
 | --- | --- |
-| `␣ h j k l`, `␣ ⇥` | move between panes — aimed, or just the next one |
-| `␣ p` | switch connection |
+| `␣ h j k l`, `␣ ←↓↑→`, `␣ ⇥` | move between panes |
 | `␣ r` | toggle read-only / read-write |
-| `␣ b` | back to the previous connection |
 | `␣ c` | cancel the running query |
 | `␣ y` | copy the last message, for pasting into a bug report |
 | `␣ q`, `^C` | quit |
@@ -93,9 +91,17 @@ the leader is normal-mode only — in insert mode space is a character you
 are typing — and running a query mid-sentence is the point of it. `^C`
 is the terminal's convention rather than ours.
 
-**Catalog** — `j`/`k` move, `⏎` opens a database or loads a table,
-`s` shows a table's columns, types, nullability and keys, `/` filters
-fuzzily, `y` copies the name, `r` refetches.
+**Connections** — every configured profile is a root, open or not, with
+its state on the row: `ro`/`rw`, `prod`, `idle` for one the idle sweep
+closed, and the reason when one will not open. `⏎` or `o` connects,
+expands a database or loads a table; `x` lets go of a connection and
+asks first only if that would cancel a query it is running. `j`/`k`
+move, `/` filters across every connection at once, `s` shows a table's
+columns, types, nullability and keys, `y` copies the name, `r`
+refetches.
+
+There is no switch verb and no picker: navigating the tree is the
+interface, and connecting is what happens when you open a node.
 
 **Query** — modal vim editing via [edtui](https://github.com/preiter93/edtui),
 with SQL highlighted from the palette so it follows your terminal's colours.

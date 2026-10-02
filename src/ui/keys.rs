@@ -1,8 +1,9 @@
-//! Key handling. The picker, when open, takes every key before the panes do.
+//! Key handling. An overlay, when open, takes every key before the
+//! panes do.
 
 use super::{
     App, Msg, accept_completion, after_typing, answer, copy_to_clipboard, disconnect,
-    export_clipboard, export_file, open_menu, open_profiles, request_access, request_switch,
+    export_clipboard, export_file, offer_config, open_menu, request_access, request_switch,
     selected_cell, selected_row, spawn_databases, spawn_structure, spawn_tables, start_query,
 };
 use crate::conn::Registry;
@@ -59,7 +60,7 @@ pub struct Translated {
 /// commands there, and `langmap` covers Normal, Visual and
 /// operator-pending while skipping Insert.
 fn is_text(app: &App) -> bool {
-    if app.confirm.is_some() || app.picker.is_some() || app.leader {
+    if app.confirm.is_some() || app.leader {
         return false;
     }
     match app.focus {
@@ -114,11 +115,7 @@ pub fn quits(app: &App, k: &KeyEvent) -> bool {
     // editor being the one pane you cannot leave with `q` is a surprise.
     let typing = app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal;
     let filtering = app.focus == Focus::Catalog && app.workspace.filter.is_some();
-    app.picker.is_none()
-        && app.confirm.is_none()
-        && !typing
-        && !filtering
-        && k.code == KeyCode::Char('q')
+    app.confirm.is_none() && !typing && !filtering && k.code == KeyCode::Char('q')
 }
 
 pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
@@ -133,11 +130,6 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
         }
         return;
     }
-    if app.picker.is_some() {
-        picker_key(app, k, reg, tx);
-        return;
-    }
-
     // a pending leader owns the next key, and esc takes it back
     if app.leader {
         app.leader = false;
@@ -308,12 +300,9 @@ fn run_leader(
                 app.focus = to;
             }
         }
-        Cmd::Profiles => open_profiles(app, &crate::config::Config::path()),
+        Cmd::Profiles => offer_config(app, &crate::config::Config::path()),
         Cmd::SwapAccess => request_access(app, reg, tx, crate::ui::leader::other(app.access)),
-        Cmd::PreviousConnection => match app.previous.clone() {
-            Some(name) => request_switch(app, reg, tx, name),
-            None => app.status = "no previous connection".into(),
-        },
+
         Cmd::CancelQuery => match app.running.take() {
             Some((_, tok)) => {
                 tok.cancel();
@@ -327,25 +316,6 @@ fn run_leader(
             copy_to_clipboard(app, "message", &status);
         }
         Cmd::Quit => app.quit = true,
-    }
-}
-
-fn picker_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
-    let Some(p) = app.picker.as_mut() else { return };
-    match k.code {
-        KeyCode::Char('j') | KeyCode::Down => p.state.select_next(),
-        KeyCode::Char('k') | KeyCode::Up => p.state.select_previous(),
-        KeyCode::Char('g') => p.state.select_first(),
-        KeyCode::Char('G') => p.state.select_last(),
-        KeyCode::Esc | KeyCode::Char('q') => app.picker = None,
-        KeyCode::Enter => {
-            if let Some(name) = p.chosen().map(str::to_owned) {
-                request_switch(app, reg, tx, name);
-            } else {
-                app.picker = None;
-            }
-        }
-        _ => {}
     }
 }
 

@@ -35,7 +35,6 @@ pub enum Cmd {
     NextPane,
     Profiles,
     SwapAccess,
-    PreviousConnection,
     CancelQuery,
     /// the last status line, for pasting into a bug report
     CopyMessage,
@@ -50,7 +49,6 @@ pub const KEYS: &[(char, Cmd, &str)] = &[
     ('l', Cmd::PaneRight, "right"),
     ('p', Cmd::Profiles, "profiles"),
     ('r', Cmd::SwapAccess, "ro/rw"),
-    ('b', Cmd::PreviousConnection, "back"),
     ('c', Cmd::CancelQuery, "cancel"),
     ('y', Cmd::CopyMessage, "message"),
     ('q', Cmd::Quit, "quit"),
@@ -75,7 +73,6 @@ const MENU: &[(&str, &str)] = &[
     ("hjkl/↔/⇥", "pane"),
     ("p", "profiles"),
     ("r", "ro/rw"),
-    ("b", "back"),
     ("c", "cancel"),
     ("y", "msg"),
     ("q", "quit"),

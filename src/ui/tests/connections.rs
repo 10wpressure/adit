@@ -113,7 +113,6 @@ async fn switching_clears_the_result_grid() {
     );
 
     assert_eq!(a.active, "pg-dev");
-    assert_eq!(a.previous.as_deref(), Some("ch-dev"));
     assert!(a.result.rows.is_empty(), "the old grid survived the switch");
     assert!(a.widths.is_empty());
 }
@@ -151,35 +150,6 @@ fn production_is_marked_in_both_places() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
     a.active = "pg-prod".into();
     assert!(render(&mut a, 100, 24).contains("PROD"));
-
-    a.picker = Some(Picker::open(&a.profiles, &a.active));
-    assert!(render(&mut a, 100, 24).contains("PROD"));
-}
-/// With one profile there is nothing to switch to, and the reason is almost
-/// always that there is no config file. The picker says where to put one
-/// rather than leaving a one-item list to explain itself.
-#[test]
-fn a_lone_profile_points_at_the_config_file() {
-    let mut a = app(Focus::Catalog, EditorMode::Normal);
-    a.active = "dev".into();
-    a.profiles = vec![ProfileRow {
-        name: "dev".into(),
-        production: false,
-    }];
-    a.picker = Some(Picker::open(&a.profiles, &a.active));
-    let out = render(&mut a, 120, 30);
-    assert!(out.contains("no other profiles"), "no hint in:\n{out}");
-    assert!(
-        out.contains("config.toml"),
-        "the hint does not name the file"
-    );
-}
-/// With several, the hint would be noise.
-#[test]
-fn several_profiles_get_no_hint() {
-    let mut a = app(Focus::Catalog, EditorMode::Normal);
-    a.picker = Some(Picker::open(&a.profiles, &a.active));
-    assert!(!render(&mut a, 120, 30).contains("no other profiles"));
 }
 /// There is one cursor over the whole tree now, not one per
 /// connection, so there is nothing to restore on return — which is the
@@ -350,33 +320,13 @@ fn a_missing_config_is_offered_rather_than_picked_from() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
     let missing = std::env::temp_dir().join("adit-nothing-here/config.toml");
 
-    open_profiles(&mut a, &missing);
+    offer_config(&mut a, &missing);
     let confirm = a.confirm.as_ref().expect("an offer");
     assert!(
         confirm.question.contains("create one"),
         "{}",
         confirm.question
     );
-    assert!(a.picker.is_none(), "no picker over an empty config");
-}
-
-/// And with one, it is the picker as before.
-#[test]
-fn an_existing_config_still_opens_the_picker() {
-    let dir = std::env::temp_dir().join(format!("adit-conf-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("config.toml");
-    std::fs::write(&path, "").unwrap();
-
-    let mut a = app(Focus::Catalog, EditorMode::Normal);
-    open_profiles(&mut a, &path);
-    assert!(
-        a.picker.is_some(),
-        "a config exists, so pick between profiles"
-    );
-    assert!(a.confirm.is_none());
-
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// Declining must not write anything.
@@ -385,7 +335,7 @@ fn declining_the_offer_writes_nothing() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
     let path =
         std::env::temp_dir().join(format!("adit-declined-{}/config.toml", std::process::id()));
-    open_profiles(&mut a, &path);
+    offer_config(&mut a, &path);
 
     press(&mut a, "n");
     assert!(a.confirm.is_none(), "the question should be answered");
@@ -545,4 +495,39 @@ async fn closing_asks_only_when_it_would_cancel_a_query() {
     press(&mut a, "n");
     assert!(a.dbs.contains_key("ch-dev"), "declining still closed it");
     assert!(!token.is_cancelled(), "declining still cancelled the query");
+}
+
+/// A connection that will not open stays a row and says why on it. The
+/// status line said it once and the next keystroke erased it, which
+/// left a dead row with no explanation attached.
+#[tokio::test]
+async fn a_connection_that_will_not_open_says_so_on_its_row() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let g = a.origin("pg-prod");
+    apply_t(
+        &mut a,
+        Msg::Work(
+            g,
+            Work::SwitchFailed("pg-prod".into(), "connection refused".into()),
+        ),
+    );
+    a.rebuild_workspace();
+
+    let screen = render(&mut a, 100, 24);
+    assert!(
+        screen.contains("connection refused"),
+        "the reason is not on the row:\n{screen}"
+    );
+
+    // and it goes away when the connection opens
+    let g = a.origin("pg-prod");
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Connected("pg-prod".into(), test_db())),
+    );
+    let screen = render(&mut a, 100, 24);
+    assert!(
+        !screen.contains("connection refused"),
+        "a stale failure survived a successful connect:\n{screen}"
+    );
 }

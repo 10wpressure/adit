@@ -3,7 +3,6 @@
 //! never completed a single frame.
 
 use super::App;
-use crate::config::Config;
 use crate::db::{Access, QueryResult};
 use crate::ui::catalog::Node;
 use crate::ui::keys::Focus;
@@ -224,9 +223,6 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         app.drawn.results = results_now;
     }
 
-    if app.picker.is_some() {
-        draw_picker(f, app);
-    }
     // drawn last and over everything: while a question is pending it is the
     // only thing the keyboard talks to
     if let Some(c) = &app.confirm {
@@ -255,6 +251,16 @@ fn draw_confirm(f: &mut Frame, question: &str, theme: Palette) {
 /// not. With connections as roots there are two ways to be incomplete —
 /// a database not expanded, and a connection not opened at all — and the
 /// second is the easier one to forget.
+/// Enough of a failure to recognise it on one row. The whole chain
+/// stays in the status line, where it can be copied with `␣y`.
+fn first_line(why: &str) -> String {
+    let line = why.lines().next().unwrap_or(why);
+    match line.char_indices().nth(40) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line.to_string(),
+    }
+}
+
 fn catalog_title(app: &App) -> String {
     let Some(f) = app.workspace.filter.as_ref() else {
         return " connections ".to_string();
@@ -336,6 +342,16 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
                             Access::ReadWrite => "  rw",
                         },
                         theme.access(access),
+                    ));
+                } else if let Some(why) = app.failed.get(&row.profile) {
+                    // A connection that will not open stays a row and
+                    // says why. The status line said it once and the
+                    // next keystroke erased it, which left a dead row
+                    // with no explanation attached to it.
+                    spans.push(Span::styled("  ✗ ", theme.alert()));
+                    spans.push(Span::styled(
+                        display(&first_line(why)).into_owned(),
+                        theme.alert(),
                     ));
                 } else if live == workspace::Live::Idle {
                     // closed by the idle sweep: it reopens on use, which
@@ -608,82 +624,6 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(
         Paragraph::new(Line::from(spans)).block(Block::default().borders(Borders::ALL)),
         area,
-    );
-}
-
-fn draw_picker(f: &mut Frame, app: &mut App) {
-    let theme = app.theme;
-    let Some(picker) = app.picker.as_mut() else {
-        return;
-    };
-    let rows = &picker.rows;
-    // with one profile there is nothing to switch to, and the reason is
-    // almost always that there is no config file yet — say so here rather
-    // than leaving a one-item list to explain itself
-    let hint = (rows.len() <= 1).then(|| {
-        format!(
-            "no other profiles — add them in {}",
-            Config::path().display()
-        )
-    });
-    let width = rows
-        .iter()
-        .map(|r| r.name.width() + 12)
-        .chain(hint.iter().map(|h| h.width() + 4))
-        .max()
-        .unwrap_or(30)
-        .clamp(30, 90);
-    #[allow(clippy::cast_possible_truncation)]
-    let height = rows.len() as u16 + 2 + u16::from(hint.is_some());
-    #[allow(clippy::cast_possible_truncation)]
-    let area = centred(f.area(), width as u16, height);
-
-    let items: Vec<ListItem> = rows
-        .iter()
-        .map(|r| {
-            let mut spans = vec![
-                Span::from(if r.name == app.active { "● " } else { "  " }),
-                Span::from(r.name.clone()),
-            ];
-            if r.production {
-                spans.push(Span::styled("  PROD", theme.production_mark()));
-            }
-            ListItem::new(Line::from(spans))
-        })
-        .collect();
-
-    f.render_widget(Clear, area);
-    if let Some(hint) = hint {
-        let [list, note] =
-            Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
-        f.render_widget(
-            Paragraph::new(Line::from(hint).dim()),
-            note.inner(ratatui::layout::Margin::new(1, 0)),
-        );
-        render_profiles(f, items, list, &mut picker.state, theme);
-        return;
-    }
-    render_profiles(f, items, area, &mut picker.state, theme);
-}
-
-fn render_profiles(
-    f: &mut Frame,
-    items: Vec<ListItem>,
-    area: Rect,
-    state: &mut ratatui::widgets::ListState,
-    theme: Palette,
-) {
-    f.render_stateful_widget(
-        List::new(items)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(theme.border(true))
-                    .title(" profiles · ⏎ switch  esc close "),
-            )
-            .highlight_style(theme.selection(true)),
-        area,
-        state,
     );
 }
 

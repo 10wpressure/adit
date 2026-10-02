@@ -16,7 +16,6 @@ mod filter;
 mod keys;
 pub mod langmap;
 mod leader;
-mod picker;
 mod restore;
 mod sql;
 pub mod theme;
@@ -35,7 +34,6 @@ use crate::conn::{Generation, IDLE_TIMEOUT, ProfileRow, Registry, SWEEP_EVERY};
 use crate::db::{Access, Db, QUERY_TIMEOUT, QueryResult, SHUTDOWN_GRACE};
 use catalog::Catalog;
 use keys::Focus;
-use picker::Picker;
 
 /// Everything a spawned task reports back.
 /// Which connection a reply came from, and whether that connection is
@@ -99,12 +97,15 @@ struct App {
     /// so an action on a row in another connection's subtree acts on
     /// that connection rather than on this one.
     dbs: HashMap<String, Arc<Db>>,
+    /// why a connection would not open, kept per profile so its row can
+    /// say so. A tunnel that is down, a password command that failed, a
+    /// read-only guard the server would not agree to — all arrive here,
+    /// and all used to be a status line that the next keystroke erased.
+    failed: HashMap<String, String>,
     /// which connection the editor runs against
     active: String,
     /// snapshotted once: drawing a frame must never wait on the registry lock
     profiles: Vec<ProfileRow>,
-    /// where `^B` goes back to
-    previous: Option<String>,
     /// per connection, because two can be loading at once
     epochs: HashMap<String, Generation>,
     /// what this connection may do; shown so the pane never has to be
@@ -156,7 +157,6 @@ struct App {
     busy: bool,
     /// set while a query is in flight: (`query_id`, cancel handle)
     running: Option<(String, CancellationToken)>,
-    picker: Option<Picker>,
     /// a question the next keypress answers
     confirm: Option<Confirm>,
     /// the completion menu, open only in the editor's insert mode
@@ -275,17 +275,20 @@ impl App {
     }
 }
 
-/// What the first frame shows: the connection that opened, expanded,
-/// and the way out when none did.
-fn start_showing(app: &mut App, failed: bool) {
+/// What the first frame shows: the connection that opened, expanded.
+///
+/// Nothing opened is no longer a dead end needing an overlay to escape
+/// — every other connection is already a row, and the one that failed
+/// says why on its own.
+fn start_showing(app: &mut App, opening_failed: Option<&str>) {
     if app.db().is_some() {
         app.workspace.expand(&app.active);
         app.workspace.opened(&app.active);
     }
-    app.rebuild_workspace();
-    if failed {
-        app.picker = Some(Picker::open(&app.profiles, &app.active));
+    if let Some(why) = opening_failed {
+        app.failed.insert(app.active.clone(), why.to_string());
     }
+    app.rebuild_workspace();
 }
 
 pub async fn run(
@@ -307,6 +310,7 @@ pub async fn run(
     let mut app = App {
         catalogs: HashMap::new(),
         workspace: workspace::Workspace::default(),
+        failed: HashMap::new(),
         dbs: db
             .clone()
             .map(|d| (active.to_owned(), d))
@@ -314,7 +318,6 @@ pub async fn run(
             .collect(),
         active: active.to_owned(),
         profiles,
-        previous: None,
         epochs: HashMap::new(),
         access: db.as_ref().map_or(Access::ReadOnly, |d| d.access()),
         theme: theme::Palette::default(),
@@ -339,13 +342,12 @@ pub async fn run(
         focus: Focus::Catalog,
         busy: opening_failed.is_none(),
         running: None,
-        picker: None,
         confirm: None,
         menu: None,
         leader: false,
         quit: false,
     };
-    start_showing(&mut app, opening_failed.is_some());
+    start_showing(&mut app, opening_failed.as_deref());
     if let Some(db) = app.db() {
         spawn_databases(&db, &tx, app.origin(&app.active));
     }
@@ -486,7 +488,8 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             app.busy = false;
             app.running = None;
             app.swap_buffer(&name);
-            app.previous = Some(std::mem::replace(&mut app.active, name));
+            app.failed.remove(&name);
+            app.active = name;
             app.access = db.access();
             app.dbs.insert(app.active.clone(), db);
             // the grid belongs to the connection that produced it
@@ -501,7 +504,8 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
         }
         Work::SwitchFailed(name, why) => {
             app.busy = false;
-            app.status = format!("could not switch to {name}: {why}");
+            app.status = format!("{name}: {why}");
+            app.failed.insert(name, why);
         }
         Work::Reopened(access, db) => {
             app.busy = false;
@@ -1019,7 +1023,6 @@ fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
 /// first: leaving one running against a connection the user has navigated
 /// away from is the abandoned-query problem again.
 fn request_switch(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, name: String) {
-    app.picker = None;
     // "Already on it" is only true while it is actually open. After `x`
     // the active connection is a name with nothing behind it, and ⏎ on
     // its row has to reconnect rather than congratulate you on being
@@ -1100,29 +1103,31 @@ fn answer(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, yes
     }
 }
 
-/// A freshly written config's profiles.
-fn profiles_reloaded(app: &mut App, rows: Vec<ProfileRow>) {
-    app.status = format!("{} profiles loaded", rows.len());
-    app.profiles = rows;
-}
-
-/// `␣p`: pick a profile, or offer to write a config when there is none.
+/// Offer to write a config when there is none.
+///
+/// This is all that is left of `␣p`. With every connection a row in the
+/// tree there is nothing to pick between — but the case where there are
+/// no connections at all still needs an answer, and it is the first
+/// thing a stranger meets.
 ///
 /// `path` is passed rather than read from `Config::path()` here, so the
-/// branch can be exercised without reaching for the real one — and so
-/// the question and the write cannot end up naming different files.
-fn open_profiles(app: &mut App, path: &std::path::Path) {
+/// branch can be exercised without reaching for the real one, and so
+/// the question and the write cannot name different files.
+fn offer_config(app: &mut App, path: &std::path::Path) {
     if path.exists() {
-        app.picker = Some(crate::ui::picker::Picker::open(&app.profiles, &app.active));
+        app.status = format!("{} profiles · {}", app.profiles.len(), path.display());
         return;
     }
-    // With no config there is nothing to pick between: adit fell back to
-    // a local ClickHouse and listed it alone, which reads as a broken
-    // picker rather than an empty config.
     app.confirm = Some(Confirm {
         question: format!("no config at {} — create one?  y / n", path.display()),
         action: Pending::CreateConfig(path.to_path_buf()),
     });
+}
+
+/// A freshly written config's profiles.
+fn profiles_reloaded(app: &mut App, rows: Vec<ProfileRow>) {
+    app.status = format!("{} profiles loaded", rows.len());
+    app.profiles = rows;
 }
 
 /// Write the reference config, then pick up the profiles in it.

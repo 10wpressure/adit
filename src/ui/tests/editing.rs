@@ -41,14 +41,6 @@ fn q_quits_from_other_panes() {
 }
 /// `q` closes the picker rather than the application: an overlay that eats
 /// the key that would otherwise quit is the least surprising behaviour.
-#[test]
-fn q_does_not_quit_while_the_picker_is_open() {
-    let mut a = app(Focus::Catalog, EditorMode::Normal);
-    a.picker = Some(Picker::open(&a.profiles, &a.active));
-    assert!(!keys::quits(&a, &key('q', false)));
-    // ctrl-c still does
-    assert!(keys::quits(&a, &key('c', true)));
-}
 /// Ctrl-C is the unconditional escape hatch, including mid-edit.
 #[test]
 fn ctrl_c_always_quits() {
@@ -223,14 +215,11 @@ fn an_unknown_leader_key_does_nothing() {
     assert_eq!(a.focus, Focus::Catalog);
 }
 
-/// The bindings that were swallowed by tmux and Zellij now have a spelling
-/// that reaches us.
+/// The bindings that were swallowed by tmux and Zellij now have a
+/// spelling that reaches us.  is no longer among them: with every
+/// connection a row in the tree there is nothing to pick between.
 #[test]
 fn the_leader_reaches_the_commands_the_chords_could_not() {
-    let mut a = app(Focus::Catalog, EditorMode::Normal);
-    leader(&mut a, 'p');
-    assert!(a.picker.is_some(), "space-p should open the profile picker");
-
     let mut a = app(Focus::Catalog, EditorMode::Normal);
     leader(&mut a, 'q');
     assert!(a.quit, "space-q should quit");

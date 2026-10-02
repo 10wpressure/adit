@@ -24,6 +24,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
     let widths = draw::column_widths(&result);
     App {
         catalogs: HashMap::new(),
+        failed: HashMap::new(),
         workspace: workspace::Workspace::default(),
         active: "ch-dev".into(),
         profiles: vec![
@@ -36,7 +37,6 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
                 production: true,
             },
         ],
-        previous: None,
         epochs: HashMap::new(),
         dbs: std::iter::once(("ch-dev".to_string(), test_db())).collect(),
         access: Access::ReadOnly,
@@ -59,7 +59,6 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         focus,
         busy: false,
         running: None,
-        picker: None,
         confirm: None,
         menu: None,
         leader: false,
