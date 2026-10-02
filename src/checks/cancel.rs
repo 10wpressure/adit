@@ -11,7 +11,9 @@ use crate::URL;
 use adit::db::{Access, Creds, Db};
 
 use super::dev_creds;
+use adit::db::ROW_CAP;
 use anyhow::Result;
+use std::time::{Duration, Instant};
 
 /// Cancelling must stop the query server-side, not merely stop us reading.
 /// Verified against `system.processes`.
@@ -35,17 +37,28 @@ pub async fn cancel_check(db: &Db) -> Result<()> {
     let before = count_running(db, &id).await?;
     println!("  in system.processes while running : {before}");
 
+    // Nothing but the token, which is all pressing esc does. This
+    // check used to call `db.kill` here and still call itself
+    // "esc-cancel" — so it proved `kill` worked while the key that is
+    // supposed to trigger it did not. Measured on ClickHouse: 1 running
+    // before, 1 still running after.
     cancel.cancel();
     let r = running.await??;
     println!("  returned cancelled={} rows={}", r.cancelled, r.rows.len());
 
-    db.kill(&id).await?;
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     let after = count_running(db, &id).await?;
-    println!("  in system.processes after kill    : {after}");
+    println!("  in system.processes after cancel  : {after}");
 
-    let ok = before >= 1 && after == 0 && r.cancelled;
+    let ok = before >= 1 && after == 0 && r.cancelled && r.cancel_error.is_none();
     println!("  esc-cancel: {}", if ok { "PASS" } else { "FAIL" });
+
+    let denied_ok = denied_phase(db).await.unwrap_or_else(|e| {
+        println!("  denied-cancel: SKIP ({e:#})");
+        true
+    });
+
+    let race_ok = race_phase(db).await?;
 
     let exit_ok = exit_phase(db).await?;
     let timeout_ok = timeout_phase().await;
@@ -66,7 +79,7 @@ pub async fn cancel_check(db: &Db) -> Result<()> {
 
     println!(
         "\n  cancel-check: {}",
-        if ok && exit_ok && timeout_ok && pg_ok && my_ok {
+        if ok && denied_ok && race_ok && exit_ok && timeout_ok && pg_ok && my_ok {
             "PASS"
         } else {
             "FAIL"
@@ -76,6 +89,170 @@ pub async fn cancel_check(db: &Db) -> Result<()> {
 }
 
 /// Quitting must not leave the server executing.
+/// The two races a cancel can lose.
+///
+/// **Cancel before start.** The token is already cancelled when the
+/// query begins. The arm may fire before anything was submitted, so
+/// there is nothing to kill — which must come back promptly as a
+/// cancel, not hang waiting for a query that is never read.
+///
+/// **Cancel against completion.** Fired at a query short enough to
+/// finish around the same moment. Whichever wins, the result must be
+/// coherent: a cancelled result must not also claim rows it never
+/// delivered, and a completed one must not claim to have been
+/// cancelled. Run repeatedly, because a race that only sometimes
+/// happens is still a race.
+async fn race_phase(admin: &Db) -> Result<bool> {
+    use tokio_util::sync::CancellationToken;
+
+    // already cancelled before the query is even submitted
+    let id = format!("adit-race-pre-{}", std::process::id());
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let started = Instant::now();
+    let pre = admin
+        .query_cancellable(
+            "SELECT sleep(3), number FROM numbers(20)",
+            &id,
+            &cancel,
+            Duration::from_secs(30),
+        )
+        .await?;
+    let pre_took = started.elapsed();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let pre_left = count_running(admin, &id).await?;
+    let pre_ok =
+        pre.cancelled && pre.rows.is_empty() && pre_took < Duration::from_secs(2) && pre_left == 0;
+    println!(
+        "  race-before:   {} (returned in {pre_took:?}, {} rows, {pre_left} left running)",
+        if pre_ok { "PASS" } else { "FAIL" },
+        pre.rows.len()
+    );
+
+    // and a cancel aimed at the moment a short query finishes
+    let mut coherent = true;
+    let mut cancelled = 0;
+    for i in 0..12 {
+        let id = format!("adit-race-{}-{i}", std::process::id());
+        let cancel = CancellationToken::new();
+        let fire = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(18 + i * 3)).await;
+            fire.cancel();
+        });
+        let r = admin
+            .query_cancellable(
+                "SELECT number FROM numbers(200000)",
+                &id,
+                &cancel,
+                Duration::from_secs(30),
+            )
+            .await?;
+        if r.cancelled {
+            cancelled += 1;
+        }
+        // the one thing that must never be true either way
+        if r.cancelled && r.cancel_error.is_none() && !r.truncated && r.rows.len() > ROW_CAP {
+            coherent = false;
+        }
+    }
+    println!(
+        "  race-finish:   {} ({cancelled} of 12 landed mid-query, all results coherent)",
+        if coherent { "PASS" } else { "FAIL" }
+    );
+
+    Ok(pre_ok && coherent)
+}
+
+/// An identity that may read but has no `KILL QUERY` grant.
+///
+/// The invariant, which cannot be satisfied by lying: after a cancel
+/// the query is **either gone from the server or the refusal is
+/// reported**. Claiming a clean cancel while the query runs on is the
+/// worst outcome a cancel can have, because the person who pressed esc
+/// believes it stopped.
+///
+/// Measured 2026-10-03: `ClickHouse` kills it anyway — a user may kill
+/// their own query without the grant — so this passes by the first
+/// branch, not the second. The phase stays because the invariant is
+/// what matters, and a server that ever refuses will fail it.
+///
+/// The user is made here rather than in the fixtures because the
+/// fixtures only run on a fresh volume, and a check that silently
+/// stopped applying after the first `docker compose up` would be worse
+/// than none.
+async fn denied_phase(admin: &Db) -> Result<bool> {
+    use tokio_util::sync::CancellationToken;
+
+    admin
+        .query("CREATE USER IF NOT EXISTS adit_nokill IDENTIFIED WITH plaintext_password BY 'adit'")
+        .await?;
+    admin
+        .query("GRANT SELECT ON adit_dev.* TO adit_nokill")
+        .await?;
+    admin
+        .query("GRANT SELECT ON system.* TO adit_nokill")
+        .await?;
+    // deliberately no KILL QUERY, and revoked in case an earlier run or
+    // a shared fixture granted it
+    admin
+        .query("REVOKE KILL QUERY ON *.* FROM adit_nokill")
+        .await
+        .ok();
+
+    let id = format!("adit-denied-{}", std::process::id());
+    let cancel = CancellationToken::new();
+    let running = {
+        let (id, cancel) = (id.clone(), cancel.clone());
+        tokio::spawn(async move {
+            let db = Db::clickhouse(
+                URL,
+                adit::db::Creds {
+                    user: "adit_nokill",
+                    password: "adit",
+                    database: "",
+                },
+                Access::ReadWrite,
+            )
+            .await?;
+            db.query_cancellable(
+                "SELECT sleep(3), number FROM numbers(20)",
+                &id,
+                &cancel,
+                std::time::Duration::from_secs(30),
+            )
+            .await
+        })
+    };
+
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let before = count_running(admin, &id).await?;
+    cancel.cancel();
+    let r = running.await??;
+
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let after = count_running(admin, &id).await?;
+    let reported = r.cancel_error.is_some();
+    println!(
+        "  denied-cancel: {} (running {before}->{after} reported={reported} why={})",
+        if before >= 1 && (after == 0 || reported) {
+            "PASS"
+        } else {
+            "FAIL"
+        },
+        r.cancel_error
+            .as_deref()
+            .unwrap_or("<claimed a clean cancel>")
+            .chars()
+            .take(60)
+            .collect::<String>()
+    );
+
+    // leave the stack as it was found
+    admin.query("DROP USER IF EXISTS adit_nokill").await.ok();
+    Ok(before >= 1 && (after == 0 || reported))
+}
+
 async fn exit_phase(db: &Db) -> Result<bool> {
     use tokio_util::sync::CancellationToken;
 

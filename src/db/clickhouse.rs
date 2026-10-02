@@ -133,7 +133,14 @@ impl ClickHouseDb {
             let chunk = tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
+                    // Dropping the read does not stop the server, and
+                    // this is the path `esc` takes. Postgres and MySQL
+                    // kill from inside their own cancel arm; ClickHouse
+                    // did not, so pressing esc stopped the rows arriving
+                    // and left the query running — measured 1 before,
+                    // 1 after.
                     out.cancelled = true;
+                    out.cancel_error = self.confirm_kill(query_id).await;
                     break;
                 }
                 c = cursor.next() => c.context("reading result stream")?,
@@ -200,6 +207,24 @@ impl ClickHouseDb {
         }
 
         Ok(out)
+    }
+
+    /// Kill, and say why if it could not.
+    ///
+    /// `None` means the server accepted it. Anything else is the reason,
+    /// and the caller must show it rather than report a clean cancel:
+    /// an identity without `KILL QUERY` gets a refusal here, and
+    /// "cancelled" would be a lie that leaves a query running.
+    async fn confirm_kill(&self, query_id: &str) -> Option<String> {
+        if query_id.is_empty() {
+            return Some("no query id, so the server cannot be told which".into());
+        }
+        // boxed because `kill` issues its own query through this same
+        // path, which is a recursive async fn without it
+        match Box::pin(self.kill(query_id)).await {
+            Ok(()) => None,
+            Err(e) => Some(format!("{e:#}")),
+        }
     }
 
     /// Stop the query server-side. Dropping the read future does not.
