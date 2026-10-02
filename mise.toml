@@ -5,7 +5,7 @@
 # stack here is for interactive development.
 
 [tools]
-rust = "1.98"
+rust = "1.99"
 
 [env]
 COMPOSE = "docker compose -f dev/compose.yaml"
