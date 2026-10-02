@@ -124,11 +124,48 @@ async fn open(profile: Option<&str>) -> Result<Opened> {
         ));
     }
 
-    let cfg = Config::load(&path)?;
-    let name = cfg.select(profile)?.0.to_string();
-    // before the terminal is touched: a keymap that cannot be read is a
-    // broken config, and the error has to land on a normal screen
-    let langmap = LangMap::from_config(&cfg.keys)?;
+    // A file adit cannot read must not stop adit starting. The error is
+    // reported and the application comes up with nothing connected,
+    // because exiting to a shell with one line of complaint leaves the
+    // person with the broken file and no tool to look at it with.
+    // `--dump` still fails: it bails when there is no connection.
+    let cfg = match Config::load(&path) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return Ok((
+                Registry::new(Config::default()),
+                String::new(),
+                Err(e),
+                LangMap::default(),
+            ));
+        }
+    };
+    // Same for the keymap. Keymap validation made a bad `[keys]` section an error
+    // rather than something silently skipped, and it still is — but
+    // reporting it on the status bar is not silent, and refusing to open
+    // is not a fix anyone can act on.
+    let langmap = match LangMap::from_config(&cfg.keys) {
+        Ok(m) => m,
+        Err(e) => {
+            return Ok((
+                Registry::new(cfg),
+                String::new(),
+                Err(e),
+                LangMap::default(),
+            ));
+        }
+    };
+    let name = match cfg.select(profile) {
+        Ok((name, _)) => name.to_string(),
+        Err(e) => {
+            return Ok((
+                Registry::new(cfg),
+                String::new(),
+                Err(e),
+                LangMap::default(),
+            ));
+        }
+    };
     let mut reg = Registry::new(cfg);
     // the registry resolves the password and verifies a read-only guard, so a
     // profile that asked for read-only and did not get it fails here

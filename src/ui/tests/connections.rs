@@ -534,3 +534,32 @@ fn declining_the_offer_writes_nothing() {
     assert!(a.confirm.is_none(), "the question should be answered");
     assert!(!path.exists(), "declining wrote a file anyway");
 }
+
+/// A config adit cannot read must not stop adit starting. Exiting to a
+/// shell with one line of complaint leaves someone holding a broken file
+/// and no tool to look at it with — and the TUI is where they would fix
+/// it. The failure shows in the status bar instead.
+#[test]
+fn a_broken_config_leaves_the_app_usable_and_says_why() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    // the shape `open()` hands to `run()` when the config will not parse:
+    // no connection, and the reason to show
+    a.db = None;
+    a.status = "parsing config.toml: TOML parse error at line 1".into();
+
+    // the panes still draw rather than panicking on a missing connection
+    let screen = render(&mut a, 100, 30);
+    assert!(
+        screen.contains("TOML parse error"),
+        "the reason must be visible:\n{screen}"
+    );
+
+    // and running a query says what is wrong rather than panicking
+    press(&mut a, " l");
+    press_keys(&mut a, &[key('e', true)]);
+    assert!(
+        a.status.contains("not connected") || a.status.contains("TOML"),
+        "got {:?}",
+        a.status
+    );
+}
