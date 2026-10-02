@@ -15,7 +15,9 @@
 
 use super::dev_config;
 use adit::conn::Registry;
+use adit::db::{CELL_CAP, Db, ROW_CAP, TOTAL_BYTES_CAP};
 use anyhow::{Result, ensure};
+use std::time::Instant;
 
 /// A query per engine that answers for a while and then fails.
 ///
@@ -67,9 +69,118 @@ pub async fn stream_check() -> Result<()> {
         }
     }
 
+    for (name, phase) in [
+        ("flood rows", flood_rows(&mut reg).await),
+        ("flood bytes", flood_bytes(&mut reg).await),
+    ] {
+        match phase {
+            Ok(note) => println!("  {name:<12} PASS ({note})"),
+            Err(why) => {
+                println!("  {name:<12} FAIL ({why:#})");
+                failures += 1;
+            }
+        }
+    }
+
     ensure!(failures == 0, "{failures} engine(s) failed");
     println!("\n  stream-check: PASS");
     Ok(())
+}
+
+/// A producer far faster than anything that reads it: ten million
+/// narrow rows, where the row cap is what stops it.
+///
+/// The caps are unit-tested against synthetic rows; this asks a real
+/// server for more than adit will hold and checks the budget is what
+/// actually stops it. The failure being guarded is not a wrong number —
+/// it is adit reading ten million rows into memory because the cap was
+/// only ever exercised by a fixture that never reached it.
+async fn flood_rows(reg: &mut Registry) -> Result<String> {
+    let db = reg.acquire("ch-dev").await?;
+    let started = Instant::now();
+    let r = db
+        .query("SELECT number, toString(number) FROM numbers(10000000)")
+        .await?;
+    let took = started.elapsed();
+
+    ensure!(
+        r.truncated,
+        "ten million rows came back as a complete result of {}",
+        r.rows.len()
+    );
+    ensure!(
+        r.rows.len() <= ROW_CAP,
+        "kept {} rows against a cap of {ROW_CAP}",
+        r.rows.len()
+    );
+    let bytes: usize = r.rows.iter().flatten().map(String::len).sum();
+    ensure!(
+        bytes <= TOTAL_BYTES_CAP,
+        "kept {bytes} bytes against a cap of {TOTAL_BYTES_CAP}"
+    );
+    // it has to stop early rather than read the lot and then discard it
+    ensure!(
+        took < std::time::Duration::from_secs(20),
+        "took {took:?}, which is long enough to suspect it read everything"
+    );
+
+    // and the connection is still usable: stopping mid-stream must not
+    // leave the socket in a state the next query trips over
+    let after: &Db = &db;
+    ensure!(
+        after.query("SELECT 1").await?.rows.len() == 1,
+        "the connection did not survive"
+    );
+
+    Ok(format!(
+        "stopped at {} rows / {bytes} bytes in {took:?}",
+        r.rows.len()
+    ))
+}
+
+/// The same flood by weight rather than by count.
+///
+/// `flood_rows` is stopped by the row cap long before memory is at
+/// stake, which means it never exercises the cap that actually bounds
+/// memory. A thousand rows of a hundred thousand characters is well
+/// under the row cap and a hundred megabytes of text — so if the byte
+/// budget is wrong, this is where it shows and the other phase cannot.
+async fn flood_bytes(reg: &mut Registry) -> Result<String> {
+    let db = reg.acquire("ch-dev").await?;
+    let started = Instant::now();
+    let r = db
+        .query("SELECT number, repeat('x', 100000) FROM numbers(1000)")
+        .await?;
+    let took = started.elapsed();
+
+    ensure!(
+        r.rows.len() < ROW_CAP,
+        "{} rows means the row cap stopped this, not the byte cap",
+        r.rows.len()
+    );
+    ensure!(r.truncated, "a hundred megabytes came back as complete");
+
+    let bytes: usize = r.rows.iter().flatten().map(String::len).sum();
+    ensure!(
+        bytes <= TOTAL_BYTES_CAP + CELL_CAP,
+        "kept {bytes} bytes against a cap of {TOTAL_BYTES_CAP}"
+    );
+    // every oversized cell is cut, and says it was
+    let cut = r
+        .rows
+        .iter()
+        .flatten()
+        .filter(|c| c.ends_with(adit::db::ELIDED))
+        .count();
+    ensure!(
+        cut > 0,
+        "no cell was marked as cut, so the cell cap did nothing"
+    );
+
+    Ok(format!(
+        "stopped at {} rows / {bytes} bytes in {took:?}, {cut} cells marked cut",
+        r.rows.len()
+    ))
 }
 
 async fn one(reg: &mut Registry, e: &Engine) -> Result<&'static str> {
