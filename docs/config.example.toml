@@ -3,9 +3,16 @@
 # This file holds references to credentials, never credential values.
 # Passwords come from `password_command` (stdout) or `password_env`.
 #
-# The three below are the throwaway `mise run up` stack; their password is
-# literally "adit" and is already in dev/compose.yaml, so `printf` is fine
-# here and nowhere else.
+# The three below point at the throwaway `mise run up` stack, on loopback
+# only; their password is literally "adit" and is already in
+# dev/compose.yaml, so `printf` is fine here and nowhere else. They are
+# worked examples to edit, not databases you have.
+#
+# adit will write this file for you if you have none: `␣p` offers it when
+# there is no config. That is why nothing here is read-write and nothing
+# points off this machine — a config adit wrote must not hand anyone a
+# writable connection they did not ask for. The dev stack's own profiles,
+# which do need writes for the checks, live in dev/xdg/adit/config.toml.
 
 # Read-only unless a profile says otherwise. The wrong default here is a
 # write to the wrong database; the right one costs one keystroke (^R) to undo.
@@ -15,7 +22,6 @@ default_profile = "ch-dev"
 
 [profiles.ch-dev]
 backend = "clickhouse"
-read_only = false
 url = "http://127.0.0.1:18123"
 user = "adit"
 database = "adit_dev"
@@ -23,7 +29,6 @@ password_command = "printf adit"
 
 [profiles.pg-dev]
 backend = "postgres"
-read_only = false
 # no credentials in the url: user and password_command are applied to the
 # connection, so the same three fields mean the same thing on every backend
 url = "postgres://127.0.0.1:15432/adit_dev"
@@ -32,7 +37,6 @@ password_command = "printf adit"
 
 [profiles.my-dev]
 backend = "mysql"
-read_only = false
 # these servers require TLS but present a self-signed certificate that
 # Rust's TLS stack rejects, so: encrypt, do not verify
 url = "mysql://127.0.0.1:13306/adit_dev?ssl-mode=REQUIRED"

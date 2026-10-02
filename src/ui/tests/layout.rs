@@ -59,7 +59,7 @@ fn a_confirm_takes_translated_keys_over_insert_mode() {
     let mut a = app(Focus::Editor, EditorMode::Insert);
     a.confirm = Some(Confirm {
         question: "make PRODUCTION pg-prod writable?  y / n".into(),
-        access: Access::ReadWrite,
+        action: Pending::Reopen(Access::ReadWrite),
     });
     // `т` is the n key; answering no avoids reopening a connection, and
     // proves the same translation — an untranslated `т` leaves it open

@@ -69,7 +69,7 @@ fn q_does_not_quit_while_a_question_is_pending() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
     a.confirm = Some(Confirm {
         question: "make PRODUCTION x writable?  y / n".into(),
-        access: Access::ReadWrite,
+        action: Pending::Reopen(Access::ReadWrite),
     });
     assert!(!keys::quits(&a, &key('q', false)));
     assert!(keys::quits(&a, &key('c', true)));

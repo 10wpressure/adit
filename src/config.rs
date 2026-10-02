@@ -136,6 +136,42 @@ pub struct Config {
     pub keys: Keys,
 }
 
+/// The commented reference config, compiled in.
+///
+/// The same bytes as `docs/config.example.toml` rather than a second
+/// copy: a generator and a shipped example that drift apart is worse
+/// than having only one of them.
+pub const EXAMPLE: &str = include_str!("../docs/config.example.toml");
+
+/// Write the reference config, refusing to touch one that already exists.
+///
+/// `0600` from the start rather than written and then chmodded: between
+/// those two calls the file is readable by everyone, and this is the file
+/// that will hold the commands that fetch credentials.
+pub fn write_example(path: &Path) -> Result<()> {
+    use std::io::Write;
+    if path.exists() {
+        bail!("{} already exists; not overwriting it", path.display());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut f = options
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    f.write_all(EXAMPLE.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
 impl Config {
     /// `$XDG_CONFIG_HOME/adit` or `~/.config/adit` when present, else the
     /// platform default. Terminal tools live in `~/.config` even on macOS,
@@ -480,6 +516,86 @@ password_env = "ADIT_TEST_PW"
         let s = run_secret_command_within("printf hunter2", Duration::from_secs(5))
             .expect("a fast command must succeed");
         assert_eq!(s.expose(), "hunter2");
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("adit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("adit/config.toml")
+    }
+
+    /// The whole point: what adit writes is a config adit can read. A
+    /// template that does not parse would be discovered by a user, in
+    /// the one moment they have nothing else to fall back on.
+    #[test]
+    fn the_written_config_parses() {
+        let path = scratch("write");
+        write_example(&path).expect("writing");
+        let cfg = Config::load(&path).expect("the template must parse");
+
+        // Two properties a file adit wrote must have, because the person
+        // reading it has not reviewed it yet.
+        assert!(
+            cfg.default_access.is_read_only(),
+            "a config adit wrote must default to read-only"
+        );
+        for (name, p) in &cfg.profiles {
+            assert_ne!(
+                p.read_only,
+                Some(false),
+                "{name} grants writes in a file adit wrote for someone"
+            );
+            assert!(
+                p.url.contains("127.0.0.1"),
+                "{name} points off this machine: {}",
+                p.url
+            );
+        }
+        std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).ok();
+    }
+
+    /// It holds the commands that fetch credentials, so it must never be
+    /// world-readable — not even for the instant between create and
+    /// chmod, which is why it is created with the mode rather than given
+    /// one afterwards.
+    #[cfg(unix)]
+    #[test]
+    fn the_written_config_is_private_from_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = scratch("mode");
+        write_example(&path).expect("writing");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode was {mode:o}");
+        std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).ok();
+    }
+
+    /// Someone's real config, with their real credential commands in it,
+    /// must survive a stray keystroke.
+    #[test]
+    fn an_existing_config_is_never_overwritten() {
+        let path = scratch("keep");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "default_profile = \"mine\"\n").unwrap();
+
+        let e = write_example(&path).expect_err("it must refuse");
+        assert!(format!("{e:#}").contains("already exists"), "{e:#}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "default_profile = \"mine\"\n",
+            "the existing file was touched"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).ok();
+    }
+
+    /// One template, not two that drift.
+    #[test]
+    fn the_template_is_the_shipped_example() {
+        assert_eq!(EXAMPLE, include_str!("../docs/config.example.toml"));
+        assert!(EXAMPLE.contains("[profiles."), "it should show the shape");
+        assert!(
+            EXAMPLE.contains("password_command"),
+            "and the thing it exists to teach"
+        );
     }
 
     #[test]

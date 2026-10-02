@@ -2,12 +2,11 @@
 
 use super::{
     App, Msg, accept_completion, after_typing, answer, copy_to_clipboard, export_clipboard,
-    export_file, open_menu, request_access, request_switch, selected_cell, selected_row,
-    spawn_databases, spawn_structure, spawn_tables, start_query,
+    export_file, open_menu, open_profiles, request_access, request_switch, selected_cell,
+    selected_row, spawn_databases, spawn_structure, spawn_tables, start_query,
 };
 use crate::conn::Registry;
 use crate::ui::catalog::Node;
-use crate::ui::picker::Picker;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use edtui::{EditorMode, EditorState, Lines};
 use std::sync::Arc;
@@ -311,7 +310,7 @@ fn run_leader(
                 app.focus = to;
             }
         }
-        Cmd::Profiles => app.picker = Some(Picker::open(&app.profiles, &app.active)),
+        Cmd::Profiles => open_profiles(app, &crate::config::Config::path()),
         Cmd::SwapAccess => request_access(app, reg, tx, crate::ui::leader::other(app.access)),
         Cmd::PreviousConnection => match app.previous.clone() {
             Some(name) => request_switch(app, reg, tx, name),

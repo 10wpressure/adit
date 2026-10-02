@@ -149,6 +149,17 @@ impl Registry {
         self.session_access
     }
 
+    /// Replace the profile list with a newly loaded config.
+    ///
+    /// Open connections are left alone. The only case this serves is a
+    /// config written where there was none, so the one live connection is
+    /// the local fallback — still usable until the user switches away,
+    /// and not worth closing underneath them.
+    pub fn adopt(&mut self, config: Config) {
+        self.default_access = config.default_access;
+        self.profiles = config.profiles;
+    }
+
     pub fn rows(&self) -> Vec<ProfileRow> {
         self.names()
             .into_iter()

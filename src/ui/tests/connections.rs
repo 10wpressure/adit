@@ -484,3 +484,53 @@ async fn opening_a_table_never_destroys_a_written_query() {
     assert_eq!(a.sql(), "SELECT a, b FROM `db`.`users`");
     assert!(a.running.is_none(), "an inserted name should not run");
 }
+
+/// With no config `␣p` used to show a one-item picker with nothing to
+/// switch to, which reads as a broken picker rather than an empty
+/// config. It offers to write one instead.
+#[test]
+fn a_missing_config_is_offered_rather_than_picked_from() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let missing = std::env::temp_dir().join("adit-nothing-here/config.toml");
+
+    open_profiles(&mut a, &missing);
+    let confirm = a.confirm.as_ref().expect("an offer");
+    assert!(
+        confirm.question.contains("create one"),
+        "{}",
+        confirm.question
+    );
+    assert!(a.picker.is_none(), "no picker over an empty config");
+}
+
+/// And with one, it is the picker as before.
+#[test]
+fn an_existing_config_still_opens_the_picker() {
+    let dir = std::env::temp_dir().join(format!("adit-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(&path, "").unwrap();
+
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    open_profiles(&mut a, &path);
+    assert!(
+        a.picker.is_some(),
+        "a config exists, so pick between profiles"
+    );
+    assert!(a.confirm.is_none());
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Declining must not write anything.
+#[test]
+fn declining_the_offer_writes_nothing() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let path =
+        std::env::temp_dir().join(format!("adit-declined-{}/config.toml", std::process::id()));
+    open_profiles(&mut a, &path);
+
+    press(&mut a, "n");
+    assert!(a.confirm.is_none(), "the question should be answered");
+    assert!(!path.exists(), "declining wrote a file anyway");
+}

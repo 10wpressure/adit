@@ -68,6 +68,8 @@ enum Work {
     /// discard the handle that would have cancelled it
     Query(Box<Result<QueryResult, String>>),
     Status(String),
+    /// the profile list changed under us
+    Profiles(Vec<ProfileRow>),
     Connected(String, Arc<Db>),
     SwitchFailed(String, String),
     Reopened(Access, Arc<Db>),
@@ -163,7 +165,19 @@ struct App {
 /// mistake, so it asks first. Tightening never does.
 pub(crate) struct Confirm {
     pub question: String,
-    pub(crate) access: Access,
+    pub(crate) action: Pending,
+}
+
+/// What a `y` would do. Two things ask before acting, and they are not
+/// the same kind of thing, so the answer has to carry which.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Pending {
+    /// reopen the connection at this access level
+    Reopen(Access),
+    /// write the reference config at this path, where there is none.
+    /// The path is carried rather than recomputed so the question and
+    /// the action cannot disagree about which file they mean.
+    CreateConfig(std::path::PathBuf),
 }
 
 impl App {
@@ -436,6 +450,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
                 app.status = format!("{parent}: {} tables", names.len());
             }
         }
+        Work::Profiles(rows) => profiles_reloaded(app, rows),
         Work::Status(s) => {
             app.busy = app.running.is_some();
             app.status = s;
@@ -968,7 +983,7 @@ fn request_access(
     if production && access == Access::ReadWrite {
         app.confirm = Some(Confirm {
             question: format!("make PRODUCTION {} writable?  y / n", app.active),
-            access,
+            action: Pending::Reopen(access),
         });
         return;
     }
@@ -978,11 +993,72 @@ fn request_access(
 /// Answer a pending question. `yes` runs the action it was guarding.
 fn answer(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, yes: bool) {
     let Some(c) = app.confirm.take() else { return };
-    if yes {
-        reopen(app, reg, tx, c.access);
-    } else {
-        app.status = format!("left {}", verbose(app.access));
+    match (yes, c.action) {
+        (true, Pending::Reopen(access)) => reopen(app, reg, tx, access),
+        (true, Pending::CreateConfig(path)) => create_config(app, reg, tx, path),
+        (false, Pending::Reopen(_)) => app.status = format!("left {}", verbose(app.access)),
+        (false, Pending::CreateConfig(_)) => app.status = "left it alone".into(),
     }
+}
+
+/// A freshly written config's profiles.
+fn profiles_reloaded(app: &mut App, rows: Vec<ProfileRow>) {
+    app.status = format!("{} profiles loaded", rows.len());
+    app.profiles = rows;
+}
+
+/// `␣p`: pick a profile, or offer to write a config when there is none.
+///
+/// `path` is passed rather than read from `Config::path()` here, so the
+/// branch can be exercised without reaching for the real one — and so
+/// the question and the write cannot end up naming different files.
+fn open_profiles(app: &mut App, path: &std::path::Path) {
+    if path.exists() {
+        app.picker = Some(crate::ui::picker::Picker::open(&app.profiles, &app.active));
+        return;
+    }
+    // With no config there is nothing to pick between: adit fell back to
+    // a local ClickHouse and listed it alone, which reads as a broken
+    // picker rather than an empty config.
+    app.confirm = Some(Confirm {
+        question: format!("no config at {} — create one?  y / n", path.display()),
+        action: Pending::CreateConfig(path.to_path_buf()),
+    });
+}
+
+/// Write the reference config, then pick up the profiles in it.
+///
+/// Not a wizard: adit writes the file it already ships as an example and
+/// says where. Editing it is the editor's job, and the task that started
+/// this project is explicit that config must work without a wizard.
+fn create_config(
+    app: &mut App,
+    reg: &Arc<Mutex<Registry>>,
+    tx: &mpsc::Sender<Msg>,
+    path: std::path::PathBuf,
+) {
+    if let Err(e) = crate::config::write_example(&path) {
+        app.status = format!("{e:#}");
+        return;
+    }
+    app.status = format!("wrote {} — edit it, then ␣p", path.display());
+
+    let (reg, tx) = (reg.clone(), tx.clone());
+    let origin = app.origin(&app.active);
+    tokio::spawn(async move {
+        // reading it back rather than trusting what was written: a
+        // template that does not parse is a bug worth hearing about from
+        // the same path a hand-edited file would report it
+        let work = match crate::config::Config::load(&path) {
+            Ok(cfg) => {
+                let mut guard = reg.lock().await;
+                guard.adopt(cfg);
+                Work::Profiles(guard.rows())
+            }
+            Err(e) => Work::Status(format!("wrote it, but could not read it back: {e:#}")),
+        };
+        let _ = tx.send(Msg::Work(origin, work)).await;
+    });
 }
 
 fn reopen(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, access: Access) {
