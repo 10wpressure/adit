@@ -89,6 +89,10 @@ jobs:
         env:
           XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
         run: ./target/debug/adit --cross-engine-check
+      - name: a query that fails after it has started answering
+        env:
+          XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
+        run: ./target/debug/adit --stream-check
       - name: one structure view over three catalogs
         env:
           XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg

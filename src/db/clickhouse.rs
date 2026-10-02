@@ -3,7 +3,7 @@
 
 use super::access::{Access, CLICKHOUSE_READONLY};
 use super::{QUERY_TIMEOUT, QueryResult, ROW_CAP, render_cell};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clickhouse::{Client, Compression};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -185,6 +185,20 @@ impl ClickHouseDb {
             }
         }
 
+        // A query that fails after it has started sending writes the
+        // exception into the stream as one more row. Without this, five
+        // thousand good rows and a failure read as a successful result
+        // of five thousand and one — the error disguised as data, which
+        // is worse than an error.
+        if !out.truncated
+            && let Some(why) = out
+                .rows
+                .last()
+                .and_then(|r| exception(r, out.columns.len()))
+        {
+            bail!("the query failed after {} rows: {why}", out.rows.len() - 1);
+        }
+
         Ok(out)
     }
 
@@ -233,6 +247,22 @@ impl ClickHouseDb {
     }
 }
 
+/// Is this trailing row `ClickHouse`'s exception rather than data?
+///
+/// Two signals, because neither alone is enough. `JSONCompactEachRow`
+/// gives every data row exactly as many cells as there are columns, so a
+/// different count is already malformed — but a one-column query's
+/// exception has one cell and matches by arity. The text pattern covers
+/// that, and is only ever consulted for the *last* row of a finished
+/// stream, so a cell that merely contains this text is still read as the
+/// data it is.
+fn exception(cells: &[String], columns: usize) -> Option<&str> {
+    let odd = cells.len() != columns;
+    let looks =
+        cells.len() == 1 && cells[0].starts_with("Code: ") && cells[0].contains("DB::Exception");
+    (odd || looks).then(|| cells.first().map(String::as_str))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,5 +299,45 @@ mod stream_tests {
         assert!(!r.truncated);
         assert!(!r.cancelled);
         assert!(r.rows.is_empty(), "a zero-row result carried {:?}", r.rows);
+    }
+}
+
+#[cfg(test)]
+mod late_error_tests {
+    use super::exception;
+
+    /// What `ClickHouse` actually sends, measured 2026-10-03: five
+    /// thousand rows, then the exception as row five thousand and one.
+    #[test]
+    fn an_exception_row_is_not_data() {
+        let row = ["Code: 395. DB::Exception: boom: while executing ...".to_string()];
+        assert!(
+            exception(&row, 2).is_some(),
+            "a one-cell row in a two-column result"
+        );
+
+        // and for a one-column query, where the arity matches
+        let row = ["Code: 395. DB::Exception: boom".to_string()];
+        assert!(
+            exception(&row, 1).is_some(),
+            "the text is the only signal here"
+        );
+    }
+
+    /// The text is only ever consulted for the last row of a finished
+    /// stream, but a cell that merely looks like one must still be data
+    /// when the shape is right.
+    #[test]
+    fn data_that_mentions_an_exception_is_still_data() {
+        let two: [String; 2] = ["a".into(), "b".into()];
+        assert!(exception(&two, 2).is_none());
+        let one: [String; 1] = ["42".into()];
+        assert!(exception(&one, 1).is_none());
+        // a real value that happens to carry the words
+        let looks: [String; 2] = ["see Code: 1".into(), "DB::Exception".into()];
+        assert!(
+            exception(&looks, 2).is_none(),
+            "two cells in a two-column result is a row"
+        );
     }
 }
