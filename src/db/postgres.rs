@@ -16,6 +16,11 @@ use tokio_util::sync::CancellationToken;
 pub struct PgDb {
     pool: sqlx::PgPool,
     access: Access,
+    /// which database this connection is bound to, asked of the server
+    /// rather than read off the URL — urls arrive from `url_command`, in
+    /// JDBC and Go forms, and with `Creds.database` overriding them, so
+    /// the server is the only source that is right in every case
+    database: String,
 }
 
 impl PgDb {
@@ -45,7 +50,54 @@ impl PgDb {
             .connect_with(opts)
             .await
             .with_context(|| format!("connecting to {}", super::redact_url(url)))?;
-        Ok(Self { pool, access })
+        let database: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(&pool)
+            .await
+            .context("asking which database this connection is bound to")?;
+        Ok(Self {
+            pool,
+            access,
+            database,
+        })
+    }
+
+    /// Postgres cannot query across databases, so this is the only one
+    /// this connection can reach.
+    pub fn database(&self) -> &str {
+        &self.database
+    }
+
+    /// Databases this role may actually open. `datallowconn` and the
+    /// template flag are not enough: a restricted role sees rows it
+    /// cannot connect to, and offering those is offering a failure.
+    pub async fn databases_on_server(&self) -> Result<Vec<String>> {
+        let r = self
+            .query_cancellable(
+                "SELECT datname FROM pg_database \
+                 WHERE datallowconn AND NOT datistemplate \
+                   AND has_database_privilege(datname, 'CONNECT') \
+                 ORDER BY datname",
+                "",
+                &CancellationToken::new(),
+                super::QUERY_TIMEOUT,
+            )
+            .await?;
+        Ok(r.rows.into_iter().filter_map(|mut c| c.pop()).collect())
+    }
+
+    /// Schemas of the connected database.
+    pub async fn schemas(&self) -> Result<Vec<String>> {
+        let r = self
+            .query_cancellable(
+                "SELECT nspname FROM pg_namespace \
+                 WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema' \
+                 ORDER BY nspname",
+                "",
+                &CancellationToken::new(),
+                super::QUERY_TIMEOUT,
+            )
+            .await?;
+        Ok(r.rows.into_iter().filter_map(|mut c| c.pop()).collect())
     }
 
     pub fn access(&self) -> Access {
@@ -205,18 +257,7 @@ impl PgDb {
     }
 
     pub async fn databases(&self) -> Result<Vec<String>> {
-        // schemas, not databases: a connection is bound to one database
-        let r = self
-            .query_cancellable(
-                "SELECT nspname FROM pg_namespace \
-                 WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema' \
-                 ORDER BY nspname",
-                "",
-                &CancellationToken::new(),
-                super::QUERY_TIMEOUT,
-            )
-            .await?;
-        Ok(r.rows.into_iter().filter_map(|mut c| c.pop()).collect())
+        self.databases_on_server().await
     }
 
     /// Columns, types, nullability and key membership.

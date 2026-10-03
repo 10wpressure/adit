@@ -13,10 +13,69 @@
 
 use std::collections::HashMap;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum Node {
-    Database { name: String, expanded: bool },
-    Table { database: String, name: String },
+    Database {
+        name: String,
+        expanded: bool,
+    },
+    /// Postgres only: `database → schema → table`. The others have two
+    /// levels and never produce one of these.
+    Schema {
+        database: String,
+        name: String,
+        expanded: bool,
+    },
+    Table {
+        /// the database it lives in. Not the SQL qualifier on Postgres —
+        /// `"adit_dev"."orders"` is a cross-database reference there and
+        /// is rejected — so it is kept apart from `qualifier` rather than
+        /// doubling as it.
+        database: String,
+        /// what actually qualifies this table in SQL: the schema where
+        /// there is one, the database where there is not. Every `quote`,
+        /// `structure` and completion lookup uses this and only this.
+        qualifier: String,
+        name: String,
+    },
+}
+
+impl Node {
+    /// How deep this row sits, so collapsing can take everything under
+    /// it without knowing what kinds of node those are.
+    pub fn depth(&self) -> usize {
+        match self {
+            Node::Database { .. } => 0,
+            Node::Schema { .. } => 1,
+            // under a schema when there is one, under the database when
+            // there is not
+            Node::Table {
+                database,
+                qualifier,
+                ..
+            } => {
+                if database == qualifier {
+                    1
+                } else {
+                    2
+                }
+            }
+        }
+    }
+
+    pub fn is_expanded(&self) -> bool {
+        match self {
+            Node::Database { expanded, .. } | Node::Schema { expanded, .. } => *expanded,
+            Node::Table { .. } => false,
+        }
+    }
+
+    fn set_expanded(&mut self, to: bool) {
+        match self {
+            Node::Database { expanded, .. } | Node::Schema { expanded, .. } => *expanded = to,
+            Node::Table { .. } => {}
+        }
+    }
 }
 
 #[derive(Default)]
@@ -52,32 +111,77 @@ impl Catalog {
         self.loaded = true;
     }
 
-    /// Insert a database's tables after it and mark it expanded.
-    pub fn expand_at(&mut self, i: usize, db: &str, tables: &[String]) {
-        self.epoch += 1;
-        if let Some(Node::Database { expanded, .. }) = self.nodes.get_mut(i) {
-            *expanded = true;
-        }
-        let kids: Vec<Node> = tables
+    /// Where a database or schema of this name sits, if it is on screen.
+    pub fn position_of(&self, qualifier: &str) -> Option<usize> {
+        self.nodes.iter().position(|n| match n {
+            Node::Database { name, .. } | Node::Schema { name, .. } => name == qualifier,
+            Node::Table { .. } => false,
+        })
+    }
+
+    /// Table rows under `qualifier`, carrying the database they belong
+    /// to so stage two can tell two `public` schemas apart.
+    pub fn table_nodes(&self, qualifier: &str, tables: &[String]) -> Vec<Node> {
+        let database = match self.nodes.iter().find(|n| match n {
+            Node::Schema { name, .. } => name == qualifier,
+            _ => false,
+        }) {
+            Some(Node::Schema { database, .. }) => database.clone(),
+            // two-level engine: the qualifier is the database
+            _ => qualifier.to_string(),
+        };
+        tables
             .iter()
             .map(|name| Node::Table {
-                database: db.to_string(),
+                database: database.clone(),
+                qualifier: qualifier.to_string(),
                 name: name.clone(),
             })
-            .collect();
+            .collect()
+    }
+
+    /// Schema rows under a database.
+    pub fn schema_nodes(database: &str, schemas: &[String]) -> Vec<Node> {
+        schemas
+            .iter()
+            .map(|name| Node::Schema {
+                database: database.to_string(),
+                name: name.clone(),
+                expanded: false,
+            })
+            .collect()
+    }
+
+    /// Insert children after `i` and mark that node expanded.
+    ///
+    /// One function for both levels: a database's schemas, a schema's
+    /// tables, or a database's tables where the engine has no schemas.
+    pub fn expand_at(&mut self, i: usize, kids: Vec<Node>) {
+        self.epoch += 1;
+        if let Some(n) = self.nodes.get_mut(i) {
+            n.set_expanded(true);
+        }
         let mut tail = self.nodes.split_off(i + 1);
         self.nodes.extend(kids);
         self.nodes.append(&mut tail);
     }
 
-    /// Drop a database's table rows and mark it collapsed.
-    pub fn collapse_at(&mut self, i: usize, db: &str) {
+    /// Drop everything under `i` and mark it collapsed.
+    ///
+    /// By depth, not by kind. Draining while the next node is a `Table`
+    /// of the right database stopped at the first `Schema` and left a
+    /// database's schemas — and their tables — on screen under a row
+    /// that claimed to be closed.
+    pub fn collapse_at(&mut self, i: usize) {
         self.epoch += 1;
-        if let Some(Node::Database { expanded, .. }) = self.nodes.get_mut(i) {
-            *expanded = false;
+        let Some(depth) = self.nodes.get(i).map(Node::depth) else {
+            return;
+        };
+        if let Some(n) = self.nodes.get_mut(i) {
+            n.set_expanded(false);
         }
         let mut end = i + 1;
-        while matches!(self.nodes.get(end), Some(Node::Table { database, .. }) if database == db) {
+        while self.nodes.get(end).is_some_and(|n| n.depth() > depth) {
             end += 1;
         }
         self.nodes.drain(i + 1..end);
@@ -101,7 +205,14 @@ mod tests {
                 Node::Database { name, expanded } => {
                     format!("{name}{}", if *expanded { "+" } else { "-" })
                 }
-                Node::Table { database, name } => format!("{database}.{name}"),
+                Node::Schema {
+                    database,
+                    name,
+                    expanded,
+                } => format!("{database}/{name}{}", if *expanded { "+" } else { "-" }),
+                Node::Table {
+                    qualifier, name, ..
+                } => format!("{qualifier}.{name}"),
             })
             .collect()
     }
@@ -109,17 +220,20 @@ mod tests {
     #[test]
     fn expand_inserts_children_after_the_database() {
         let mut c = catalog();
-        c.expand_at(0, "a", &["t1".into(), "t2".into()]);
+        let kids = c.table_nodes("a", &["t1".into(), "t2".into()]);
+        c.expand_at(0, kids);
         assert_eq!(labels(&c), ["a+", "a.t1", "a.t2", "b-"]);
     }
 
     #[test]
     fn collapse_removes_only_its_own_children() {
         let mut c = catalog();
-        c.expand_at(0, "a", &["t1".into()]);
-        c.expand_at(2, "b", &["t9".into()]);
+        let kids = c.table_nodes("a", &["t1".into()]);
+        c.expand_at(0, kids);
+        let kids = c.table_nodes("b", &["t9".into()]);
+        c.expand_at(2, kids);
         assert_eq!(labels(&c), ["a+", "a.t1", "b+", "b.t9"]);
-        c.collapse_at(0, "a");
+        c.collapse_at(0);
         assert_eq!(labels(&c), ["a-", "b+", "b.t9"]);
     }
 
@@ -127,16 +241,53 @@ mod tests {
     fn expand_collapse_round_trips() {
         let mut c = catalog();
         let before = labels(&c);
-        c.expand_at(0, "a", &["t1".into(), "t2".into()]);
-        c.collapse_at(0, "a");
+        let kids = c.table_nodes("a", &["t1".into(), "t2".into()]);
+        c.expand_at(0, kids);
+        c.collapse_at(0);
         assert_eq!(labels(&c), before);
     }
 
     #[test]
     fn collapsing_an_empty_database_is_a_no_op() {
         let mut c = catalog();
-        c.collapse_at(0, "a");
+        c.collapse_at(0);
         assert_eq!(labels(&c), ["a-", "b-"]);
+    }
+
+    /// Collapsing a Postgres database has to take its schemas *and
+    /// their tables*. Draining while the next node is a table of the
+    /// right database stopped at the first schema and left the whole
+    /// subtree on screen under a row that said it was closed.
+    #[test]
+    fn collapsing_a_database_takes_its_schemas_and_their_tables() {
+        let mut c = Catalog::default();
+        c.set_databases(vec!["adit_dev".into(), "other".into()]);
+        c.expand_at(
+            0,
+            Catalog::schema_nodes("adit_dev", &["public".into(), "reporting".into()]),
+        );
+        let kids = c.table_nodes("public", &["orders".into()]);
+        c.expand_at(1, kids);
+        let kids = c.table_nodes("reporting", &["daily".into()]);
+        c.expand_at(3, kids);
+        assert_eq!(
+            labels(&c),
+            [
+                "adit_dev+",
+                "adit_dev/public+",
+                "public.orders",
+                "adit_dev/reporting+",
+                "reporting.daily",
+                "other-"
+            ]
+        );
+
+        c.collapse_at(0);
+        assert_eq!(
+            labels(&c),
+            ["adit_dev-", "other-"],
+            "a schema or one of its tables survived the collapse"
+        );
     }
 
     #[test]

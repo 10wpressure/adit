@@ -20,7 +20,8 @@ use std::time::Duration;
 /// `level` is what `tables()` takes: Postgres is the only target with
 /// schemas, so its second level is `public`, not the database. Getting that
 /// wrong returns an empty list rather than an error, which is how the first
-/// version of this check read nothing at all and still reported a pass.
+/// version of this check read nothing at all and still reported a pass —
+/// and how it caught `databases()` changing meaning under it during catalog work.
 ///
 /// `marker` is a top-level name that engine must report. Table names are no
 /// use for telling the engines apart — the fixtures deliberately give
@@ -43,8 +44,12 @@ const ENGINES: [Engine; 3] = [
     },
     Engine {
         name: "pg-dev",
+        // `level` is the schema, because that is what `tables()` takes
+        // on Postgres; `marker` is a *database*, because the top level
+        // lists databases now. `postgres` is the distinctive one — a
+        // database of that name exists nowhere else.
         level: "public",
-        marker: "reporting",
+        marker: "postgres",
         has_schemas: true,
     },
     Engine {

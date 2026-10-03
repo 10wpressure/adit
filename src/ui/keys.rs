@@ -4,7 +4,8 @@
 use super::{
     App, Msg, accept_completion, after_typing, answer, copy_to_clipboard, disconnect,
     export_clipboard, export_file, offer_config, open_menu, request_access, request_switch,
-    selected_cell, selected_row, spawn_databases, spawn_structure, spawn_tables, start_query,
+    selected_cell, selected_row, spawn_databases, spawn_schemas, spawn_structure, spawn_tables,
+    start_query,
 };
 use crate::conn::Registry;
 use crate::ui::catalog::Node;
@@ -388,7 +389,10 @@ fn structure(app: &mut App, tx: &mpsc::Sender<Msg>) {
         .get(&profile)
         .and_then(|c| c.nodes.get(idx))
         .cloned();
-    let Some(Node::Table { database, name }) = node else {
+    let Some(Node::Table {
+        qualifier, name, ..
+    }) = node
+    else {
         app.status = "structure is for a table; ⏎ opens a database".into();
         return;
     };
@@ -399,9 +403,9 @@ fn structure(app: &mut App, tx: &mpsc::Sender<Msg>) {
         return;
     };
     app.busy = true;
-    app.status = format!("structure of {database}.{name}");
+    app.status = format!("structure of {qualifier}.{name}");
     let origin = app.origin(&profile);
-    spawn_structure(&db, tx, database, name, origin);
+    spawn_structure(&db, tx, qualifier, name, origin);
 }
 
 fn cursor(app: &App) -> Option<(String, Option<usize>)> {
@@ -460,8 +464,15 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
             let name = cursor(app).and_then(|(profile, idx)| {
                 let db = app.dbs.get(&profile)?;
                 match idx.and_then(|i| app.catalogs.get(&profile)?.nodes.get(i)) {
-                    Some(Node::Database { name, .. }) => Some(db.quote(&[name])),
-                    Some(Node::Table { database, name }) => Some(db.quote(&[database, name])),
+                    Some(Node::Database { name, .. } | Node::Schema { name, .. }) => {
+                        Some(db.quote(&[name]))
+                    }
+                    // the qualifier, never the database: on Postgres
+                    // "adit_dev"."orders" is a cross-database reference
+                    // and the server rejects it
+                    Some(Node::Table {
+                        qualifier, name, ..
+                    }) => Some(db.quote(&[qualifier, name])),
                     None => Some(profile.clone()),
                 }
             });
@@ -482,6 +493,54 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
         KeyCode::Enter | KeyCode::Char('o') => open_row(app, reg, tx),
         _ => {}
     }
+}
+
+/// `⏎` on a database row.
+///
+/// On an engine with schemas the children are schemas, and only the
+/// database this connection is bound to has any — Postgres cannot
+/// query across databases, so another one needs its own connection.
+/// Saying that is better than an empty row that looks broken.
+fn open_database(app: &mut App, tx: &mpsc::Sender<Msg>, profile: &str, idx: usize, name: String) {
+    let Some(db) = app.dbs.get(profile).cloned() else {
+        app.status = format!("{profile} is not open");
+        return;
+    };
+    match db.connected_database() {
+        Some(connected) if connected != name => {
+            app.status =
+                format!("{name} needs its own connection; this one is bound to {connected}");
+        }
+        Some(_) => {
+            app.busy = true;
+            app.status = format!("loading schemas of {name}…");
+            let origin = app.origin(profile);
+            let _ = idx;
+            spawn_schemas(&db, tx, name, origin);
+        }
+        // no schema level: a database's children are its tables
+        None => fetch_tables(app, tx, profile, &name),
+    }
+}
+
+/// Load a qualifier's tables, from cache where they are already known.
+fn fetch_tables(app: &mut App, tx: &mpsc::Sender<Msg>, profile: &str, qualifier: &str) {
+    let cached = app.catalog_of(profile).tables.get(qualifier).cloned();
+    if let Some(tables) = cached {
+        let cat = app.catalog_of(profile);
+        if let Some(i) = cat.position_of(qualifier) {
+            let kids = cat.table_nodes(qualifier, &tables);
+            cat.expand_at(i, kids);
+        }
+        return;
+    }
+    let Some(db) = app.dbs.get(profile).cloned() else {
+        return;
+    };
+    app.busy = true;
+    app.status = format!("loading {qualifier}…");
+    let origin = app.origin(profile);
+    spawn_tables(&db, tx, qualifier.to_string(), origin);
 }
 
 /// Refetch the catalog of the connection under the cursor.
@@ -537,25 +596,12 @@ fn open_row(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
         .and_then(|c| c.nodes.get(idx))
         .cloned();
     match node {
-        Some(Node::Database {
-            name,
-            expanded: true,
-        }) => app.catalog_of(&profile).collapse_at(idx, &name),
-        Some(Node::Database {
-            name,
-            expanded: false,
+        Some(n) if n.is_expanded() => app.catalog_of(&profile).collapse_at(idx),
+        Some(Node::Database { name, .. }) => open_database(app, tx, &profile, idx, name),
+        Some(Node::Schema { name, .. }) => fetch_tables(app, tx, &profile, &name),
+        Some(Node::Table {
+            qualifier, name, ..
         }) => {
-            let cached = app.catalog_of(&profile).tables.get(&name).cloned();
-            if let Some(tables) = cached {
-                app.catalog_of(&profile).expand_at(idx, &name, &tables);
-            } else if let Some(db) = app.dbs.get(&profile).cloned() {
-                app.busy = true;
-                app.status = format!("loading {name}…");
-                let origin = app.origin(&profile);
-                spawn_tables(&db, tx, name, origin);
-            }
-        }
-        Some(Node::Table { database, name }) => {
             // opening a table is a deliberate act, so this is one of the
             // two places `active` may move — and moving it carries the
             // query buffer, which is why the cursor alone never does.
@@ -567,7 +613,7 @@ fn open_row(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
                 app.swap_buffer(&profile);
                 app.active = profile;
             }
-            let quoted = db.quote(&[&database, &name]);
+            let quoted = db.quote(&[&qualifier, &name]);
             open_table(app, tx, &quoted);
         }
         None => {}

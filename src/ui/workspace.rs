@@ -220,7 +220,10 @@ impl Workspace {
 fn label(node: &Node) -> String {
     match node {
         Node::Database { name, .. } => name.clone(),
-        Node::Table { database, name } => format!("{database}.{name}"),
+        Node::Schema { database, name, .. } => format!("{database}.{name}"),
+        Node::Table {
+            qualifier, name, ..
+        } => format!("{qualifier}.{name}"),
     }
 }
 

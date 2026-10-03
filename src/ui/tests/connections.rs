@@ -531,3 +531,65 @@ async fn a_connection_that_will_not_open_says_so_on_its_row() {
         "a stale failure survived a successful connect:\n{screen}"
     );
 }
+
+/// Postgres has three levels where the others have two, and the level
+/// that matters — tables — must not drift further out of reach because
+/// of it. The connected database opens on arrival.
+#[tokio::test]
+async fn a_postgres_database_opens_itself_so_tables_stay_one_keypress_away() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let g = a.origin("ch-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(
+            g,
+            Work::Databases(vec!["adit_dev".into(), "postgres".into()]),
+        ),
+    );
+    let g = a.origin("ch-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(
+            g,
+            Work::Schemas("adit_dev".into(), vec!["public".into(), "reporting".into()]),
+        ),
+    );
+
+    let cat = a.catalog_of("ch-dev");
+    assert!(
+        cat.position_of("public").is_some(),
+        "the schemas are not in the tree: {:?}",
+        cat.nodes
+    );
+    // and the database says it is open, so the arrow is not lying
+    let db = cat.position_of("adit_dev").expect("the database");
+    assert!(cat.nodes[db].is_expanded());
+}
+
+/// A table's qualifier is what qualifies it in SQL — the schema on
+/// Postgres. Using the database would produce `"adit_dev"."orders"`,
+/// which Postgres rejects as a cross-database reference.
+#[test]
+fn a_table_under_a_schema_is_qualified_by_the_schema() {
+    let mut cat = crate::ui::catalog::Catalog::default();
+    cat.set_databases(vec!["adit_dev".into()]);
+    cat.expand_at(
+        0,
+        crate::ui::catalog::Catalog::schema_nodes("adit_dev", &["public".into()]),
+    );
+    let kids = cat.table_nodes("public", &["orders".into()]);
+    cat.expand_at(1, kids);
+
+    match cat.nodes.last().expect("a table") {
+        crate::ui::catalog::Node::Table {
+            database,
+            qualifier,
+            name,
+        } => {
+            assert_eq!(qualifier, "public", "the SQL qualifier must be the schema");
+            assert_eq!(database, "adit_dev", "but it still knows its database");
+            assert_eq!(name, "orders");
+        }
+        other => panic!("expected a table, got {other:?}"),
+    }
+}

@@ -60,6 +60,8 @@ enum Msg {
 enum Work {
     Databases(Vec<String>),
     Tables(String, Vec<String>),
+    /// a database's schemas, where the engine has them
+    Schemas(String, Vec<String>),
     /// columns of one table, fetched because completion asked
     Columns(String, String, Vec<String>),
     /// a query outcome, success or failure — the one thing that clears
@@ -451,15 +453,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
                 Err(e) => app.status = e,
             }
         }
-        Work::Databases(names) => {
-            app.busy = app.running.is_some();
-            let n = names.len();
-            app.catalog_of(&origin.profile).set_databases(names);
-            // only narrate the one being looked at; the others load quietly
-            if origin.profile == app.active {
-                app.status = format!("{n} databases");
-            }
-        }
+        Work::Databases(names) => databases_arrived(app, &origin, names, tx),
         Work::Columns(database, table, names) => {
             columns_arrived(app, &origin, database, table, names);
         }
@@ -468,15 +462,26 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             let narrate = origin.profile == app.active;
             let cat = app.catalog_of(&origin.profile);
             cat.tables.insert(parent.clone(), names.clone());
-            if let Some(i) = cat
-                .nodes
-                .iter()
-                .position(|n| matches!(n, catalog::Node::Database { name, .. } if *name == parent))
-            {
-                cat.expand_at(i, &parent, &names);
+            // the parent is a database on a two-level engine and a
+            // schema on Postgres; `position_of` does not care which
+            if let Some(i) = cat.position_of(&parent) {
+                let kids = cat.table_nodes(&parent, &names);
+                cat.expand_at(i, kids);
             }
             if narrate {
                 app.status = format!("{parent}: {} tables", names.len());
+            }
+        }
+        Work::Schemas(database, names) => {
+            app.busy = app.running.is_some();
+            let narrate = origin.profile == app.active;
+            let cat = app.catalog_of(&origin.profile);
+            if let Some(i) = cat.position_of(&database) {
+                let kids = catalog::Catalog::schema_nodes(&database, &names);
+                cat.expand_at(i, kids);
+            }
+            if narrate {
+                app.status = format!("{database}: {} schemas", names.len());
             }
         }
         Work::Profiles(rows) => profiles_reloaded(app, rows),
@@ -670,6 +675,18 @@ fn spawn_databases(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, origin: Origin) {
         let work = match db.databases().await {
             Ok(v) => Work::Databases(v),
             Err(e) => Work::Status(format!("catalog failed: {e}")),
+        };
+        let _ = tx.send(Msg::Work(origin, work)).await;
+    });
+}
+
+/// A database's schemas. Only Postgres has any.
+fn spawn_schemas(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, database: String, origin: Origin) {
+    let (db, tx) = (db.clone(), tx.clone());
+    tokio::spawn(async move {
+        let work = match db.schemas().await {
+            Ok(v) => Work::Schemas(database, v),
+            Err(e) => Work::Status(format!("{e}")),
         };
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
@@ -1122,6 +1139,27 @@ fn offer_config(app: &mut App, path: &std::path::Path) {
         question: format!("no config at {} — create one?  y / n", path.display()),
         action: Pending::CreateConfig(path.to_path_buf()),
     });
+}
+
+/// The top level of a connection's tree.
+fn databases_arrived(app: &mut App, origin: &Origin, names: Vec<String>, tx: &mpsc::Sender<Msg>) {
+    app.busy = app.running.is_some();
+    let n = names.len();
+    app.catalog_of(&origin.profile).set_databases(names);
+    // only narrate the one being looked at; the others load quietly
+    if origin.profile == app.active {
+        app.status = format!("{n} databases");
+    }
+    // On Postgres the tables are two levels down instead of one, and
+    // only the connected database has any. Opening it without being
+    // asked keeps them the same ⏎ away they have always been, and makes
+    // the level that is reachable obvious.
+    if let Some(db) = app.dbs.get(&origin.profile).cloned()
+        && let Some(connected) = db.connected_database().map(str::to_owned)
+    {
+        app.busy = true;
+        spawn_schemas(&db, tx, connected, origin.clone());
+    }
 }
 
 /// A freshly written config's profiles.

@@ -294,6 +294,66 @@ fn catalog_title(app: &App) -> String {
     format!(" /{}{caveat} ", f.query)
 }
 
+/// One connection, with everything about its state on the row.
+fn connection_row(app: &App, profile: &str, theme: Palette, active: &str) -> ListItem<'static> {
+    let open = app.dbs.contains_key(profile);
+    let live = app.workspace.live(profile, open);
+    let production = app
+        .profiles
+        .iter()
+        .any(|p| p.name == profile && p.production);
+    let expanded = app.workspace.is_expanded(profile);
+    let mut spans = vec![
+        Span::raw(match (open, expanded) {
+            (true, true) => "▾ ",
+            (true, false) => "▸ ",
+            // nothing to expand yet; ⏎ is what opens it
+            (false, _) => "· ",
+        }),
+        Span::styled(
+            display(profile).into_owned(),
+            if profile == active {
+                theme.border(true)
+            } else {
+                Style::default()
+            },
+        ),
+    ];
+    // what this connection may do, on the row, so the pane
+    // never has to be trusted on faith
+    if open {
+        let access = app
+            .dbs
+            .get(profile)
+            .map_or(Access::ReadOnly, |d| d.access());
+        spans.push(Span::styled(
+            match access {
+                Access::ReadOnly => "  ro",
+                Access::ReadWrite => "  rw",
+            },
+            theme.access(access),
+        ));
+    } else if let Some(why) = app.failed.get(profile) {
+        // A connection that will not open stays a row and
+        // says why. The status line said it once and the
+        // next keystroke erased it, which left a dead row
+        // with no explanation attached to it.
+        spans.push(Span::styled("  ✗ ", theme.alert()));
+        spans.push(Span::styled(
+            display(&first_line(why)).into_owned(),
+            theme.alert(),
+        ));
+    } else if live == workspace::Live::Idle {
+        // closed by the idle sweep: it reopens on use, which
+        // an unopened one has yet to be asked to do
+        spans.push(Span::styled("  idle", theme.hint()));
+    }
+    if production {
+        spans.push(Span::styled("  prod", theme.production_mark()));
+    }
+    ListItem::new(Line::from(spans))
+}
+
 fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Catalog;
     let theme = app.theme;
@@ -306,62 +366,7 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
     for row in app.workspace.rows() {
         match row.kind {
             workspace::RowKind::Connection => {
-                let open = app.dbs.contains_key(&row.profile);
-                let live = app.workspace.live(&row.profile, open);
-                let production = app
-                    .profiles
-                    .iter()
-                    .any(|p| p.name == row.profile && p.production);
-                let expanded = app.workspace.is_expanded(&row.profile);
-                let mut spans = vec![
-                    Span::raw(match (open, expanded) {
-                        (true, true) => "▾ ",
-                        (true, false) => "▸ ",
-                        // nothing to expand yet; ⏎ is what opens it
-                        (false, _) => "· ",
-                    }),
-                    Span::styled(
-                        display(&row.profile).into_owned(),
-                        if row.profile == active {
-                            theme.border(true)
-                        } else {
-                            Style::default()
-                        },
-                    ),
-                ];
-                // what this connection may do, on the row, so the pane
-                // never has to be trusted on faith
-                if open {
-                    let access = app
-                        .dbs
-                        .get(&row.profile)
-                        .map_or(Access::ReadOnly, |d| d.access());
-                    spans.push(Span::styled(
-                        match access {
-                            Access::ReadOnly => "  ro",
-                            Access::ReadWrite => "  rw",
-                        },
-                        theme.access(access),
-                    ));
-                } else if let Some(why) = app.failed.get(&row.profile) {
-                    // A connection that will not open stays a row and
-                    // says why. The status line said it once and the
-                    // next keystroke erased it, which left a dead row
-                    // with no explanation attached to it.
-                    spans.push(Span::styled("  ✗ ", theme.alert()));
-                    spans.push(Span::styled(
-                        display(&first_line(why)).into_owned(),
-                        theme.alert(),
-                    ));
-                } else if live == workspace::Live::Idle {
-                    // closed by the idle sweep: it reopens on use, which
-                    // an unopened one has yet to be asked to do
-                    spans.push(Span::styled("  idle", theme.hint()));
-                }
-                if production {
-                    spans.push(Span::styled("  prod", theme.production_mark()));
-                }
-                items.push(ListItem::new(Line::from(spans)));
+                items.push(connection_row(app, &row.profile, theme, &active));
             }
             workspace::RowKind::Node(i) => {
                 let Some(node) = app.catalogs.get(&row.profile).and_then(|c| c.nodes.get(i)) else {
@@ -375,9 +380,29 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
                         4,
                         theme,
                     ),
-                    Node::Table { name, .. } => {
-                        highlight(&format!("     {}", display(name)), &row.matched, 5, theme)
-                    }
+                    Node::Schema { name, expanded, .. } => highlight(
+                        &format!(
+                            "     {} {}",
+                            if *expanded { "▾" } else { "▸" },
+                            display(name)
+                        ),
+                        &row.matched,
+                        7,
+                        theme,
+                    ),
+                    // indented by its own depth, so a schema's tables do
+                    // not line up with a database's
+                    Node::Table { name, .. } => highlight(
+                        &format!(
+                            "{:width$}{}",
+                            "",
+                            display(name),
+                            width = 5 + node.depth() * 2
+                        ),
+                        &row.matched,
+                        5 + node.depth() * 2,
+                        theme,
+                    ),
                 })));
             }
         }

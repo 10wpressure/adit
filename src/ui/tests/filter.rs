@@ -40,7 +40,7 @@ fn the_filter_narrows_the_tree_and_the_cursor_follows() {
     };
     match &a.catalogs[&row.profile].nodes[i] {
         catalog::Node::Database { name, .. } => assert_eq!(name, "user_events"),
-        catalog::Node::Table { .. } => panic!("expected a database"),
+        other => panic!("expected a database, got {other:?}"),
     }
 
     press_catalog(&mut a, "\u{1b}");

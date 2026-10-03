@@ -176,6 +176,23 @@ async fn open(profile: Option<&str>) -> Result<Opened> {
     Ok((reg, name, db, langmap))
 }
 
+/// The schemas, where this engine has them.
+async fn schemas_of(db: &Db) -> Result<Option<Vec<String>>> {
+    if db.connected_database().is_none() {
+        return Ok(None);
+    }
+    Ok(Some(db.schemas().await?))
+}
+
+/// Prefer the named one, else whatever came first.
+fn pick(from: &[String], preferred: &str) -> String {
+    from.iter()
+        .find(|d| *d == preferred)
+        .or_else(|| from.first())
+        .cloned()
+        .unwrap_or_else(|| preferred.to_string())
+}
+
 async fn dump(db: &Db) -> Result<()> {
     let dbs = db.databases().await?;
     println!("databases ({}):", dbs.len());
@@ -183,12 +200,24 @@ async fn dump(db: &Db) -> Result<()> {
         println!("  {d}");
     }
 
-    let target = if dbs.iter().any(|d| d == "adit_dev") {
-        "adit_dev"
+    // The qualifier tables actually hang from: a schema on Postgres, a
+    // database elsewhere. Picking the database on Postgres lists
+    // nothing — and the decimal check below is guarded on finding its
+    // table, so it would have gone quiet while --dump still exited 0.
+    let target = if let Some(schemas) = schemas_of(db).await? {
+        println!("\nschemas ({}):", schemas.len());
+        for s in &schemas {
+            println!("  {s}");
+        }
+        pick(&schemas, "public")
     } else {
-        dbs.first().map_or("default", String::as_str)
+        pick(&dbs, "adit_dev")
     };
-    let tables = db.tables(target).await?;
+    let tables = db.tables(&target).await?;
+    anyhow::ensure!(
+        !tables.is_empty(),
+        "no tables under {target:?}; the catalog is reporting a level that holds none"
+    );
     println!("\ntables in {target} ({}):", tables.len());
     for t in &tables {
         println!("  {t}");

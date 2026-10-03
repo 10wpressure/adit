@@ -266,6 +266,26 @@ impl Db {
         }
     }
 
+    /// The database this connection is bound to.
+    ///
+    /// Only Postgres is bound: the other two can name any database in a
+    /// query, which is why they have no schema level and no second
+    /// connection to open.
+    pub fn connected_database(&self) -> Option<&str> {
+        match self {
+            Db::Postgres(p) => Some(p.database()),
+            Db::ClickHouse(_) | Db::MySql(_) => None,
+        }
+    }
+
+    /// The schemas of the connected database, where the engine has them.
+    pub async fn schemas(&self) -> Result<Vec<String>> {
+        match self {
+            Db::Postgres(p) => p.schemas().await,
+            Db::ClickHouse(_) | Db::MySql(_) => Ok(Vec::new()),
+        }
+    }
+
     pub async fn tables(&self, database: &str) -> Result<Vec<String>> {
         match self {
             Db::ClickHouse(c) => c.tables(database).await,
