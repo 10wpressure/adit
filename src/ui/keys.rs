@@ -501,15 +501,39 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
 /// database this connection is bound to has any — Postgres cannot
 /// query across databases, so another one needs its own connection.
 /// Saying that is better than an empty row that looks broken.
-fn open_database(app: &mut App, tx: &mpsc::Sender<Msg>, profile: &str, idx: usize, name: String) {
+fn open_database(
+    app: &mut App,
+    reg: &Arc<Mutex<Registry>>,
+    tx: &mpsc::Sender<Msg>,
+    profile: &str,
+    idx: usize,
+    name: String,
+) {
     let Some(db) = app.dbs.get(profile).cloned() else {
         app.status = format!("{profile} is not open");
         return;
     };
     match db.connected_database() {
         Some(connected) if connected != name => {
-            app.status =
-                format!("{name} needs its own connection; this one is bound to {connected}");
+            // Another database on the same server needs its own
+            // connection, because Postgres cannot query across them.
+            // It goes through the registry like any other, so the
+            // profile's access level is established and verified by the
+            // same constructor — a side path here would be a hole in
+            // the read-only guarantee exactly where nobody looks.
+            let key = crate::conn::conn_key(profile, Some(&name));
+            if app.dbs.contains_key(&key) {
+                app.busy = true;
+                app.status = format!("loading schemas of {name}…");
+                let origin = app.origin(profile);
+                let secondary = app.dbs[&key].clone();
+                spawn_schemas(&secondary, tx, name, origin);
+            } else {
+                app.busy = true;
+                app.status = format!("opening {name}… (may prompt for a password)");
+                app.pending_schemas.insert(key.clone(), name);
+                request_switch(app, reg, tx, key);
+            }
         }
         Some(_) => {
             app.busy = true;
@@ -597,21 +621,35 @@ fn open_row(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
         .cloned();
     match node {
         Some(n) if n.is_expanded() => app.catalog_of(&profile).collapse_at(idx),
-        Some(Node::Database { name, .. }) => open_database(app, tx, &profile, idx, name),
+        Some(Node::Database { name, .. }) => open_database(app, reg, tx, &profile, idx, name),
         Some(Node::Schema { name, .. }) => fetch_tables(app, tx, &profile, &name),
         Some(Node::Table {
-            qualifier, name, ..
+            database,
+            qualifier,
+            name,
         }) => {
-            // opening a table is a deliberate act, so this is one of the
-            // two places `active` may move — and moving it carries the
-            // query buffer, which is why the cursor alone never does.
-            let Some(db) = app.dbs.get(&profile).cloned() else {
-                app.status = format!("{profile} is not open");
+            // Opening a table is a deliberate act, so this is one of the
+            // places `active` may move — and moving it carries the query
+            // buffer, which is why the cursor alone never does.
+            //
+            // Postgres cannot reach another database from this
+            // connection, so the table's own database decides which
+            // connection the editor runs against from here.
+            let primary = app.dbs.get(&profile).cloned();
+            let bound = primary.as_ref().and_then(|d| d.connected_database());
+            let want = match bound {
+                Some(b) if b != database => {
+                    crate::conn::conn_key(&profile, Some(database.as_str()))
+                }
+                _ => profile.clone(),
+            };
+            let Some(db) = app.dbs.get(&want).cloned() else {
+                app.status = format!("{database} is not open yet — ⏎ it first");
                 return;
             };
-            if profile != app.active {
+            if want != app.active {
                 app.swap_buffer(&profile);
-                app.active = profile;
+                app.active = want;
             }
             let quoted = db.quote(&[&qualifier, &name]);
             open_table(app, tx, &quoted);

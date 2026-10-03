@@ -86,6 +86,7 @@ pub async fn switch_check() -> Result<()> {
     ok &= catalogs_stay_apart(&top_level);
     ok &= a_reused_connection_is_the_same_one(&mut reg, live[0].name).await;
     ok &= an_idle_connection_closes_and_reopens(&mut reg, live[0].name, live[1].name).await;
+    ok &= a_second_database_is_as_restricted_as_the_first().await;
 
     println!("\n  switch-check: {}", verdict(ok));
     anyhow::ensure!(ok, "the connection registry does not behave");
@@ -123,6 +124,50 @@ async fn each_profile_answers_as_its_own_engine(
         e.marker,
     );
     (ok, dbs)
+}
+
+/// A second database of the same profile is a second connection, and
+/// it must be as restricted as the first.
+///
+/// Postgres cannot query across databases, so reaching another one
+/// means opening another connection — and that is exactly where a
+/// read-only guarantee could quietly acquire a hole, because nobody
+/// looks at the second connection. It goes through `Registry::acquire`
+/// like any other, so `access_for` and the verifying constructor apply
+/// by construction rather than by remembering to.
+async fn a_second_database_is_as_restricted_as_the_first() -> bool {
+    let mut cfg = super::dev_config();
+    let Some(p) = cfg.profiles.get_mut("pg-dev") else {
+        return true;
+    };
+    p.read_only = Some(true);
+    let mut reg = Registry::new(cfg);
+
+    let Ok(primary) = reg.acquire("pg-dev").await else {
+        println!("  second-db     SKIP (pg-dev did not open)");
+        return true;
+    };
+    let key = adit::conn::conn_key("pg-dev", Some("postgres"));
+    let second = match reg.acquire(&key).await {
+        Ok(db) => db,
+        Err(e) => {
+            println!("  second-db     FAIL (could not open {key}: {e:#})");
+            return false;
+        }
+    };
+
+    let bound = second.connected_database() == Some("postgres");
+    let apart = primary.connected_database() != second.connected_database();
+    let restricted = second.access() == adit::db::Access::ReadOnly;
+    let ok = bound && apart && restricted;
+    println!(
+        "  second-db     {} (primary={:?} second={:?} access={:?})",
+        if ok { "PASS" } else { "FAIL" },
+        primary.connected_database(),
+        second.connected_database(),
+        second.access()
+    );
+    ok
 }
 
 /// The registry must never hand one profile another's connection. The

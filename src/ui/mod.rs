@@ -99,12 +99,19 @@ struct App {
     /// so an action on a row in another connection's subtree acts on
     /// that connection rather than on this one.
     dbs: HashMap<String, Arc<Db>>,
+    /// a secondary database whose connection is being opened, and the
+    /// database to load schemas for once it is. Without it `Connected`
+    /// would reload the database list and wipe the tree it is part of.
+    pending_schemas: HashMap<String, String>,
     /// why a connection would not open, kept per profile so its row can
     /// say so. A tunnel that is down, a password command that failed, a
     /// read-only guard the server would not agree to — all arrive here,
     /// and all used to be a status line that the next keystroke erased.
     failed: HashMap<String, String>,
-    /// which connection the editor runs against
+    /// which connection the editor runs against, as a connection name:
+    /// `profile`, or `profile/database` where Postgres has opened a
+    /// second database. The tree, the catalogs and the epochs are all
+    /// keyed by *profile*, so this is split wherever one is wanted.
     active: String,
     /// snapshotted once: drawing a frame must never wait on the registry lock
     profiles: Vec<ProfileRow>,
@@ -191,6 +198,11 @@ pub(crate) enum Pending {
 }
 
 impl App {
+    /// The profile the editor's connection belongs to.
+    fn active_profile(&self) -> &str {
+        crate::conn::split_conn(&self.active).0
+    }
+
     /// The connection the editor runs against, if it is open.
     fn db(&self) -> Option<Arc<Db>> {
         self.dbs.get(&self.active).cloned()
@@ -313,6 +325,7 @@ pub async fn run(
         catalogs: HashMap::new(),
         workspace: workspace::Workspace::default(),
         failed: HashMap::new(),
+        pending_schemas: HashMap::new(),
         dbs: db
             .clone()
             .map(|d| (active.to_owned(), d))
@@ -459,7 +472,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
         }
         Work::Tables(parent, names) => {
             app.busy = app.running.is_some();
-            let narrate = origin.profile == app.active;
+            let narrate = origin.profile == app.active_profile();
             let cat = app.catalog_of(&origin.profile);
             cat.tables.insert(parent.clone(), names.clone());
             // the parent is a database on a two-level engine and a
@@ -474,7 +487,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
         }
         Work::Schemas(database, names) => {
             app.busy = app.running.is_some();
-            let narrate = origin.profile == app.active;
+            let narrate = origin.profile == app.active_profile();
             let cat = app.catalog_of(&origin.profile);
             if let Some(i) = cat.position_of(&database) {
                 let kids = catalog::Catalog::schema_nodes(&database, &names);
@@ -489,24 +502,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             app.busy = app.running.is_some();
             app.status = s;
         }
-        Work::Connected(name, db) => {
-            app.busy = false;
-            app.running = None;
-            app.swap_buffer(&name);
-            app.failed.remove(&name);
-            app.active = name;
-            app.access = db.access();
-            app.dbs.insert(app.active.clone(), db);
-            // the grid belongs to the connection that produced it
-            app.result = QueryResult::default();
-            app.result_epoch += 1;
-            app.widths.clear();
-            app.col_offset = 0;
-            app.status = format!("switched to {} · {}", app.active, verbose(app.access));
-            app.workspace.expand(&app.active);
-            app.workspace.opened(&app.active);
-            load_catalog_if_needed(app, tx);
-        }
+        Work::Connected(name, db) => connected(app, &name, &db, tx),
         Work::SwitchFailed(name, why) => {
             app.busy = false;
             app.status = format!("{name}: {why}");
@@ -727,7 +723,7 @@ fn columns_arrived(
     app.catalog_of(&origin.profile)
         .columns
         .insert((database, table), names);
-    if origin.profile == app.active && app.menu.is_some() {
+    if origin.profile == app.active_profile() && app.menu.is_some() {
         refresh_menu(app);
     }
 }
@@ -906,7 +902,7 @@ fn disconnect(app: &mut App, reg: &Arc<Mutex<Registry>>, _tx: &mpsc::Sender<Msg>
         return;
     }
     // only the active connection can have a user query in flight
-    if profile == app.active && app.running.is_some() {
+    if profile == app.active_profile() && app.running.is_some() {
         app.confirm = Some(Confirm {
             question: format!("{profile} is running a query — close it anyway?  y / n"),
             action: Pending::Disconnect(profile),
@@ -921,7 +917,7 @@ fn close_now(app: &mut App, reg: &Arc<Mutex<Registry>>, profile: String) {
     // Taking `running` unconditionally would discard the *active*
     // connection's handle when closing some other connection, orphaning
     // its query server-side.
-    let running = (profile == app.active)
+    let running = (profile == app.active_profile())
         .then(|| app.running.take())
         .flatten();
     let db = app.dbs.remove(&profile);
@@ -1141,13 +1137,49 @@ fn offer_config(app: &mut App, path: &std::path::Path) {
     });
 }
 
+/// A connection opened.
+///
+/// `name` may be `profile` or `profile/database`. Everything keyed by
+/// profile — the tree, the parked buffers, the expanded state — takes
+/// the profile half; only `active` and `dbs` hold the whole thing.
+fn connected(app: &mut App, name: &str, db: &Arc<Db>, tx: &mpsc::Sender<Msg>) {
+    app.busy = false;
+    app.running = None;
+    let profile = crate::conn::split_conn(name).0.to_owned();
+    app.swap_buffer(&profile);
+    app.failed.remove(&profile);
+    app.active.clear();
+    app.active.push_str(name);
+    app.access = db.access();
+    app.dbs.insert(name.to_owned(), db.clone());
+    // the grid belongs to the connection that produced it
+    app.result = QueryResult::default();
+    app.result_epoch += 1;
+    app.widths.clear();
+    app.col_offset = 0;
+    app.status = format!("on {name} · {}", verbose(app.access));
+    app.workspace.expand(&profile);
+    app.workspace.opened(&profile);
+
+    // A second database of a profile already has its tree; what it was
+    // opened for is its schemas. Reloading the database list here would
+    // wipe the tree this database is a row in.
+    if let Some(database) = app.pending_schemas.remove(name) {
+        app.busy = true;
+        let origin = app.origin(&profile);
+        spawn_schemas(db, tx, database, origin);
+        return;
+    }
+    load_catalog_if_needed(app, tx);
+}
+
 /// The top level of a connection's tree.
 fn databases_arrived(app: &mut App, origin: &Origin, names: Vec<String>, tx: &mpsc::Sender<Msg>) {
     app.busy = app.running.is_some();
     let n = names.len();
     app.catalog_of(&origin.profile).set_databases(names);
     // only narrate the one being looked at; the others load quietly
-    if origin.profile == app.active {
+    if origin.profile == app.active_profile() {
         app.status = format!("{n} databases");
     }
     // On Postgres the tables are two levels down instead of one, and

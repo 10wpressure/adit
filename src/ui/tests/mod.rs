@@ -25,6 +25,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
     App {
         catalogs: HashMap::new(),
         failed: HashMap::new(),
+        pending_schemas: HashMap::new(),
         workspace: workspace::Workspace::default(),
         active: "ch-dev".into(),
         profiles: vec![

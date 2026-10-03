@@ -62,6 +62,30 @@ pub struct Registry {
     session_access: Option<Access>,
 }
 
+/// Name a connection: a profile, and on Postgres the database within
+/// it that the connection is bound to.
+///
+/// Postgres cannot query across databases, so reaching a second one
+/// means a second connection — and it must be a *connection*, opened
+/// through the registry with the profile's access level, not a side
+/// path that would skip the read-only verification.
+pub fn conn_key(profile: &str, database: Option<&str>) -> String {
+    match database {
+        Some(d) => format!("{profile}/{d}"),
+        None => profile.to_owned(),
+    }
+}
+
+/// The profile a connection name belongs to, and the database if it
+/// names one. Profile names cannot contain a slash; `Config::load`
+/// refuses them.
+pub fn split_conn(name: &str) -> (&str, Option<&str>) {
+    match name.split_once('/') {
+        Some((profile, database)) => (profile, Some(database)),
+        None => (name, None),
+    }
+}
+
 impl Registry {
     pub fn new(config: Config) -> Self {
         Self {
@@ -177,12 +201,19 @@ impl Registry {
             entry.idle_since = None;
             return Ok(entry.db.clone());
         }
-        let profile = self
+        let (profile_name, database) = split_conn(name);
+        let mut profile = self
             .profiles
-            .get(name)
-            .with_context(|| format!("unknown profile {name:?}"))?
+            .get(profile_name)
+            .with_context(|| format!("unknown profile {profile_name:?}"))?
             .clone();
-        let access = self.access_for(name);
+        // the one difference between a profile's connection and one of
+        // its other databases, so everything else — the password
+        // command, the access level, the verification — is identical
+        if let Some(d) = database {
+            profile.database = d.to_owned();
+        }
+        let access = self.access_for(profile_name);
         let db = Arc::new(open(name, &profile, access).await?);
         self.open.insert(
             name.to_owned(),

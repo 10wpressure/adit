@@ -4,7 +4,7 @@
 //! one, resolved at connect time — never at load time, so opening the app
 //! with several profiles does not trigger a queue of GPG prompts.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -195,7 +195,21 @@ impl Config {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         warn_if_world_readable(path);
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        let cfg: Self =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        // A connection is named `profile` or `profile/database` once
+        // Postgres opens a second database, so a slash in a profile name
+        // would make the two unreadable apart. Refusing it here is one
+        // line; discovering it as a connection opened against the wrong
+        // database is not.
+        for name in cfg.profiles.keys() {
+            ensure!(
+                !name.contains('/'),
+                "profile {name:?} contains a slash, which adit uses to \
+                 separate a profile from a database within it"
+            );
+        }
+        Ok(cfg)
     }
 
     /// Pick a profile by name, falling back to `default_profile`, then to the
