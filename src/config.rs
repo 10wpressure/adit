@@ -113,6 +113,19 @@ pub struct Layout {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct Tree {
+    /// Close the previous database or schema when another is opened, so
+    /// only one path is unfolded at a time.
+    ///
+    /// Off by default: closing something the user opened is the kind of
+    /// help that is infuriating when it guesses wrong. On a server with
+    /// twenty-five databases it is the difference between a tree and a
+    /// scroll, which is why it exists at all.
+    #[serde(default)]
+    pub fold_others: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Keys {
     /// Added to the built-in Cyrillic table rather than replacing it. An
     /// entry here wins for the characters it names, so a layout that
@@ -134,6 +147,8 @@ pub struct Config {
     pub profiles: BTreeMap<String, Profile>,
     #[serde(default)]
     pub keys: Keys,
+    #[serde(default)]
+    pub tree: Tree,
 }
 
 /// The commented reference config, compiled in.

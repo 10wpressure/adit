@@ -5,7 +5,7 @@ use super::{
     App, Msg, accept_completion, after_typing, answer, copy_to_clipboard, disconnect,
     export_clipboard, export_file, offer_config, open_menu, request_access, request_switch,
     selected_cell, selected_row, spawn_databases, spawn_schemas, spawn_structure, spawn_tables,
-    start_query,
+    start_query, which_connection,
 };
 use crate::conn::Registry;
 use crate::ui::catalog::Node;
@@ -543,28 +543,43 @@ fn open_database(
             spawn_schemas(&db, tx, name, origin);
         }
         // no schema level: a database's children are its tables
-        None => fetch_tables(app, tx, profile, &name),
+        None => fetch_tables(app, tx, profile, &name, &name),
     }
 }
 
 /// Load a qualifier's tables, from cache where they are already known.
-fn fetch_tables(app: &mut App, tx: &mpsc::Sender<Msg>, profile: &str, qualifier: &str) {
-    let cached = app.catalog_of(profile).tables.get(qualifier).cloned();
+///
+/// `database` is not decoration: every Postgres database has a
+/// `public`, and keyed by qualifier alone one database's tables land
+/// under another's schema and pile up there.
+fn fetch_tables(
+    app: &mut App,
+    tx: &mpsc::Sender<Msg>,
+    profile: &str,
+    database: &str,
+    qualifier: &str,
+) {
+    let key = (database.to_owned(), qualifier.to_owned());
+    let cached = app.catalog_of(profile).tables.get(&key).cloned();
     if let Some(tables) = cached {
         let cat = app.catalog_of(profile);
-        if let Some(i) = cat.position_of(qualifier) {
-            let kids = cat.table_nodes(qualifier, &tables);
+        if let Some(i) = cat.position_of(database, qualifier) {
+            let kids = crate::ui::catalog::Catalog::table_nodes(database, qualifier, &tables);
             cat.expand_at(i, kids);
         }
         return;
     }
-    let Some(db) = app.dbs.get(profile).cloned() else {
+    // the connection bound to *that* database, which on Postgres is not
+    // necessarily the profile's first one
+    let conn = which_connection(app, profile, database);
+    let Some(db) = app.dbs.get(&conn).cloned() else {
+        app.status = format!("{database} is not open yet — ⏎ it first");
         return;
     };
     app.busy = true;
     app.status = format!("loading {qualifier}…");
     let origin = app.origin(profile);
-    spawn_tables(&db, tx, qualifier.to_string(), origin);
+    spawn_tables(&db, tx, database.to_owned(), qualifier.to_owned(), origin);
 }
 
 /// Refetch the catalog of the connection under the cursor.
@@ -622,7 +637,9 @@ fn open_row(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
     match node {
         Some(n) if n.is_expanded() => app.catalog_of(&profile).collapse_at(idx),
         Some(Node::Database { name, .. }) => open_database(app, reg, tx, &profile, idx, name),
-        Some(Node::Schema { name, .. }) => fetch_tables(app, tx, &profile, &name),
+        Some(Node::Schema { database, name, .. }) => {
+            fetch_tables(app, tx, &profile, &database, &name);
+        }
         Some(Node::Table {
             database,
             qualifier,

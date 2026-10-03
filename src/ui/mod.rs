@@ -59,7 +59,9 @@ enum Msg {
 
 enum Work {
     Databases(Vec<String>),
-    Tables(String, Vec<String>),
+    /// `(database, qualifier, names)`. The database is carried
+    /// because `public` names a schema in every Postgres database.
+    Tables(String, String, Vec<String>),
     /// a database's schemas, where the engine has them
     Schemas(String, Vec<String>),
     /// columns of one table, fetched because completion asked
@@ -123,6 +125,8 @@ struct App {
     /// every colour in the UI, by role. Widgets ask for meaning.
     theme: theme::Palette,
     langmap: langmap::LangMap,
+    /// close the previous database or schema when another opens
+    fold_others: bool,
     /// The active connection's query. The others are parked.
     editor: EditorState,
     /// One buffer per connection, so a query survives a trip to another
@@ -198,6 +202,14 @@ pub(crate) enum Pending {
 }
 
 impl App {
+    /// The database this connection cannot see past, where there is
+    /// one. `None` on `ClickHouse` and `MySQL`, which can name any database
+    /// in a query.
+    fn bound_database(&self) -> Option<String> {
+        self.db()
+            .and_then(|d| d.connected_database().map(str::to_owned))
+    }
+
     /// The profile the editor's connection belongs to.
     fn active_profile(&self) -> &str {
         crate::conn::split_conn(&self.active).0
@@ -309,6 +321,7 @@ pub async fn run(
     reg: Registry,
     active: &str,
     langmap: langmap::LangMap,
+    fold_others: bool,
     db: Option<Arc<Db>>,
     opening_failed: Option<String>,
     started: std::time::Instant,
@@ -337,6 +350,7 @@ pub async fn run(
         access: db.as_ref().map_or(Access::ReadOnly, |d| d.access()),
         theme: theme::Palette::default(),
         langmap,
+        fold_others,
         editor: EditorState::new(Lines::from("SELECT 1")),
         parked: HashMap::new(),
         autofilled: true,
@@ -470,28 +484,42 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
         Work::Columns(database, table, names) => {
             columns_arrived(app, &origin, database, table, names);
         }
-        Work::Tables(parent, names) => {
+        Work::Tables(database, qualifier, names) => {
             app.busy = app.running.is_some();
             let narrate = origin.profile == app.active_profile();
+            let fold = app.fold_others;
             let cat = app.catalog_of(&origin.profile);
-            cat.tables.insert(parent.clone(), names.clone());
+            cat.tables
+                .insert((database.clone(), qualifier.clone()), names.clone());
             // the parent is a database on a two-level engine and a
-            // schema on Postgres; `position_of` does not care which
-            if let Some(i) = cat.position_of(&parent) {
-                let kids = cat.table_nodes(&parent, &names);
-                cat.expand_at(i, kids);
+            // schema on Postgres; `position_of` does not care which,
+            // but it does care which database
+            if let Some(i) = cat.position_of(&database, &qualifier) {
+                if fold {
+                    cat.fold_siblings_of(i);
+                }
+                if let Some(i) = cat.position_of(&database, &qualifier) {
+                    let kids = catalog::Catalog::table_nodes(&database, &qualifier, &names);
+                    cat.expand_at(i, kids);
+                }
             }
             if narrate {
-                app.status = format!("{parent}: {} tables", names.len());
+                app.status = format!("{qualifier}: {} tables", names.len());
             }
         }
         Work::Schemas(database, names) => {
             app.busy = app.running.is_some();
             let narrate = origin.profile == app.active_profile();
+            let fold = app.fold_others;
             let cat = app.catalog_of(&origin.profile);
-            if let Some(i) = cat.position_of(&database) {
-                let kids = catalog::Catalog::schema_nodes(&database, &names);
-                cat.expand_at(i, kids);
+            if let Some(i) = cat.position_of(&database, &database) {
+                if fold {
+                    cat.fold_siblings_of(i);
+                }
+                if let Some(i) = cat.position_of(&database, &database) {
+                    let kids = catalog::Catalog::schema_nodes(&database, &names);
+                    cat.expand_at(i, kids);
+                }
             }
             if narrate {
                 app.status = format!("{database}: {} schemas", names.len());
@@ -688,11 +716,17 @@ fn spawn_schemas(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, database: String, origin:
     });
 }
 
-fn spawn_tables(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, name: String, origin: Origin) {
+fn spawn_tables(
+    db: &Arc<Db>,
+    tx: &mpsc::Sender<Msg>,
+    database: String,
+    name: String,
+    origin: Origin,
+) {
     let (db, tx) = (db.clone(), tx.clone());
     tokio::spawn(async move {
         let work = match db.tables(&name).await {
-            Ok(v) => Work::Tables(name, v),
+            Ok(v) => Work::Tables(database, name, v),
             Err(e) => Work::Status(format!("{e}")),
         };
         let _ = tx.send(Msg::Work(origin, work)).await;
@@ -774,8 +808,9 @@ fn open_menu(app: &mut App, tx: &mpsc::Sender<Msg>) {
         return;
     };
 
-    let (tables, columns) = match app.catalogs.get(&app.active) {
-        Some(c) => (c.tables.clone(), c.columns.clone()),
+    let bound = app.bound_database();
+    let (tables, columns) = match app.catalogs.get(app.active_profile()) {
+        Some(c) => (c.tables_visible(bound.as_deref()), c.columns.clone()),
         None => (HashMap::new(), HashMap::new()),
     };
     let (items, missing) = complete::candidates(&ctx.want, &tables, &columns);
@@ -822,8 +857,9 @@ fn refresh_menu(app: &mut App) {
     if ctx.prefix != prefix || ctx.replace_from != replace_from {
         return;
     }
-    let (tables, columns) = match app.catalogs.get(&app.active) {
-        Some(c) => (c.tables.clone(), c.columns.clone()),
+    let bound = app.bound_database();
+    let (tables, columns) = match app.catalogs.get(app.active_profile()) {
+        Some(c) => (c.tables_visible(bound.as_deref()), c.columns.clone()),
         None => return,
     };
     let (items, missing) = complete::candidates(&ctx.want, &tables, &columns);
@@ -1135,6 +1171,22 @@ fn offer_config(app: &mut App, path: &std::path::Path) {
         question: format!("no config at {} — create one?  y / n", path.display()),
         action: Pending::CreateConfig(path.to_path_buf()),
     });
+}
+
+/// Which connection reaches `database` on `profile`.
+///
+/// The profile's own connection where it is already bound to that
+/// database or the engine is not bound at all; the secondary one
+/// otherwise.
+fn which_connection(app: &App, profile: &str, database: &str) -> String {
+    let bound = app
+        .dbs
+        .get(profile)
+        .and_then(|d| d.connected_database().map(str::to_owned));
+    match bound {
+        Some(b) if b != database => crate::conn::conn_key(profile, Some(database)),
+        _ => profile.to_owned(),
+    }
 }
 
 /// A connection opened.

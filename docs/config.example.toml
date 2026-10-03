@@ -124,3 +124,17 @@ password_command = "printf adit"
 #
 # `adit --key-probe` prints what your terminal actually reports per keypress,
 # which is the fastest way to work out what belongs here.
+
+
+# ---------------------------------------------------------------------------
+# The connections tree
+# ---------------------------------------------------------------------------
+#
+# [tree]
+# fold_others = true
+#
+# Close the previous database or schema when another is opened, so only one
+# path is unfolded at a time. Off by default, because closing something you
+# opened is the kind of help that is infuriating when it guesses wrong — but
+# on a server with twenty-five databases it is the difference between a tree
+# and a scroll.

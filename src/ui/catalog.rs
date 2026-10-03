@@ -82,7 +82,11 @@ impl Node {
 pub struct Catalog {
     pub nodes: Vec<Node>,
     /// tables per database, so collapse/expand does not re-query
-    pub tables: HashMap<String, Vec<String>>,
+    /// tables per `(database, qualifier)`. Keyed by both, because every
+    /// Postgres database has a `public` schema: keyed by qualifier
+    /// alone, the second database's tables landed under the first one's
+    /// `public` and piled up there.
+    pub tables: HashMap<(String, String), Vec<String>>,
     /// columns per (database, table), filled only when completion asks.
     /// Per connection like everything else here, and cleared by `r` with
     /// the rest of the tree.
@@ -112,28 +116,41 @@ impl Catalog {
     }
 
     /// Where a database or schema of this name sits, if it is on screen.
-    pub fn position_of(&self, qualifier: &str) -> Option<usize> {
+    /// Where the node for `(database, qualifier)` sits.
+    ///
+    /// The database is part of the question, not context: `public`
+    /// names a schema in every Postgres database on the server, and
+    /// matching the first one puts a reply in the wrong subtree.
+    pub fn position_of(&self, database: &str, qualifier: &str) -> Option<usize> {
         self.nodes.iter().position(|n| match n {
-            Node::Database { name, .. } | Node::Schema { name, .. } => name == qualifier,
+            Node::Database { name, .. } => name == qualifier && database == qualifier,
+            Node::Schema {
+                database: d, name, ..
+            } => d == database && name == qualifier,
             Node::Table { .. } => false,
         })
     }
 
-    /// Table rows under `qualifier`, carrying the database they belong
-    /// to so stage two can tell two `public` schemas apart.
-    pub fn table_nodes(&self, qualifier: &str, tables: &[String]) -> Vec<Node> {
-        let database = match self.nodes.iter().find(|n| match n {
-            Node::Schema { name, .. } => name == qualifier,
-            _ => false,
-        }) {
-            Some(Node::Schema { database, .. }) => database.clone(),
-            // two-level engine: the qualifier is the database
-            _ => qualifier.to_string(),
-        };
+    /// Tables by qualifier, as completion wants them.
+    ///
+    /// `bound` is the database this connection cannot see past — only
+    /// `Postgres` has one. `ClickHouse` and `MySQL` can name any database in
+    /// a query, so filtering their tables to one would hide names that
+    /// are perfectly reachable.
+    pub fn tables_visible(&self, bound: Option<&str>) -> HashMap<String, Vec<String>> {
+        self.tables
+            .iter()
+            .filter(|((d, _), _)| bound.is_none_or(|b| d == b))
+            .map(|((_, q), t)| (q.clone(), t.clone()))
+            .collect()
+    }
+
+    /// Table rows under `database`.`qualifier`.
+    pub fn table_nodes(database: &str, qualifier: &str, tables: &[String]) -> Vec<Node> {
         tables
             .iter()
             .map(|name| Node::Table {
-                database: database.clone(),
+                database: database.to_string(),
                 qualifier: qualifier.to_string(),
                 name: name.clone(),
             })
@@ -164,6 +181,27 @@ impl Catalog {
         let mut tail = self.nodes.split_off(i + 1);
         self.nodes.extend(kids);
         self.nodes.append(&mut tail);
+    }
+
+    /// Close every other node at the same depth, leaving `keep` open.
+    ///
+    /// Indices shift as rows are removed, so this works from the end
+    /// backwards and re-finds `keep` after; collapsing forwards and
+    /// trusting the original index closes the wrong rows.
+    pub fn fold_siblings_of(&mut self, keep: usize) {
+        let Some(depth) = self.nodes.get(keep).map(Node::depth) else {
+            return;
+        };
+        let targets: Vec<usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(i, n)| *i != keep && n.depth() == depth && n.is_expanded())
+            .map(|(i, _)| i)
+            .collect();
+        for i in targets.into_iter().rev() {
+            self.collapse_at(i);
+        }
     }
 
     /// Drop everything under `i` and mark it collapsed.
@@ -220,7 +258,7 @@ mod tests {
     #[test]
     fn expand_inserts_children_after_the_database() {
         let mut c = catalog();
-        let kids = c.table_nodes("a", &["t1".into(), "t2".into()]);
+        let kids = Catalog::table_nodes("a", "a", &["t1".into(), "t2".into()]);
         c.expand_at(0, kids);
         assert_eq!(labels(&c), ["a+", "a.t1", "a.t2", "b-"]);
     }
@@ -228,9 +266,9 @@ mod tests {
     #[test]
     fn collapse_removes_only_its_own_children() {
         let mut c = catalog();
-        let kids = c.table_nodes("a", &["t1".into()]);
+        let kids = Catalog::table_nodes("a", "a", &["t1".into()]);
         c.expand_at(0, kids);
-        let kids = c.table_nodes("b", &["t9".into()]);
+        let kids = Catalog::table_nodes("b", "b", &["t9".into()]);
         c.expand_at(2, kids);
         assert_eq!(labels(&c), ["a+", "a.t1", "b+", "b.t9"]);
         c.collapse_at(0);
@@ -241,7 +279,7 @@ mod tests {
     fn expand_collapse_round_trips() {
         let mut c = catalog();
         let before = labels(&c);
-        let kids = c.table_nodes("a", &["t1".into(), "t2".into()]);
+        let kids = Catalog::table_nodes("a", "a", &["t1".into(), "t2".into()]);
         c.expand_at(0, kids);
         c.collapse_at(0);
         assert_eq!(labels(&c), before);
@@ -266,9 +304,9 @@ mod tests {
             0,
             Catalog::schema_nodes("adit_dev", &["public".into(), "reporting".into()]),
         );
-        let kids = c.table_nodes("public", &["orders".into()]);
+        let kids = Catalog::table_nodes("adit_dev", "public", &["orders".into()]);
         c.expand_at(1, kids);
-        let kids = c.table_nodes("reporting", &["daily".into()]);
+        let kids = Catalog::table_nodes("adit_dev", "reporting", &["daily".into()]);
         c.expand_at(3, kids);
         assert_eq!(
             labels(&c),
@@ -290,22 +328,113 @@ mod tests {
         );
     }
 
+    /// Every Postgres database has a `public`. Keyed by qualifier
+    /// alone, the second database's tables landed under the first
+    /// one's schema, sometimes appearing there several times.
+    #[test]
+    fn two_databases_with_the_same_schema_name_do_not_collide() {
+        let mut c = Catalog::default();
+        c.set_databases(vec!["shop".into(), "web".into()]);
+        c.expand_at(0, Catalog::schema_nodes("shop", &["public".into()]));
+        // shop, shop/public, web
+        c.expand_at(2, Catalog::schema_nodes("web", &["public".into()]));
+
+        let shop = c.position_of("shop", "public").expect("shop's public");
+        let web = c.position_of("web", "public").expect("web's public");
+        assert_ne!(shop, web, "both `public` rows resolved to the same node");
+
+        c.expand_at(
+            web,
+            Catalog::table_nodes("web", "public", &["sessions".into()]),
+        );
+        assert_eq!(
+            labels(&c),
+            [
+                "shop+",
+                "shop/public-",
+                "web+",
+                "web/public+",
+                "public.sessions"
+            ],
+            "web's table landed under shop"
+        );
+    }
+
     #[test]
     fn two_profiles_never_share_a_table_cache() {
         let mut per_profile: HashMap<String, Catalog> = HashMap::new();
-        per_profile
-            .entry("ch".into())
-            .or_default()
-            .tables
-            .insert("adit_dev".into(), vec!["events".into()]);
-        per_profile
-            .entry("pg".into())
-            .or_default()
-            .tables
-            .insert("adit_dev".into(), vec!["types_mixed".into()]);
+        per_profile.entry("ch".into()).or_default().tables.insert(
+            ("adit_dev".into(), "adit_dev".into()),
+            vec!["events".into()],
+        );
+        per_profile.entry("pg".into()).or_default().tables.insert(
+            ("adit_dev".into(), "adit_dev".into()),
+            vec!["types_mixed".into()],
+        );
         // same database name on both, different tables: a single shared map
         // would have returned whichever was written last
-        assert_eq!(per_profile["ch"].tables["adit_dev"], ["events"]);
-        assert_eq!(per_profile["pg"].tables["adit_dev"], ["types_mixed"]);
+        let key = ("adit_dev".to_string(), "adit_dev".to_string());
+        assert_eq!(per_profile["ch"].tables[&key], ["events"]);
+        assert_eq!(per_profile["pg"].tables[&key], ["types_mixed"]);
+    }
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+
+    /// On a server with twenty-five databases, every one you look at
+    /// stays open and the tree becomes a scroll. Opt-in, because
+    /// closing something the user opened is the kind of help that is
+    /// infuriating when it guesses wrong.
+    #[test]
+    fn folding_closes_the_siblings_and_only_them() {
+        let mut c = Catalog::default();
+        c.set_databases(vec!["a".into(), "b".into(), "x".into()]);
+        c.expand_at(0, Catalog::schema_nodes("a", &["public".into()]));
+        // a, a/public, b, x
+        c.expand_at(2, Catalog::schema_nodes("b", &["public".into()]));
+        // a, a/public, b, b/public, x
+        assert_eq!(c.nodes.len(), 5);
+
+        let b = c.position_of("b", "b").expect("b");
+        c.fold_siblings_of(b);
+
+        let names: Vec<String> = c
+            .nodes
+            .iter()
+            .map(|n| match n {
+                Node::Database { name, expanded } => {
+                    format!("{name}{}", if *expanded { "+" } else { "-" })
+                }
+                Node::Schema { database, name, .. } => format!("{database}/{name}"),
+                Node::Table { name, .. } => name.clone(),
+            })
+            .collect();
+        assert_eq!(
+            names,
+            ["a-", "b+", "b/public", "x-"],
+            "it should close a and leave b alone"
+        );
+    }
+
+    /// It works backwards through the indices because each collapse
+    /// shifts the ones after it. Forwards, it closes the wrong rows.
+    #[test]
+    fn folding_survives_the_indices_shifting_under_it() {
+        let mut c = Catalog::default();
+        c.set_databases(vec!["a".into(), "b".into(), "c".into(), "d".into()]);
+        for (i, db) in [(0, "a"), (2, "b"), (4, "c")] {
+            c.expand_at(i, Catalog::schema_nodes(db, &["public".into()]));
+        }
+        let d = c.position_of("d", "d").expect("d");
+        c.fold_siblings_of(d);
+        assert_eq!(
+            c.nodes.len(),
+            4,
+            "every schema row should be gone: {:?}",
+            c.nodes
+        );
+        assert!(c.nodes.iter().all(|n| !n.is_expanded()));
     }
 }

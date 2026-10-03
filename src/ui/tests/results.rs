@@ -231,7 +231,10 @@ async fn structure_on_a_table_does_not_touch_the_running_query() {
     let g = a.origin("ch-dev");
     apply_t(
         &mut a,
-        Msg::Work(g, Work::Tables("adit_dev".into(), vec!["users".into()])),
+        Msg::Work(
+            g,
+            Work::Tables("adit_dev".into(), "adit_dev".into(), vec!["users".into()]),
+        ),
     );
     // put the cursor on the table rather than counting rows: the tables
     // reply expands its database on arrival, so the row numbers depend

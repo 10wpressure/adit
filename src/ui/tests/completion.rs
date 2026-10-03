@@ -17,7 +17,11 @@ fn editing(sql: &str) -> App {
         &mut a,
         Msg::Work(
             g,
-            Work::Tables("adit_dev".into(), vec!["orders".into(), "users".into()]),
+            Work::Tables(
+                "adit_dev".into(),
+                "adit_dev".into(),
+                vec!["orders".into(), "users".into()],
+            ),
         ),
     );
     let cat = a.catalog_of("ch-dev");

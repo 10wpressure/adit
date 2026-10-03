@@ -43,6 +43,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         access: Access::ReadOnly,
         theme: theme::Palette::default(),
         langmap: langmap::LangMap::default(),
+        fold_others: false,
         editor,
         parked: HashMap::new(),
         autofilled: true,

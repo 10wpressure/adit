@@ -127,7 +127,10 @@ fn a_catalog_reply_does_not_discard_the_cancel_handle() {
     let g = a.origin(&a.active.clone());
     apply_t(
         &mut a,
-        Msg::Work(g.clone(), Work::Tables("db".into(), vec!["t".into()])),
+        Msg::Work(
+            g.clone(),
+            Work::Tables("db".into(), "db".into(), vec!["t".into()]),
+        ),
     );
     assert!(a.running.is_some(), "the cancel handle was thrown away");
     assert!(
@@ -557,12 +560,14 @@ async fn a_postgres_database_opens_itself_so_tables_stay_one_keypress_away() {
 
     let cat = a.catalog_of("ch-dev");
     assert!(
-        cat.position_of("public").is_some(),
+        cat.position_of("adit_dev", "public").is_some(),
         "the schemas are not in the tree: {:?}",
         cat.nodes
     );
     // and the database says it is open, so the arrow is not lying
-    let db = cat.position_of("adit_dev").expect("the database");
+    let db = cat
+        .position_of("adit_dev", "adit_dev")
+        .expect("the database");
     assert!(cat.nodes[db].is_expanded());
 }
 
@@ -577,7 +582,7 @@ fn a_table_under_a_schema_is_qualified_by_the_schema() {
         0,
         crate::ui::catalog::Catalog::schema_nodes("adit_dev", &["public".into()]),
     );
-    let kids = cat.table_nodes("public", &["orders".into()]);
+    let kids = crate::ui::catalog::Catalog::table_nodes("adit_dev", "public", &["orders".into()]);
     cat.expand_at(1, kids);
 
     match cat.nodes.last().expect("a table") {
