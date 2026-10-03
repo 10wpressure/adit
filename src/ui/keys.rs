@@ -562,11 +562,12 @@ fn fetch_tables(
     let key = (database.to_owned(), qualifier.to_owned());
     let cached = app.catalog_of(profile).tables.get(&key).cloned();
     if let Some(tables) = cached {
+        // the cached path folds too; it did not, which made the option
+        // look broken for everything already loaded
+        let fold = app.fold_others;
         let cat = app.catalog_of(profile);
-        if let Some(i) = cat.position_of(database, qualifier) {
-            let kids = crate::ui::catalog::Catalog::table_nodes(database, qualifier, &tables);
-            cat.expand_at(i, kids);
-        }
+        let kids = crate::ui::catalog::Catalog::table_nodes(database, qualifier, &tables);
+        cat.expand(database, qualifier, kids, fold);
         return;
     }
     // the connection bound to *that* database, which on Postgres is not

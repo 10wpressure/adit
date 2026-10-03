@@ -494,15 +494,8 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             // the parent is a database on a two-level engine and a
             // schema on Postgres; `position_of` does not care which,
             // but it does care which database
-            if let Some(i) = cat.position_of(&database, &qualifier) {
-                if fold {
-                    cat.fold_siblings_of(i);
-                }
-                if let Some(i) = cat.position_of(&database, &qualifier) {
-                    let kids = catalog::Catalog::table_nodes(&database, &qualifier, &names);
-                    cat.expand_at(i, kids);
-                }
-            }
+            let kids = catalog::Catalog::table_nodes(&database, &qualifier, &names);
+            cat.expand(&database, &qualifier, kids, fold);
             if narrate {
                 app.status = format!("{qualifier}: {} tables", names.len());
             }
@@ -512,15 +505,8 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             let narrate = origin.profile == app.active_profile();
             let fold = app.fold_others;
             let cat = app.catalog_of(&origin.profile);
-            if let Some(i) = cat.position_of(&database, &database) {
-                if fold {
-                    cat.fold_siblings_of(i);
-                }
-                if let Some(i) = cat.position_of(&database, &database) {
-                    let kids = catalog::Catalog::schema_nodes(&database, &names);
-                    cat.expand_at(i, kids);
-                }
-            }
+            let kids = catalog::Catalog::schema_nodes(&database, &names);
+            cat.expand(&database, &database, kids, fold);
             if narrate {
                 app.status = format!("{database}: {} schemas", names.len());
             }

@@ -169,10 +169,34 @@ impl Catalog {
             .collect()
     }
 
-    /// Insert children after `i` and mark that node expanded.
+    /// Open `database`.`qualifier` and put `kids` under it.
     ///
-    /// One function for both levels: a database's schemas, a schema's
-    /// tables, or a database's tables where the engine has no schemas.
+    /// By name rather than by index, because folding the siblings first
+    /// moves the index — and every caller that passed one had to know
+    /// that. One function for both levels: a database's schemas, a
+    /// schema's tables, or a database's tables where the engine has no
+    /// schemas.
+    ///
+    /// `fold` closes the other nodes at the same depth first. Doing it
+    /// here rather than in the callers is the difference between the
+    /// option working and working only for things not already cached —
+    /// which is how it first shipped.
+    pub fn expand(&mut self, database: &str, qualifier: &str, kids: Vec<Node>, fold: bool) -> bool {
+        let Some(i) = self.position_of(database, qualifier) else {
+            return false;
+        };
+        if fold {
+            self.fold_siblings_of(i);
+        }
+        // the fold moved it, so ask again rather than trusting `i`
+        let Some(i) = self.position_of(database, qualifier) else {
+            return false;
+        };
+        self.expand_at(i, kids);
+        true
+    }
+
+    /// Insert children after `i` and mark that node expanded.
     pub fn expand_at(&mut self, i: usize, kids: Vec<Node>) {
         self.epoch += 1;
         if let Some(n) = self.nodes.get_mut(i) {

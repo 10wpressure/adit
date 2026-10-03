@@ -598,3 +598,62 @@ fn a_table_under_a_schema_is_qualified_by_the_schema() {
         other => panic!("expected a table, got {other:?}"),
     }
 }
+
+/// Folding has to work for a database whose tables are already
+/// cached, which is most of them after a minute's use. It first
+/// shipped folding only on the reply, so the option looked broken for
+/// everything already loaded.
+#[test]
+fn folding_works_for_an_already_cached_database() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.fold_others = true;
+    let g = a.origin("ch-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Databases(vec!["a".into(), "b".into()])),
+    );
+    // both loaded and expanded by their replies
+    for db in ["a", "b"] {
+        let g = a.origin("ch-dev");
+        apply_t(
+            &mut a,
+            Msg::Work(
+                g,
+                Work::Tables(db.into(), db.into(), vec![format!("{db}_t")]),
+            ),
+        );
+    }
+    a.workspace.expand("ch-dev");
+    a.rebuild_workspace();
+
+    // `b` was opened last, so `a` should already be folded
+    let cat = a.catalog_of("ch-dev");
+    let a_at = cat.position_of("a", "a").expect("a");
+    assert!(
+        !cat.nodes[a_at].is_expanded(),
+        "a stayed open: {:?}",
+        cat.nodes
+    );
+
+    // now re-open `a` from cache — `b` must fold
+    let at = a
+        .workspace
+        .rows()
+        .iter()
+        .position(|r| {
+            matches!(r.kind, crate::ui::workspace::RowKind::Node(i)
+            if matches!(&a.catalogs["ch-dev"].nodes[i],
+                crate::ui::catalog::Node::Database { name, .. } if name == "a"))
+        })
+        .expect("a's row");
+    a.workspace.state.select(Some(at));
+    press(&mut a, "\r");
+
+    let cat = a.catalog_of("ch-dev");
+    let b_at = cat.position_of("b", "b").expect("b");
+    assert!(
+        !cat.nodes[b_at].is_expanded(),
+        "b should have folded when a was re-opened from cache: {:?}",
+        cat.nodes
+    );
+}
