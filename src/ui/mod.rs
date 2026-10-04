@@ -19,6 +19,7 @@ pub mod langmap;
 mod leader;
 mod restore;
 mod sql;
+pub mod tabs;
 pub mod theme;
 pub mod workspace;
 
@@ -139,7 +140,8 @@ struct App {
     ///
     /// The `EditorState` is moved rather than copied, so each connection
     /// keeps its own undo history too.
-    parked: HashMap<String, (EditorState, bool)>,
+    /// several buffers per connection; the live one is `editor`
+    tabs: HashMap<String, tabs::Tabs>,
     /// whether the current text was written by us rather than by the user.
     /// An auto-filled preview may be replaced freely; typed SQL may not.
     autofilled: bool,
@@ -249,14 +251,87 @@ impl App {
             return;
         }
         let carried = self.sql();
+        let live = (
+            std::mem::replace(&mut self.editor, EditorState::new(Lines::from(""))),
+            self.autofilled,
+        );
+        self.tabs.entry(self.active.clone()).or_default().park(live);
+
+        // A connection never visited inherits what is on screen rather
+        // than blanking: running the same query against another server
+        // is a thing people do deliberately. A new *tab* does not —
+        // asking for one means asking for a blank one.
         let (next, autofilled) = self
-            .parked
-            .remove(to)
+            .tabs
+            .entry(to.to_owned())
+            .or_default()
+            .take_current()
             .unwrap_or_else(|| (EditorState::new(Lines::from(carried.as_str())), true));
-        let previous = std::mem::replace(&mut self.editor, next);
-        self.parked
-            .insert(self.active.clone(), (previous, self.autofilled));
+        self.editor = next;
         self.autofilled = autofilled;
+    }
+
+    /// Move within this connection's tabs. `what` decides which.
+    ///
+    /// The live buffer is handed to `tabs` and comes back either way: a
+    /// refused move returns it untouched, which is why these methods
+    /// return a `Result` rather than an `Option`.
+    fn tab(&mut self, what: TabAction) {
+        let live = (
+            std::mem::replace(&mut self.editor, EditorState::new(Lines::from(""))),
+            self.autofilled,
+        );
+        let slot = self.tabs.entry(self.active.clone()).or_default();
+        let moved = match what {
+            TabAction::New => slot.open_new(live),
+            TabAction::Close => slot.close_current(live),
+            TabAction::Go(n) => slot.switch_to(n, live),
+        };
+        let (at, of) = (slot.current(), slot.count());
+
+        match moved {
+            Ok((editor, autofilled)) => {
+                self.editor = editor;
+                self.autofilled = autofilled;
+                // asking for a tab is asking to be in it; from the results
+                // pane the only visible effect would otherwise be the
+                // title changing. A refused move does not steal focus.
+                self.focus = Focus::Editor;
+                // the grid belongs to the query that produced it, and that
+                // query is on another tab now
+                self.clear_grid();
+                self.status = format!("tab {at} of {of}");
+            }
+            Err((editor, autofilled)) => {
+                self.editor = editor;
+                self.autofilled = autofilled;
+                self.status = match what {
+                    TabAction::New => format!("{} tabs is the limit", tabs::MAX),
+                    TabAction::Close => "the last tab stays open".into(),
+                    TabAction::Go(n) => format!("no tab {n}"),
+                };
+            }
+        }
+    }
+
+    /// Drop the result grid, for a move that leaves the query behind.
+    ///
+    /// The selection goes with it: a row index kept across a clear points
+    /// into rows that are gone.
+    fn clear_grid(&mut self) {
+        self.result = QueryResult::default();
+        self.result_epoch += 1;
+        self.widths.clear();
+        self.col_offset = 0;
+        self.row = 0;
+        self.row_offset = 0;
+    }
+
+    /// Where the tabs are, for the pane title.
+    fn tab_position(&self) -> (usize, usize) {
+        self.tabs
+            .get(&self.active)
+            .map_or((1, 1), |t| (t.current(), t.count()))
     }
 
     /// The tree belonging to a named connection, which is not necessarily
@@ -323,6 +398,14 @@ fn start_showing(app: &mut App, opening_failed: Option<&str>) {
 /// What the config decided, bundled rather than threaded one argument
 /// at a time — the third one took `run` past the point where its
 /// signature said anything.
+/// What `␣t`, `␣w` and `␣1`-`␣9` ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabAction {
+    New,
+    Close,
+    Go(usize),
+}
+
 pub struct Settings {
     pub langmap: langmap::LangMap,
     pub fold_others: bool,
@@ -372,7 +455,7 @@ fn build_app(
         fold_others,
         history: history::History::with_limit(history_limit),
         editor: EditorState::new(Lines::from("SELECT 1")),
-        parked: HashMap::new(),
+        tabs: HashMap::new(),
         autofilled: true,
         events: EditorEventHandler::default(),
         result: QueryResult::default(),
@@ -1274,10 +1357,7 @@ fn connected(app: &mut App, name: &str, db: &Arc<Db>, tx: &mpsc::Sender<Msg>) {
     app.access = db.access();
     app.dbs.insert(name.to_owned(), db.clone());
     // the grid belongs to the connection that produced it
-    app.result = QueryResult::default();
-    app.result_epoch += 1;
-    app.widths.clear();
-    app.col_offset = 0;
+    app.clear_grid();
     app.status = format!("on {name} · {}", verbose(app.access));
     app.workspace.expand(&profile);
     app.workspace.opened(&profile);

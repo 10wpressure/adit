@@ -83,6 +83,7 @@ they reach any program running inside them.
 | `␣ r` | toggle read-only / read-write |
 | `␣ c` | cancel the running query |
 | `␣ [`, `␣ ]` | older and newer in the query history |
+| `␣ t`, `␣ w`, `␣ 1`-`␣ 9` | new query tab, close it, go to one |
 | `␣ y` | copy the last message, for pasting into a bug report |
 | `␣ q`, `^C` | quit |
 | `^E` | run — from any pane, in any mode |
@@ -91,6 +92,14 @@ Everything global is on the leader. `^E` is the one exception, because
 the leader is normal-mode only — in insert mode space is a character you
 are typing — and running a query mid-sentence is the point of it. `^C`
 is the terminal's convention rather than ours.
+
+**Tabs** — up to nine query buffers per connection, so a half-written
+join can wait while you go and look something up. The count sits in the
+editor's title (`query 2/3`) rather than in a tab bar, which would cost a
+row of the editor permanently to say the same thing. Buffers are per
+connection and live in memory only, like the history: a query can hold an
+inlined credential, and keeping credentials out of files is the point of
+the config design.
 
 **Connections** — every configured profile is a root, open or not, with
 its state on the row: `ro`/`rw`, `prod`, `idle` for one the idle sweep

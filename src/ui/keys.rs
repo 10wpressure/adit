@@ -318,6 +318,9 @@ fn run_leader(
         }
         Cmd::HistoryBack => step_history(app, true),
         Cmd::HistoryForward => step_history(app, false),
+        Cmd::NewTab => app.tab(crate::ui::TabAction::New),
+        Cmd::CloseTab => app.tab(crate::ui::TabAction::Close),
+        Cmd::GoTab(n) => app.tab(crate::ui::TabAction::Go(n)),
         Cmd::Quit => app.quit = true,
     }
 }

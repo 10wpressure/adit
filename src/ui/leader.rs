@@ -42,6 +42,11 @@ pub enum Cmd {
     HistoryForward,
     /// the last status line, for pasting into a bug report
     CopyMessage,
+    /// a new query buffer on this connection
+    NewTab,
+    CloseTab,
+    /// `␣1`-`␣9`, the tab with that number
+    GoTab(usize),
     Quit,
 }
 
@@ -59,6 +64,8 @@ pub const KEYS: &[(char, Cmd, &str)] = &[
     // nobody can see, is the worst available outcome.
     ('[', Cmd::HistoryBack, "older"),
     (']', Cmd::HistoryForward, "newer"),
+    ('t', Cmd::NewTab, "new tab"),
+    ('w', Cmd::CloseTab, "close tab"),
     ('y', Cmd::CopyMessage, "message"),
     ('q', Cmd::Quit, "quit"),
 ];
@@ -69,21 +76,30 @@ pub const KEYS: &[(char, Cmd, &str)] = &[
 pub const NEXT_PANE: Cmd = Cmd::NextPane;
 
 pub fn lookup(c: char) -> Option<Cmd> {
+    // `␣1`-`␣9` are not in `KEYS`: nine near-identical rows would be nine
+    // things to keep in step, and the menu would have to list them one by
+    // one. The range matches `tabs::MAX`, which the test below pins.
+    if let Some(n) = c.to_digit(10).filter(|n| (1..=9).contains(n)) {
+        return Some(Cmd::GoTab(n as usize));
+    }
     KEYS.iter().find(|(k, ..)| *k == c).map(|(_, cmd, _)| *cmd)
 }
 
 /// How the menu groups the bindings. The four directions and `⇥` collapse
 /// into one entry — they all move between panes, and `hjkl` needs no
-/// spelling out to anyone who wanted directional panes. The bar has to
-/// fit beside a profile name and a status on an eighty-column terminal,
-/// which is what `the_menu_fits_a_narrow_terminal` is for; it caught this
-/// going over the moment `y` was added.
+/// spelling out to anyone who wanted directional panes. The nine tab
+/// numbers collapse the same way.
+///
+/// The labels are as short as they are because the bar is nearly full: see
+/// `the_menu_fits_a_narrow_terminal` for the arithmetic. Adding a tenth
+/// group means a second row, not shorter words.
 const MENU: &[(&str, &str)] = &[
-    ("hjkl/↔/⇥", "pane"),
-    ("p", "config"),
+    ("hjkl⇥", "pane"),
+    ("p", "conf"),
     ("r", "ro/rw"),
-    ("c", "cancel"),
+    ("c", "stop"),
     ("[]", "past"),
+    ("tw1-9", "tab"),
     ("y", "msg"),
     ("q", "quit"),
 ];
@@ -140,10 +156,26 @@ mod tests {
         }
     }
 
-    /// It has to fit next to a profile name and a status on an 80-column
-    /// terminal, or the thing meant to make keys discoverable is cut off.
+    /// The bar is the only documentation, so it must not be cut off on an
+    /// 80-column terminal. `draw_status` spends 2 columns on the border and
+    /// 7 on the ` space ` badge plus a gap, leaving 70.
+    ///
+    /// Counted in characters, not bytes: `⇥` is three bytes and one cell,
+    /// and the byte count this check used before overstated the width of
+    /// every glyph in it.
     #[test]
     fn the_menu_fits_a_narrow_terminal() {
-        assert!(menu().len() <= 72, "{} chars: {}", menu().len(), menu());
+        let width = menu().chars().count();
+        assert!(width <= 70, "{width} columns, 70 available: {}", menu());
+    }
+
+    /// The numbers the menu advertises are the ones `tabs` will accept.
+    #[test]
+    fn the_advertised_tab_numbers_all_resolve() {
+        for n in 1..=crate::ui::tabs::MAX {
+            let c = char::from_digit(u32::try_from(n).expect("small"), 10).expect("a digit");
+            assert_eq!(lookup(c), Some(Cmd::GoTab(n)), "`␣{c}` is not bound");
+        }
+        assert_eq!(lookup('0'), None, "there is no tab 0");
     }
 }

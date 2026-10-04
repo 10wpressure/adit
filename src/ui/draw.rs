@@ -422,6 +422,19 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
+/// ` query 2/3 · NORMAL `, or ` query · NORMAL ` with only one tab.
+///
+/// The count goes in the title rather than in a tab bar of its own: a bar
+/// costs a row of the editor permanently to say what two characters say,
+/// and the panes are already three deep on a laptop screen.
+fn tab_title(app: &App, mode: &str) -> String {
+    let (at, of) = app.tab_position();
+    if of <= 1 {
+        return format!(" query · {mode} ");
+    }
+    format!(" query {at}/{of} · {mode} ")
+}
+
 fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
     let mode = match app.editor.mode {
         EditorMode::Normal => "NORMAL",
@@ -432,7 +445,7 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(app.theme.border(app.focus == Focus::Editor))
-        .title(format!(" query · {mode} "));
+        .title(tab_title(app, mode));
     let inner = block.inner(area);
     f.render_widget(block, area);
 

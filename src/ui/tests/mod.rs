@@ -9,6 +9,7 @@ mod filter;
 mod layout;
 mod performance;
 mod results;
+mod tabs;
 
 use super::*;
 use crate::conn::ProfileRow;
@@ -46,7 +47,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         fold_others: false,
         history: history::History::default(),
         editor,
-        parked: HashMap::new(),
+        tabs: HashMap::new(),
         autofilled: true,
         events: EditorEventHandler::default(),
         result,
