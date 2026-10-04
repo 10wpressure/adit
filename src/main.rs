@@ -3,6 +3,7 @@ mod checks;
 use adit::config::Config;
 use adit::conn::Registry;
 use adit::db::{Access, Creds, Db, QueryResult};
+use adit::ui::Settings;
 use adit::ui::langmap::LangMap;
 use anyhow::Result;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ async fn main() -> Result<()> {
     let started = std::time::Instant::now();
     let args: Vec<String> = std::env::args().collect();
     let profile = flag(&args, "--profile").or_else(|| flag(&args, "-p"));
-    let (reg, active, opened, langmap, fold_others) = open(profile.as_deref()).await?;
+    let (reg, active, opened, settings) = open(profile.as_deref()).await?;
     let (db, opening_failed) = match opened {
         Ok(db) => (Some(db), None),
         // not fatal: the tunnel may be down or a password command may have
@@ -80,16 +81,7 @@ async fn main() -> Result<()> {
         return checks::read_only::read_only_check().await;
     }
 
-    adit::ui::run(
-        reg,
-        &active,
-        langmap,
-        fold_others,
-        db,
-        opening_failed,
-        started,
-    )
-    .await
+    adit::ui::run(reg, &active, settings, db, opening_failed, started).await
 }
 
 /// Value of `--name value`, if present.
@@ -101,7 +93,7 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 /// The registry of profiles, plus the one connection to open now. Opening the
 /// first profile eagerly keeps startup honest: a config that cannot connect
 /// should say so at the prompt, not from inside the TUI.
-type Opened = (Registry, String, Result<Arc<Db>>, LangMap, bool);
+type Opened = (Registry, String, Result<Arc<Db>>, Settings);
 
 /// The registry of profiles, plus an attempt at the first connection. The
 /// attempt's failure comes back rather than propagating: only a broken
@@ -132,8 +124,7 @@ async fn open(profile: Option<&str>) -> Result<Opened> {
             Registry::with_connection("dev", db.clone()),
             "dev".to_string(),
             Ok(db),
-            LangMap::default(),
-            false,
+            Settings::default(),
         ));
     }
 
@@ -149,8 +140,7 @@ async fn open(profile: Option<&str>) -> Result<Opened> {
                 Registry::new(Config::default()),
                 String::new(),
                 Err(e),
-                LangMap::default(),
-                false,
+                Settings::default(),
             ));
         }
     };
@@ -165,8 +155,7 @@ async fn open(profile: Option<&str>) -> Result<Opened> {
                 Registry::new(cfg),
                 String::new(),
                 Err(e),
-                LangMap::default(),
-                false,
+                Settings::default(),
             ));
         }
     };
@@ -177,17 +166,20 @@ async fn open(profile: Option<&str>) -> Result<Opened> {
                 Registry::new(cfg),
                 String::new(),
                 Err(e),
-                LangMap::default(),
-                false,
+                Settings::default(),
             ));
         }
     };
-    let fold_others = cfg.tree.fold_others;
+    let settings = Settings {
+        langmap,
+        fold_others: cfg.tree.fold_others,
+        history_limit: cfg.history.limit,
+    };
     let mut reg = Registry::new(cfg);
     // the registry resolves the password and verifies a read-only guard, so a
     // profile that asked for read-only and did not get it fails here
     let db = reg.acquire(&name).await;
-    Ok((reg, name, db, langmap, fold_others))
+    Ok((reg, name, db, settings))
 }
 
 /// The schemas, where this engine has them.

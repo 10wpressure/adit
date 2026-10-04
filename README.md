@@ -82,6 +82,7 @@ they reach any program running inside them.
 | `␣ h j k l`, `␣ ←↓↑→`, `␣ ⇥` | move between panes |
 | `␣ r` | toggle read-only / read-write |
 | `␣ c` | cancel the running query |
+| `␣ [`, `␣ ]` | older and newer in the query history |
 | `␣ y` | copy the last message, for pasting into a bug report |
 | `␣ q`, `^C` | quit |
 | `^E` | run — from any pane, in any mode |

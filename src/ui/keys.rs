@@ -5,7 +5,7 @@ use super::{
     App, Msg, accept_completion, after_typing, answer, copy_to_clipboard, disconnect,
     export_clipboard, export_file, offer_config, open_menu, request_access, request_switch,
     selected_cell, selected_row, spawn_databases, spawn_schemas, spawn_structure, spawn_tables,
-    start_query, which_connection,
+    start_query, step_history, which_connection,
 };
 use crate::conn::Registry;
 use crate::ui::catalog::Node;
@@ -316,6 +316,8 @@ fn run_leader(
             let status = app.status.clone();
             copy_to_clipboard(app, "message", &status);
         }
+        Cmd::HistoryBack => step_history(app, true),
+        Cmd::HistoryForward => step_history(app, false),
         Cmd::Quit => app.quit = true,
     }
 }

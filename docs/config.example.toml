@@ -138,3 +138,23 @@ password_command = "printf adit"
 # opened is the kind of help that is infuriating when it guesses wrong — but
 # on a server with twenty-five databases it is the difference between a tree
 # and a scroll.
+
+
+# ---------------------------------------------------------------------------
+# Query history
+# ---------------------------------------------------------------------------
+#
+# [history]
+# limit = 100
+#
+# `␣[` steps back through the queries you have run, `␣]` forward. The draft
+# you were writing is set aside when you step away and handed back when you
+# step past the newest, so going back never costs you anything.
+#
+# Not `u`: that is edtui's undo and it works on characters within one
+# buffer. One key doing both, chosen by invisible state, is the worst
+# available outcome.
+#
+# In memory only. Nothing is written to disk, because a query can hold an
+# inlined credential and this config design exists to keep those out of
+# files.

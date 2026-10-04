@@ -224,3 +224,70 @@ fn the_leader_reaches_the_commands_the_chords_could_not() {
     leader(&mut a, 'q');
     assert!(a.quit, "space-q should quit");
 }
+
+/// The rule the whole design turns on: `u` undoes a character, never
+/// a whole buffer. One key doing both, chosen by state nobody can
+/// see, is the worst available outcome.
+#[test]
+fn u_still_undoes_a_character_not_the_history() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    a.editor = EditorState::new(Lines::from("hello world"));
+    // a query in the history, so there is something `u` could wrongly reach
+    press(&mut a, " ]");
+    a.history.remember("SELECT 1", "ch-dev");
+
+    press(&mut a, "x"); // delete one character
+    assert_eq!(a.sql(), "ello world");
+    press(&mut a, "u");
+    assert_eq!(a.sql(), "hello world", "u should restore the character");
+    assert_ne!(a.sql(), "SELECT 1", "u reached into the history");
+}
+
+/// Stepping back and forward returns exactly what was there,
+/// including a draft that was never run.
+#[test]
+fn the_leader_steps_through_whole_buffers_and_back_to_the_draft() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    a.history.remember("SELECT 1", "ch-dev");
+    a.history.remember("SELECT 2", "ch-dev");
+    a.editor = EditorState::new(Lines::from("half written"));
+
+    press(&mut a, " [");
+    assert_eq!(a.sql(), "SELECT 2");
+    press(&mut a, " [");
+    assert_eq!(a.sql(), "SELECT 1");
+    press(&mut a, " ]");
+    assert_eq!(a.sql(), "SELECT 2");
+    press(&mut a, " ]");
+    assert_eq!(a.sql(), "half written", "the unrun draft was lost");
+}
+
+/// A recalled query must not be treated as adit's own autofill, or
+/// opening a table would quietly replace it.
+#[test]
+fn a_recalled_query_is_not_overwritten_by_opening_a_table() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    a.history.remember("SELECT recalled", "ch-dev");
+    a.autofilled = true;
+
+    press(&mut a, " [");
+    assert_eq!(a.sql(), "SELECT recalled");
+    assert!(!a.autofilled, "a recalled query is not adit's to replace");
+}
+
+/// Running a query is what puts it in the history. Nothing covered
+/// that wiring — the tests above filled the ring by hand, so removing
+/// the call from `start_query` broke nothing.
+#[tokio::test]
+async fn running_a_query_is_what_records_it() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    a.editor = EditorState::new(Lines::from("SELECT 41 + 1"));
+    assert!(a.history.is_empty());
+
+    press_keys(&mut a, &[key('e', true)]);
+    assert_eq!(a.history.len(), 1, "^E should have recorded it");
+
+    a.editor = EditorState::new(Lines::from("something else"));
+    press(&mut a, " [");
+    assert_eq!(a.sql(), "SELECT 41 + 1");
+}

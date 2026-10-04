@@ -13,6 +13,7 @@ pub mod complete;
 pub mod csv;
 mod draw;
 mod filter;
+pub mod history;
 mod keys;
 pub mod langmap;
 mod leader;
@@ -127,6 +128,8 @@ struct App {
     langmap: langmap::LangMap,
     /// close the previous database or schema when another opens
     fold_others: bool,
+    /// whole buffers you have had, which is not edtui's undo
+    history: history::History,
     /// The active connection's query. The others are parked.
     editor: EditorState,
     /// One buffer per connection, so a query survives a trip to another
@@ -317,30 +320,46 @@ fn start_showing(app: &mut App, opening_failed: Option<&str>) {
     app.rebuild_workspace();
 }
 
-pub async fn run(
-    reg: Registry,
-    active: &str,
-    langmap: langmap::LangMap,
-    fold_others: bool,
-    db: Option<Arc<Db>>,
-    opening_failed: Option<String>,
-    started: std::time::Instant,
-) -> Result<()> {
-    let profiles = reg.rows();
-    let reg = Arc::new(Mutex::new(reg));
-    // installed before init, so a panic between here and the first frame is
-    // still cleaned up
-    let restore = restore::Restore::install();
-    let mut terminal = ratatui::init();
-    let (tx, mut rx) = mpsc::channel::<Msg>(32);
+/// What the config decided, bundled rather than threaded one argument
+/// at a time — the third one took `run` past the point where its
+/// signature said anything.
+pub struct Settings {
+    pub langmap: langmap::LangMap,
+    pub fold_others: bool,
+    pub history_limit: usize,
+}
 
-    let mut app = App {
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            langmap: langmap::LangMap::default(),
+            fold_others: false,
+            history_limit: 100,
+        }
+    }
+}
+
+/// Everything the first frame needs, in one place.
+fn build_app(
+    active: &str,
+    settings: Settings,
+    profiles: &[ProfileRow],
+    db: Option<&Arc<Db>>,
+    opening_failed: Option<&str>,
+) -> App {
+    let Settings {
+        langmap,
+        fold_others,
+        history_limit,
+    } = settings;
+    let profiles = profiles.to_vec();
+    App {
         catalogs: HashMap::new(),
         workspace: workspace::Workspace::default(),
         failed: HashMap::new(),
         pending_schemas: HashMap::new(),
         dbs: db
-            .clone()
+            .cloned()
             .map(|d| (active.to_owned(), d))
             .into_iter()
             .collect(),
@@ -351,6 +370,7 @@ pub async fn run(
         theme: theme::Palette::default(),
         langmap,
         fold_others,
+        history: history::History::with_limit(history_limit),
         editor: EditorState::new(Lines::from("SELECT 1")),
         parked: HashMap::new(),
         autofilled: true,
@@ -375,7 +395,32 @@ pub async fn run(
         menu: None,
         leader: false,
         quit: false,
-    };
+    }
+}
+
+pub async fn run(
+    reg: Registry,
+    active: &str,
+    settings: Settings,
+    db: Option<Arc<Db>>,
+    opening_failed: Option<String>,
+    started: std::time::Instant,
+) -> Result<()> {
+    let profiles = reg.rows();
+    let reg = Arc::new(Mutex::new(reg));
+    // installed before init, so a panic between here and the first frame is
+    // still cleaned up
+    let restore = restore::Restore::install();
+    let mut terminal = ratatui::init();
+    let (tx, mut rx) = mpsc::channel::<Msg>(32);
+
+    let mut app = build_app(
+        active,
+        settings,
+        &profiles,
+        db.as_ref(),
+        opening_failed.as_deref(),
+    );
     start_showing(&mut app, opening_failed.as_deref());
     if let Some(db) = app.db() {
         spawn_databases(&db, &tx, app.origin(&app.active));
@@ -1046,6 +1091,7 @@ fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
     if let Some((_, tok)) = &app.running {
         tok.cancel(); // supersede whatever is in flight
     }
+    app.history.remember(&sql, &app.active);
     let id = new_query_id();
     let cancel = CancellationToken::new();
     app.running = Some((id.clone(), cancel.clone()));
@@ -1157,6 +1203,43 @@ fn offer_config(app: &mut App, path: &std::path::Path) {
         question: format!("no config at {} — create one?  y / n", path.display()),
         action: Pending::CreateConfig(path.to_path_buf()),
     });
+}
+
+/// Step through the queries you have had.
+///
+/// The buffer is replaced wholesale, which is exactly why this is not
+/// on `u`. Stepping away from a draft sets it aside, and stepping
+/// forward past the newest hands it back — so a step is never a loss.
+fn step_history(app: &mut App, back: bool) {
+    let current = app.sql();
+    let here = app.active.clone();
+    let found = if back {
+        app.history.back(&current, &here).cloned()
+    } else {
+        app.history.forward()
+    };
+    let Some(entry) = found else {
+        app.status = if back {
+            "no older query".into()
+        } else {
+            "already at the newest".into()
+        };
+        return;
+    };
+
+    app.editor = EditorState::new(Lines::from(entry.sql.as_str()));
+    // it is no longer something adit wrote, so opening a table must not
+    // quietly replace it
+    app.autofilled = false;
+    let where_from = if entry.connection == app.active {
+        String::new()
+    } else {
+        format!(" · written on {}", entry.connection)
+    };
+    app.status = match app.history.position() {
+        Some((n, of)) => format!("history {n}/{of}{where_from}"),
+        None => format!("back to the draft{where_from}"),
+    };
 }
 
 /// Which connection reaches `database` on `profile`.

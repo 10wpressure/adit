@@ -112,6 +112,27 @@ pub struct Layout {
     pub to: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct History {
+    /// How many queries to keep. In memory only — nothing is written
+    /// to disk, because a query can hold an inlined credential and
+    /// this config design exists to keep those out of files.
+    #[serde(default = "default_history_limit")]
+    pub limit: usize,
+}
+
+fn default_history_limit() -> usize {
+    100
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            limit: default_history_limit(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Tree {
     /// Close the previous database or schema when another is opened, so
@@ -149,6 +170,8 @@ pub struct Config {
     pub keys: Keys,
     #[serde(default)]
     pub tree: Tree,
+    #[serde(default)]
+    pub history: History,
 }
 
 /// The commented reference config, compiled in.

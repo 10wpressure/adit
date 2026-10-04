@@ -44,6 +44,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         theme: theme::Palette::default(),
         langmap: langmap::LangMap::default(),
         fold_others: false,
+        history: history::History::default(),
         editor,
         parked: HashMap::new(),
         autofilled: true,

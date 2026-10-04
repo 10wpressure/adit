@@ -36,6 +36,10 @@ pub enum Cmd {
     Profiles,
     SwapAccess,
     CancelQuery,
+    /// one query older in the history ring
+    HistoryBack,
+    /// one newer, and past the newest back to the draft
+    HistoryForward,
     /// the last status line, for pasting into a bug report
     CopyMessage,
     Quit,
@@ -47,9 +51,14 @@ pub const KEYS: &[(char, Cmd, &str)] = &[
     ('j', Cmd::PaneDown, "down"),
     ('k', Cmd::PaneUp, "up"),
     ('l', Cmd::PaneRight, "right"),
-    ('p', Cmd::Profiles, "profiles"),
+    ('p', Cmd::Profiles, "config"),
     ('r', Cmd::SwapAccess, "ro/rw"),
     ('c', Cmd::CancelQuery, "cancel"),
+    // Deliberately not `u`: edtui's `u` undoes a character and this
+    // replaces the whole buffer. One key doing both, chosen by state
+    // nobody can see, is the worst available outcome.
+    ('[', Cmd::HistoryBack, "older"),
+    (']', Cmd::HistoryForward, "newer"),
     ('y', Cmd::CopyMessage, "message"),
     ('q', Cmd::Quit, "quit"),
 ];
@@ -71,9 +80,10 @@ pub fn lookup(c: char) -> Option<Cmd> {
 /// going over the moment `y` was added.
 const MENU: &[(&str, &str)] = &[
     ("hjkl/↔/⇥", "pane"),
-    ("p", "profiles"),
+    ("p", "config"),
     ("r", "ro/rw"),
     ("c", "cancel"),
+    ("[]", "past"),
     ("y", "msg"),
     ("q", "quit"),
 ];
