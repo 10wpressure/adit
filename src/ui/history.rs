@@ -43,6 +43,9 @@ pub struct History {
     at: Option<usize>,
     /// what was on screen when stepping began
     draft: Option<Entry>,
+    /// the text the last step installed, so `end_walk` can tell an
+    /// untouched entry from one the user has since edited
+    shown: Option<String>,
     cap: usize,
 }
 
@@ -58,6 +61,7 @@ impl History {
             entries: VecDeque::new(),
             at: None,
             draft: None,
+            shown: None,
             cap: cap.max(1),
         }
     }
@@ -92,6 +96,7 @@ impl History {
         // was set aside has been superseded by this
         self.at = None;
         self.draft = None;
+        self.shown = None;
     }
 
     /// Step one older. `current` is what is on screen, kept so the walk
@@ -113,7 +118,9 @@ impl History {
             Some(i) => i - 1,
         };
         self.at = Some(next);
-        self.entries.get(next)
+        let entry = self.entries.get(next);
+        self.shown = entry.map(|e| e.sql.clone());
+        entry
     }
 
     /// Step one newer, and past the newest back to the draft.
@@ -121,11 +128,36 @@ impl History {
         let i = self.at?;
         if i + 1 < self.entries.len() {
             self.at = Some(i + 1);
-            return self.entries.get(i + 1).cloned();
+            let entry = self.entries.get(i + 1).cloned();
+            self.shown = entry.as_ref().map(|e| e.sql.clone());
+            return entry;
         }
         // off the end of the ring: the draft is what comes next
         self.at = None;
+        self.shown = None;
         self.draft.take()
+    }
+
+    /// End any walk in progress, for a buffer about to be parked.
+    ///
+    /// A walk belongs to the buffer it started in, but there is one ring
+    /// and one cursor for the whole app. Left open across a tab or
+    /// connection switch, the next `␣]` that steps off the end of the ring
+    /// would install *that* buffer's draft into whichever buffer is live by
+    /// then — text landing where the user did not write it.
+    ///
+    /// Returns the text to park instead of what is on screen, when those
+    /// differ. The draft is the thing the user wrote and then walked away
+    /// from, and nothing else holds it, so parking the entry they walked
+    /// *to* over it would lose it. If they have since edited that entry,
+    /// the edit is the text they want and the draft is superseded — the
+    /// same call `remember` makes when a new query ends a walk.
+    pub fn end_walk(&mut self, live: &str) -> Option<String> {
+        let untouched = self.shown.as_deref() == Some(live);
+        let draft = self.draft.take();
+        self.at = None;
+        self.shown = None;
+        draft.filter(|_| untouched).map(|d| d.sql)
     }
 
     /// Where the cursor is, for the status line. `None` while on the

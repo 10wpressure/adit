@@ -185,3 +185,152 @@ fn a_refused_tab_command_leaves_focus_alone() {
     press(&mut a, " w");
     assert_eq!(a.focus, Focus::Results);
 }
+
+/// `History` keeps one cursor and one draft for the whole app, so a walk
+/// left open when a buffer is parked would deliver *this* buffer's stashed
+/// draft into whichever buffer is live when `␣]` next steps off the end of
+/// the ring. Same class as the dropped buffer above: text the user wrote,
+/// landing somewhere they did not write it.
+#[test]
+fn a_history_walk_does_not_leak_a_draft_into_another_tab() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    a.history.remember("SELECT older", "ch-dev");
+
+    press(&mut a, " t");
+    set_buffer(&mut a, "draft on tab two");
+    press(&mut a, " [");
+    assert_eq!(a.sql(), "SELECT older", "the walk did not happen");
+
+    press(&mut a, " 1");
+    assert_eq!(a.sql(), "SELECT 1");
+    press(&mut a, " ]");
+    assert_eq!(
+        a.sql(),
+        "SELECT 1",
+        "tab two's draft was installed over tab one"
+    );
+}
+
+/// Leaving a walk keeps whatever the user wrote. They typed a draft, walked
+/// away from it, and nothing else holds it — so parking the walked-to entry
+/// over it would lose it.
+#[test]
+fn leaving_a_walk_parks_the_draft_rather_than_the_entry_walked_to() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    a.history.remember("SELECT older", "ch-dev");
+
+    press(&mut a, " t");
+    set_buffer(&mut a, "draft on tab two");
+    press(&mut a, " [");
+    press(&mut a, " 1");
+    press(&mut a, " 2");
+    assert_eq!(
+        a.sql(),
+        "draft on tab two",
+        "the draft was lost leaving the walk"
+    );
+}
+
+/// But an *edited* entry is the text they want. The draft is superseded,
+/// which is the assumption `History::remember` already makes when a new
+/// query ends a walk.
+#[test]
+fn an_edited_entry_wins_over_the_draft_it_replaced() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    a.history.remember("SELECT older", "ch-dev");
+
+    press(&mut a, " t");
+    set_buffer(&mut a, "draft on tab two");
+    press(&mut a, " [");
+    set_buffer(&mut a, "SELECT older WHERE id = 1");
+    press(&mut a, " 1");
+    press(&mut a, " 2");
+    assert_eq!(a.sql(), "SELECT older WHERE id = 1", "the edit was lost");
+}
+
+/// A query started on tab one finishes after `␣t`. The grid is shared in
+/// this stage, so the result does land — but it must say where it came
+/// from, by the rule the connection case already follows: never let one
+/// tab's grid pass for another's.
+#[test]
+fn a_result_from_another_tab_says_so() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    // started on tab two, not tab one: `result_tab` starts at 1, so a test
+    // that ran its query from tab one would pass without the assignment
+    // that carries the starting tab to the result
+    press(&mut a, " t");
+    let origin = a.invalidate(&a.active.clone());
+    a.query_tab = a.tab_position().0;
+
+    press(&mut a, " 1");
+    let r = QueryResult {
+        columns: vec![("c".into(), "String".into())],
+        rows: vec![vec!["late".into()]],
+        ..Default::default()
+    };
+    apply_t(&mut a, Msg::Work(origin, Work::Query(Box::new(Ok(r)))));
+
+    let screen = render(&mut a, 100, 30);
+    assert!(screen.contains("late"), "the result was thrown away");
+    assert!(
+        screen.contains("from tab 2"),
+        "the grid passes for tab one's own: {screen}"
+    );
+}
+
+/// And on the tab that asked for it, the usual row and column counts.
+#[test]
+fn a_result_on_its_own_tab_is_not_labelled() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    let origin = a.invalidate(&a.active.clone());
+    a.query_tab = a.tab_position().0;
+
+    let r = QueryResult {
+        columns: vec![("c".into(), "String".into())],
+        rows: vec![vec!["mine".into()]],
+        ..Default::default()
+    };
+    apply_t(&mut a, Msg::Work(origin, Work::Query(Box::new(Ok(r)))));
+
+    let screen = render(&mut a, 100, 30);
+    assert!(screen.contains("rows 1-1/1"), "{screen}");
+    assert!(!screen.contains("from tab"), "{screen}");
+}
+
+/// The walk leak is not only a tabs bug: `swap_buffer` parks a buffer the
+/// same way, so it shipped with query history and went to the other connection's
+/// editor instead of the other tab's. Both paths go through
+/// `App::take_live`, so one fix covers both — and this is the test that
+/// says so.
+#[test]
+fn a_history_walk_does_not_leak_a_draft_into_another_connection() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    a.history.remember("SELECT older", "ch-dev");
+
+    // pg-dev needs a buffer of its own, or it carries ch-dev's text over
+    // and the assertion below cannot tell a leak from the carry
+    a.swap_buffer("pg-dev");
+    a.active = "pg-dev".into();
+    set_buffer(&mut a, "SELECT on pg");
+    a.swap_buffer("ch-dev");
+    a.active = "ch-dev".into();
+
+    set_buffer(&mut a, "draft on ch-dev");
+    press(&mut a, " [");
+    assert_eq!(a.sql(), "SELECT older", "the walk did not happen");
+
+    a.swap_buffer("pg-dev");
+    a.active = "pg-dev".into();
+    assert_eq!(a.sql(), "SELECT on pg");
+
+    press(&mut a, " ]");
+    assert_eq!(
+        a.sql(),
+        "SELECT on pg",
+        "ch-dev's stashed draft was installed over pg-dev's buffer"
+    );
+
+    a.swap_buffer("ch-dev");
+    a.active = "ch-dev".into();
+    assert_eq!(a.sql(), "draft on ch-dev", "ch-dev's own draft was lost");
+}

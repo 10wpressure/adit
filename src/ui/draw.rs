@@ -580,7 +580,7 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
 
     let title = if app.widths.is_empty() {
         " results ".to_string()
-    } else if app.result_from == app.active {
+    } else if app.result_from == app.active && app.result_tab == app.tab_position().0 {
         format!(
             " results · rows {}-{}/{} · cols {}-{}/{} ",
             first + 1,
@@ -590,6 +590,10 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
             hi,
             app.widths.len()
         )
+    } else if app.result_from == app.active {
+        // nor one tab's for another's: the query that produced this was
+        // started on a tab you have since left
+        format!(" results · from tab {} ", app.result_tab)
     } else {
         // never let one connection's grid pass for another's
         format!(" results · from {} ", app.result_from)

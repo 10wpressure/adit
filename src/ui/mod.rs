@@ -150,6 +150,13 @@ struct App {
     /// which profile produced `result`, so a stale grid is labelled rather
     /// than silently attributed to the connection now selected
     result_from: String,
+    /// the tab the running query was started on, and the tab the grid on
+    /// screen belongs to. One query runs at a time, so one of each is
+    /// enough; a result that outlives a tab switch is labelled rather than
+    /// thrown away, by the rule `result_from` already follows for
+    /// connections.
+    query_tab: usize,
+    result_tab: usize,
     widths: Vec<u16>,
     col_offset: usize,
     /// The selected row and the first one drawn. Owned here rather than left
@@ -250,11 +257,14 @@ impl App {
         if to == self.active {
             return;
         }
-        let carried = self.sql();
-        let live = (
-            std::mem::replace(&mut self.editor, EditorState::new(Lines::from(""))),
-            self.autofilled,
-        );
+        let live = self.take_live();
+        // read after `take_live`, which may have restored an abandoned draft
+        let carried = live
+            .0
+            .lines
+            .flatten(&Some('\n'))
+            .into_iter()
+            .collect::<String>();
         self.tabs.entry(self.active.clone()).or_default().park(live);
 
         // A connection never visited inherits what is on screen rather
@@ -277,10 +287,7 @@ impl App {
     /// refused move returns it untouched, which is why these methods
     /// return a `Result` rather than an `Option`.
     fn tab(&mut self, what: TabAction) {
-        let live = (
-            std::mem::replace(&mut self.editor, EditorState::new(Lines::from(""))),
-            self.autofilled,
-        );
+        let live = self.take_live();
         let slot = self.tabs.entry(self.active.clone()).or_default();
         let moved = match what {
             TabAction::New => slot.open_new(live),
@@ -312,6 +319,23 @@ impl App {
                 };
             }
         }
+    }
+
+    /// Take the live buffer out of the editor, for parking it elsewhere.
+    ///
+    /// Every switch away from a buffer goes through here, so that ending a
+    /// history walk is not something each caller has to remember: see
+    /// `History::end_walk` for what a walk left open would do.
+    fn take_live(&mut self) -> (EditorState, bool) {
+        if let Some(draft) = self.history.end_walk(&self.sql()) {
+            self.editor = EditorState::new(Lines::from(draft.as_str()));
+            // the draft is the user's own text, not something adit wrote
+            self.autofilled = false;
+        }
+        (
+            std::mem::replace(&mut self.editor, EditorState::new(Lines::from(""))),
+            self.autofilled,
+        )
     }
 
     /// Drop the result grid, for a move that leaves the query behind.
@@ -460,6 +484,8 @@ fn build_app(
         events: EditorEventHandler::default(),
         result: QueryResult::default(),
         result_from: active.to_owned(),
+        query_tab: 1,
+        result_tab: 1,
         widths: Vec::new(),
         col_offset: 0,
         row: 0,
@@ -602,6 +628,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
                     app.result = r;
                     app.result_epoch += 1;
                     app.result_from = app.active.clone();
+                    app.result_tab = app.query_tab;
                     app.row = 0;
                     app.row_offset = 0;
                 }
@@ -1178,6 +1205,7 @@ fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
     let id = new_query_id();
     let cancel = CancellationToken::new();
     app.running = Some((id.clone(), cancel.clone()));
+    app.query_tab = app.tab_position().0;
     app.busy = true;
     app.status = "running… (esc cancels)".into();
     spawn_query(&db, tx, sql, id, cancel, app.origin(&app.active));
