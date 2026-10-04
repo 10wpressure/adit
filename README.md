@@ -110,6 +110,13 @@ move, `/` filters across every connection at once, `s` shows a table's
 columns, types, nullability and keys, `y` copies the name, `r`
 refetches.
 
+`/` narrows rather than jumping to a match, and it keeps narrowing as you
+type — a space separates terms, so `ord item` wants both. Opening a table
+holds the filter: the tree stays narrowed, but the keys go back to the
+application, so `␣` is the leader again rather than another character in
+the query. A cursor after the query in the title says which state it is
+in, `/` resumes typing where you left off, and `esc` clears.
+
 There is no switch verb and no picker: navigating the tree is the
 interface, and connecting is what happens when you open a node.
 

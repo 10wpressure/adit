@@ -291,7 +291,10 @@ fn catalog_title(app: &App) -> String {
         use std::fmt::Write;
         let _ = write!(caveat, " · {shut} not connected");
     }
-    format!(" /{}{caveat} ", f.query)
+    // the bar is where typing goes, so the title says whether it still
+    // does: a cursor while it is taking keys, nothing once it is held
+    let cursor = if f.typing { "▏" } else { "" };
+    format!(" /{}{cursor}{caveat} ", f.query)
 }
 
 /// One connection, with everything about its state on the row.
@@ -632,9 +635,13 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     }
 
     let hints = match app.focus {
-        Focus::Catalog => {
-            "j/k move  ⏎/o open  x close  s structure  / filter  y copy  ␣ menu  q quit"
-        }
+        Focus::Catalog => match app.workspace.filter.as_ref() {
+            // while it is taking keys, `j`, `q` and `␣` are all characters
+            // in the query, so advertising them would be a lie
+            Some(f) if f.typing => "↑/↓ move  ⏎ open  esc clear  type to narrow",
+            Some(_) => "j/k move  ⏎/o open  / narrow again  esc clear  ␣ menu  q quit",
+            None => "j/k move  ⏎/o open  x close  s structure  / filter  y copy  ␣ menu  q quit",
+        },
         Focus::Editor => match app.editor.mode {
             EditorMode::Insert => "esc normal  ⇥/⏎ accept completion  ^E run",
             _ => "i insert  hjkl move  ^E run  ␣ menu  q quit",

@@ -14,6 +14,16 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 pub struct Filter {
     pub query: String,
+    /// whether printable keys still go into the query.
+    ///
+    /// Narrowing and typing are two different states, and conflating them
+    /// was the original bug: once you had opened the table you were looking
+    /// for, `␣` was still a character in the query, so the leader was
+    /// unreachable and `Esc` — the only way out — threw the narrowing away
+    /// with it. Opening a row holds the filter instead: the tree stays
+    /// narrowed, the keys go back to the application, and `/` resumes
+    /// typing where you left off.
+    pub typing: bool,
     matcher: Matcher,
     buf: Vec<char>,
 }
@@ -22,6 +32,7 @@ impl Default for Filter {
     fn default() -> Self {
         Self {
             query: String::new(),
+            typing: true,
             // the tree is paths, so score `/` and `_` as word boundaries
             matcher: Matcher::new(Config::DEFAULT.match_paths()),
             buf: Vec::new(),
@@ -40,6 +51,16 @@ pub struct Hit {
 impl Filter {
     pub fn is_empty(&self) -> bool {
         self.query.is_empty()
+    }
+
+    /// Keep the narrowing, stop eating keys.
+    pub fn hold(&mut self) {
+        self.typing = false;
+    }
+
+    /// Carry on typing into the query already there.
+    pub fn resume(&mut self) {
+        self.typing = true;
     }
 
     pub fn push(&mut self, c: char) {

@@ -66,7 +66,7 @@ fn is_text(app: &App) -> bool {
     }
     match app.focus {
         Focus::Editor => matches!(app.editor.mode, EditorMode::Insert | EditorMode::Search),
-        Focus::Catalog => app.workspace.filter.is_some(),
+        Focus::Catalog => app.workspace.filter.as_ref().is_some_and(|f| f.typing),
         Focus::Results => false,
     }
 }
@@ -115,7 +115,8 @@ pub fn quits(app: &App, k: &KeyEvent) -> bool {
     // Normal. edtui binds nothing to `q`, so in Normal it is free, and the
     // editor being the one pane you cannot leave with `q` is a surprise.
     let typing = app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal;
-    let filtering = app.focus == Focus::Catalog && app.workspace.filter.is_some();
+    let filtering =
+        app.focus == Focus::Catalog && app.workspace.filter.as_ref().is_some_and(|f| f.typing);
     app.confirm.is_none() && !typing && !filtering && k.code == KeyCode::Char('q')
 }
 
@@ -170,7 +171,7 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
     // Space opens the leader, but only where it is not a character being
     // typed: not in insert mode, and not into an open filter
     let space_is_text = (app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal)
-        || (app.focus == Focus::Catalog && app.workspace.filter.is_some());
+        || (app.focus == Focus::Catalog && app.workspace.filter.as_ref().is_some_and(|f| f.typing));
     if k.code == KeyCode::Char(' ') && !ctrl && !space_is_text {
         app.leader = true;
         app.status = crate::ui::leader::menu();
@@ -427,7 +428,7 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
     // while the filter is open it takes the printable keys; movement and
     // opening still work, because a filter you have to close to use is a
     // filter you stop using
-    if app.workspace.filter.is_some() {
+    if app.workspace.filter.as_ref().is_some_and(|f| f.typing) {
         match k.code {
             KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(f) = app.workspace.filter.as_mut() {
@@ -454,9 +455,15 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
 
     match k.code {
         KeyCode::Char('/') => {
-            app.workspace.filter = Some(crate::ui::filter::Filter::default());
-            app.workspace.state.select(Some(0));
-            app.status = "filter: type to narrow, esc to clear".into();
+            // `/` on a held filter carries on with the query already there,
+            // rather than making you retype what the title is still showing
+            if let Some(f) = app.workspace.filter.as_mut() {
+                f.resume();
+            } else {
+                app.workspace.filter = Some(crate::ui::filter::Filter::default());
+                app.workspace.state.select(Some(0));
+            }
+            app.status = "filter: type to narrow, ⏎ to open, esc to clear".into();
         }
         KeyCode::Char('j') | KeyCode::Down => app.workspace.state.select_next(),
         KeyCode::Char('k') | KeyCode::Up => app.workspace.state.select_previous(),
@@ -651,6 +658,14 @@ fn open_row(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
             qualifier,
             name,
         }) => {
+            // The filter has done its job: hold it, so the tree stays
+            // narrowed but `␣` is the leader again rather than a character
+            // in the query. Only here, not on a schema or a connection —
+            // expanding those is still browsing, and browsing is when you
+            // want to carry on narrowing.
+            if let Some(f) = app.workspace.filter.as_mut() {
+                f.hold();
+            }
             // Opening a table is a deliberate act, so this is one of the
             // places `active` may move — and moving it carries the query
             // buffer, which is why the cursor alone never does.

@@ -84,3 +84,161 @@ fn filter_text_does_not_reload_or_quit() {
         "a plain key was eaten by a binding instead of the filter"
     );
 }
+
+/// Set up a ch-dev tree with one table, and put the cursor on it.
+fn with_a_table(a: &mut App) {
+    let g = a.origin("ch-dev");
+    apply_t(a, Msg::Work(g, Work::Databases(vec!["adit_dev".into()])));
+    let g = a.origin("ch-dev");
+    apply_t(
+        a,
+        Msg::Work(
+            g,
+            Work::Tables(
+                "adit_dev".into(),
+                "adit_dev".into(),
+                vec!["orders".into(), "order_items".into()],
+            ),
+        ),
+    );
+    a.workspace.expand("ch-dev");
+    a.rebuild_workspace();
+}
+
+fn select_table(a: &mut App) {
+    let at = a
+        .workspace
+        .rows()
+        .iter()
+        .position(|r| match r.kind {
+            crate::ui::workspace::RowKind::Node(i) => {
+                matches!(a.catalogs[&r.profile].nodes[i], catalog::Node::Table { .. })
+            }
+            crate::ui::workspace::RowKind::Connection => false,
+        })
+        .expect("a table row");
+    a.workspace.state.select(Some(at));
+}
+
+/// The reported bug. Filtering and typing are two states, and conflating
+/// them meant that once you had opened the table you searched for, `␣` was
+/// still a character in the query — so the leader was unreachable and the
+/// only way out, `Esc`, threw the narrowing away with it.
+#[tokio::test]
+async fn opening_a_table_hands_the_keys_back_but_keeps_the_narrowing() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    with_a_table(&mut a);
+
+    press_catalog(&mut a, "/ord");
+    select_table(&mut a);
+    let narrowed = a.workspace.len();
+    press_keys(&mut a, &[KeyEvent::from(KeyCode::Enter)]);
+
+    assert!(
+        a.workspace.filter.as_ref().is_some_and(|f| !f.typing),
+        "the filter should be held, not typing and not gone"
+    );
+    assert_eq!(
+        a.workspace.len(),
+        narrowed,
+        "the narrowing was thrown away with the keyboard"
+    );
+
+    // the whole point: the leader works again
+    press(&mut a, " ");
+    assert!(a.leader, "␣ was eaten by the filter");
+    press_keys(&mut a, &[KeyEvent::from(KeyCode::Tab)]);
+    assert_ne!(a.focus, Focus::Catalog, "␣⇥ did not move pane");
+    assert_eq!(
+        a.workspace.filter.as_ref().map(|f| f.query.clone()),
+        Some("ord".into()),
+        "the query text should survive the pane move"
+    );
+}
+
+/// `q` is a letter people search for, so it must not quit while typing —
+/// but once the filter is held it is a key again, not a character.
+#[tokio::test]
+async fn q_quits_again_once_the_filter_is_held() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    with_a_table(&mut a);
+
+    press_catalog(&mut a, "/ord");
+    assert!(!keys::quits(&a, &key('q', false)), "q quit while typing");
+
+    select_table(&mut a);
+    press_keys(&mut a, &[KeyEvent::from(KeyCode::Enter)]);
+    assert!(
+        keys::quits(&a, &key('q', false)),
+        "q is still being swallowed by a held filter"
+    );
+}
+
+/// `/` on a held filter carries on with the query already there, rather
+/// than making you retype what the title is still showing.
+#[tokio::test]
+async fn slash_resumes_a_held_filter_rather_than_clearing_it() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    with_a_table(&mut a);
+
+    press_catalog(&mut a, "/ord");
+    select_table(&mut a);
+    press_keys(&mut a, &[KeyEvent::from(KeyCode::Enter)]);
+
+    press_catalog(&mut a, "/");
+    assert!(a.workspace.filter.as_ref().is_some_and(|f| f.typing));
+    press_catalog(&mut a, "e");
+    assert_eq!(
+        a.workspace.filter.as_ref().map(|f| f.query.clone()),
+        Some("orde".into()),
+        "`/` restarted the query instead of resuming it"
+    );
+}
+
+/// `Esc` is still the one key that clears, from either state.
+#[tokio::test]
+async fn esc_clears_a_held_filter() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    with_a_table(&mut a);
+
+    press_catalog(&mut a, "/ord");
+    select_table(&mut a);
+    press_keys(&mut a, &[KeyEvent::from(KeyCode::Enter)]);
+    press_keys(&mut a, &[KeyEvent::from(KeyCode::Esc)]);
+    assert!(a.workspace.filter.is_none(), "esc did not clear");
+}
+
+/// Expanding a schema or a connection is still browsing, and browsing is
+/// when you want to carry on narrowing.
+#[test]
+fn expanding_a_connection_does_not_hold_the_filter() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    with_a_table(&mut a);
+
+    press_catalog(&mut a, "/ord");
+    a.workspace.state.select(Some(0));
+    press_keys(&mut a, &[KeyEvent::from(KeyCode::Enter)]);
+    assert!(
+        a.workspace.filter.as_ref().is_some_and(|f| f.typing),
+        "a connection row should not hold the filter"
+    );
+}
+
+/// The title is the only thing that says where typing goes.
+#[tokio::test]
+async fn the_title_shows_a_cursor_only_while_the_filter_takes_keys() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    with_a_table(&mut a);
+
+    press_catalog(&mut a, "/ord");
+    assert!(render(&mut a, 90, 20).contains("/ord▏"), "no cursor shown");
+
+    select_table(&mut a);
+    press_keys(&mut a, &[KeyEvent::from(KeyCode::Enter)]);
+    let held = render(&mut a, 90, 20);
+    assert!(held.contains("/ord"), "the query vanished from the title");
+    assert!(
+        !held.contains("/ord▏"),
+        "a held filter still shows a cursor"
+    );
+}
