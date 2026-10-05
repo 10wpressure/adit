@@ -7,6 +7,7 @@ pub mod cancel;
 pub mod cross_engine;
 pub mod index;
 pub mod key_probe;
+pub mod query_cli;
 pub mod read_only;
 pub mod stream;
 pub mod structure;

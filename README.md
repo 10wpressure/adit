@@ -72,6 +72,34 @@ a GPG key until you actually open that profile.
 reference: production marking, per-profile access, DSN formats, keyboard
 layouts.
 
+## For scripts and agents
+
+```
+adit query -p pg-dev 'SELECT count(*) FROM orders'
+adit query -p ch-dev -f csv --file report.sql
+echo 'SELECT 1' | adit query --file -
+```
+
+One statement, no terminal. JSON by default, because the caller is most
+likely a program; `-f csv` for a spreadsheet. **Read-only unless
+`--allow-writes`**, whatever the profile says — and read-only here is not
+a flag the client respects, it is the server being asked to refuse writes
+and then asked whether it agreed. An agent may compose any statement it
+likes and the database will not change.
+
+Values are strings, in JSON as everywhere else: a `Decimal(38, 18)` or a
+`UInt64` does not survive a JSON number, and a model reasoning over a
+rounded figure is the failure this project exists to prevent. The output
+carries its own caveats — `truncated`, `cancelled` and a `caveats` array
+that is always present — because an agent handed a capped result silently
+will reason over it confidently.
+
+stdout is data and nothing else. Exit codes are `0` ok, `1` the query
+failed, `2` could not connect, `3` usage — so a caller can tell a bad
+query from a bad tunnel without parsing a message. There is no
+`--password`: passing one would put it in your shell history and the
+process table, so adit refuses it and says where it should have gone.
+
 ## Keys
 
 Space is the leader — not `^B` or `^P`, which tmux and Zellij take before

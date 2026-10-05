@@ -1,8 +1,13 @@
+// the same allowance `lib.rs` carries: a test that cannot panic cannot
+// assert, and the deny exists for the running application
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
 mod checks;
+mod query;
 
 use adit::config::Config;
 use adit::conn::Registry;
-use adit::db::{Access, Creds, Db, QueryResult};
+use adit::db::{Access, Creds, Db};
 use adit::ui::Settings;
 use adit::ui::langmap::LangMap;
 use anyhow::Result;
@@ -17,6 +22,21 @@ const PASS: &str = "adit";
 async fn main() -> Result<()> {
     let started = std::time::Instant::now();
     let args: Vec<String> = std::env::args().collect();
+
+    // Before anything opens a connection: `query` builds its own registry,
+    // because the TUI's survivable-failure handling and its no-config dev
+    // fallback are both wrong for a caller that is a program.
+    if let Some(parsed) = query::parse(&args) {
+        let code = match parsed {
+            Ok(a) => query::run(a).await,
+            Err(why) => {
+                eprintln!("{why}");
+                query::USAGE
+            }
+        };
+        std::process::exit(code);
+    }
+
     let profile = flag(&args, "--profile").or_else(|| flag(&args, "-p"));
     // A floor for this run, not a remembered preference: see the access design for
     // why the state file it replaces was not worth building. There is no
@@ -78,6 +98,9 @@ async fn main() -> Result<()> {
     }
     if std::env::args().any(|a| a == "--stream-check") {
         return checks::stream::stream_check().await;
+    }
+    if std::env::args().any(|a| a == "--query-check") {
+        return checks::query_cli::query_check().await;
     }
     if std::env::args().any(|a| a == "--index-check") {
         return checks::index::index_check().await;
@@ -266,7 +289,12 @@ async fn dump(db: &Db) -> Result<()> {
     if let Some(t) = tables.first() {
         let sql = format!("SELECT * FROM {target}.{t} LIMIT 5");
         println!("\n{sql}");
-        print_result(&db.query(&sql).await?);
+        // the same renderer `adit query` uses: two headless paths that can
+        // disagree about what a row looks like is one too many
+        println!(
+            "{}",
+            crate::query::render(&db.query(&sql).await?, crate::query::Format::Csv)
+        );
     }
 
     // Standing regression check: Decimal(38,18) must survive exactly. If
@@ -295,16 +323,4 @@ async fn dump(db: &Db) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn print_result(r: &QueryResult) {
-    let header: Vec<String> = r
-        .columns
-        .iter()
-        .map(|(n, t)| format!("{n} [{t}]"))
-        .collect();
-    println!("  {}", header.join(" | "));
-    for row in &r.rows {
-        println!("  {}", row.join(" | "));
-    }
 }

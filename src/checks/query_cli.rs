@@ -1,0 +1,217 @@
+//! `adit --query-check`: the headless subcommand against real servers.
+//!
+//! The claim this verifies is the one the CLI exists to make: an agent may
+//! compose any statement it likes and the database will not change. That is
+//! not a promise the client keeps by inspecting SQL — it is the server
+//! refusing, which is why the refusal is asserted against a statement the
+//! same connection accepts when writes are allowed. Without that control,
+//! a check would pass just as well against a CLI whose every statement
+//! failed.
+//!
+//! Exit codes are checked too, because a caller that cannot tell a bad
+//! query from a bad tunnel will retry the wrong one.
+
+use super::{CH_URL, MY_URL, PG_URL, dev_config};
+use crate::query::{self, Args, Format, Source};
+use adit::config::{Backend, Config, Profile};
+use anyhow::{Result, ensure};
+
+/// A statement every engine rejects when the session is read-only, and
+/// accepts otherwise. Dropped again straight after, so a check leaves
+/// nothing behind.
+const MAKE: &str = "CREATE TABLE adit_cli_probe (i Int32) ENGINE = Memory";
+const MAKE_SQL: &str = "CREATE TABLE adit_cli_probe (i int)";
+const DROP: &str = "DROP TABLE adit_cli_probe";
+/// Run first, so a check interrupted halfway does not make the next run
+/// fail with "already exists" — which reads as the refusal being broken
+/// rather than the table being left behind. Found by a control run doing
+/// exactly that.
+const CLEAN: &str = "DROP TABLE IF EXISTS adit_cli_probe";
+
+struct Engine {
+    profile: &'static str,
+    make: &'static str,
+}
+
+const ENGINES: [Engine; 3] = [
+    Engine {
+        profile: "ch-dev",
+        make: MAKE,
+    },
+    Engine {
+        profile: "pg-dev",
+        make: MAKE_SQL,
+    },
+    Engine {
+        profile: "my-dev",
+        make: MAKE_SQL,
+    },
+];
+
+fn args(profile: &'static str, sql: &str, allow_writes: bool) -> Args {
+    Args {
+        profile: Some(profile.to_string()),
+        format: Format::Json,
+        sql: Source::Literal(sql.to_string()),
+        allow_writes,
+    }
+}
+
+pub async fn query_check() -> Result<()> {
+    println!("query-check");
+    let mut failures = 0;
+
+    match no_secret_escapes().await {
+        Ok(note) => println!("  {:<12} PASS ({note})", "secrets"),
+        Err(why) => {
+            println!("  {:<12} FAIL ({why:#})", "secrets");
+            failures += 1;
+        }
+    }
+
+    for e in &ENGINES {
+        match one(e).await {
+            Ok(note) => println!("  {:<12} PASS ({note})", e.profile),
+            Err(why) => {
+                println!("  {:<12} FAIL ({why:#})", e.profile);
+                failures += 1;
+            }
+        }
+    }
+
+    match codes().await {
+        Ok(note) => println!("  {:<12} PASS ({note})", "exit codes"),
+        Err(why) => {
+            println!("  {:<12} FAIL ({why:#})", "exit codes");
+            failures += 1;
+        }
+    }
+
+    ensure!(failures == 0, "{failures} check(s) failed");
+    println!("\n  query-check: PASS");
+    Ok(())
+}
+
+async fn one(e: &Engine) -> Result<String> {
+    let _ = query::execute(dev_config(), args(e.profile, CLEAN, true)).await;
+
+    // a read lands and carries its shape
+    let out = query::execute(dev_config(), args(e.profile, "SELECT 1", false)).await;
+    ensure!(out.code == query::OK, "a plain SELECT exited {}", out.code);
+    let v: serde_json::Value = serde_json::from_str(&out.data)?;
+    ensure!(v["row_count"] == 1, "row_count is {}", v["row_count"]);
+    ensure!(
+        v["caveats"].is_array(),
+        "the caveats field is missing, so a caller cannot tell a capped \
+         result from a complete one"
+    );
+
+    // the write is refused, by the server
+    let out = query::execute(dev_config(), args(e.profile, e.make, false)).await;
+    ensure!(
+        out.code == query::QUERY_FAILED,
+        "a CREATE TABLE under the default exited {}, not {}",
+        out.code,
+        query::QUERY_FAILED
+    );
+    ensure!(out.data.is_empty(), "a refused write still printed data");
+
+    // the control: the same statement, allowed. Without this the check
+    // passes against a CLI that cannot run anything at all.
+    let out = query::execute(dev_config(), args(e.profile, e.make, true)).await;
+    ensure!(
+        out.code == query::OK,
+        "--allow-writes could not create the probe table either (exit {}), \
+         so the refusal above proves nothing",
+        out.code
+    );
+    let out = query::execute(dev_config(), args(e.profile, DROP, true)).await;
+    ensure!(
+        out.code == query::OK,
+        "could not drop the probe table (exit {})",
+        out.code
+    );
+
+    Ok("read ok · write refused · allowed write accepted · cleaned up".into())
+}
+
+/// A url may legitimately carry an inline password for a local stack, so
+/// the one place it could escape is a connect error quoting the url back.
+///
+/// Captured rather than eyeballed: "I did not see it in the output" is how
+/// a leak ships.
+async fn no_secret_escapes() -> Result<String> {
+    const SECRET: &str = "hunter2correcthorse";
+    let mut cfg = Config::default();
+    cfg.profiles.insert(
+        "leaky".into(),
+        Profile {
+            backend: Backend::Postgres,
+            // port 1, so this fails to connect and the error quotes the url
+            url: format!("postgres://adit:{SECRET}@127.0.0.1:1/adit_dev"),
+            user: "adit".into(),
+            ..Profile::default()
+        },
+    );
+
+    let out = query::execute(cfg, args("leaky", "SELECT 1", false)).await;
+    let said = out.notes.join("\n");
+    ensure!(
+        !said.contains(SECRET),
+        "the password reached a diagnostic:\n{said}"
+    );
+    ensure!(
+        said.contains("127.0.0.1"),
+        "nothing was reported at all, so this proves nothing:\n{said}"
+    );
+    Ok("an inline url password does not reach an error".into())
+}
+
+/// A caller that cannot tell a bad query from a bad tunnel will retry the
+/// wrong one.
+async fn codes() -> Result<String> {
+    let out = query::execute(dev_config(), args("ch-dev", "SELECT nonsense(", false)).await;
+    ensure!(
+        out.code == query::QUERY_FAILED,
+        "a broken statement exited {}",
+        out.code
+    );
+
+    // a port nothing is listening on, so this is a connect failure rather
+    // than a query one
+    let mut cfg = Config::default();
+    cfg.profiles.insert(
+        "nowhere".into(),
+        Profile {
+            backend: Backend::Postgres,
+            url: "postgres://127.0.0.1:1/adit_dev".into(),
+            user: "adit".into(),
+            password_command: Some("printf adit".into()),
+            ..Profile::default()
+        },
+    );
+    let out = query::execute(cfg, args("nowhere", "SELECT 1", false)).await;
+    ensure!(
+        out.code == query::CANNOT_CONNECT,
+        "a dead port exited {}, not {}",
+        out.code,
+        query::CANNOT_CONNECT
+    );
+
+    // and a profile that is not there is the caller's mistake, not the
+    // network's
+    let out = query::execute(dev_config(), args("no-such-profile", "SELECT 1", false)).await;
+    ensure!(
+        out.code == query::USAGE,
+        "an unknown profile exited {}",
+        out.code
+    );
+
+    let _ = (CH_URL, PG_URL, MY_URL);
+    Ok(format!(
+        "query={} connect={} usage={}",
+        query::QUERY_FAILED,
+        query::CANNOT_CONNECT,
+        query::USAGE
+    ))
+}

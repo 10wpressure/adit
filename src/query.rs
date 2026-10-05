@@ -1,0 +1,469 @@
+//! `adit query`: one statement, no terminal.
+//!
+//! ## Why this exists at all
+//!
+//! adit's one real differentiator is worth most when a *machine* is
+//! writing the SQL. Read-only here is not a flag the client respects: the
+//! server is asked to refuse writes and then asked whether it agreed, and
+//! the connection fails to open if it did not. For an agent that means
+//! something a prompt cannot — it may compose any statement it likes and
+//! the database will not change.
+//!
+//! ## What it is not
+//!
+//! One subcommand. Not a shell, not a REPL, not a daemon. No retry: a
+//! failed statement is the caller's to decide about. No credential on the
+//! command line, where it would land in the shell history and the process
+//! table — the config's three spellings already cover that and this
+//! inherits them unchanged.
+//!
+//! ## stdout is data
+//!
+//! Everything else goes to stderr, so a caller can pipe stdout into a
+//! parser with nothing else in it. Cell values are **strings**, in JSON as
+//! everywhere else: adit's whole point is that a `Decimal(38, 18)` or a
+//! `UInt64` survives exactly, and JSON numbers are doubles.
+
+use adit::config::Config;
+use adit::conn::Registry;
+use adit::db::QueryResult;
+
+/// 0 is success. The rest are split so a caller can tell a bad query from
+/// a bad tunnel without parsing a message.
+pub const OK: i32 = 0;
+pub const QUERY_FAILED: i32 = 1;
+pub const CANNOT_CONNECT: i32 = 2;
+pub const USAGE: i32 = 3;
+
+pub const HELP: &str = "\
+adit query — run one statement and print the result
+
+    adit query [-p PROFILE] [-f json|csv] [--allow-writes] SQL
+    adit query [-p PROFILE] [-f json|csv] --file PATH
+    adit query ... --file -            read the statement from stdin
+
+Read-only unless --allow-writes is given, whatever the profile says.
+
+Exit codes: 0 ok · 1 the query failed · 2 could not connect · 3 usage";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Json,
+    Csv,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Args {
+    pub profile: Option<String>,
+    pub format: Format,
+    pub sql: Source,
+    /// Deliberately long. A machine-facing interface that can write by
+    /// accident is one that will, and `-w` next to `-p` on a line somebody
+    /// copied from a wiki is exactly how.
+    pub allow_writes: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    Literal(String),
+    File(std::path::PathBuf),
+    /// `--file -`, which is explicit: reading stdin when nobody asked
+    /// would hang on a terminal.
+    Stdin,
+}
+
+/// Parse `adit query ...`. `None` when this is not that command.
+///
+/// `args` includes the program name, as `std::env::args` gives it.
+pub fn parse(args: &[String]) -> Option<Result<Args, String>> {
+    if args.get(1).map(String::as_str) != Some("query") {
+        return None;
+    }
+    Some(parse_rest(&args[2..]))
+}
+
+fn parse_rest(rest: &[String]) -> Result<Args, String> {
+    let mut profile = None;
+    let mut format = Format::Json;
+    let mut file = None;
+    let mut literal: Option<String> = None;
+    let mut allow_writes = false;
+    let mut stdin = false;
+
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-p" | "--profile" => {
+                profile = Some(it.next().ok_or("--profile needs a name")?.clone());
+            }
+            "-f" | "--format" => {
+                let f = it.next().ok_or("--format needs json or csv")?;
+                format = match f.as_str() {
+                    "json" => Format::Json,
+                    "csv" => Format::Csv,
+                    other => return Err(format!("unknown format {other:?}; json or csv")),
+                };
+            }
+            "--file" => {
+                let p = it.next().ok_or("--file needs a path, or - for stdin")?;
+                if p == "-" {
+                    stdin = true;
+                } else {
+                    file = Some(std::path::PathBuf::from(p));
+                }
+            }
+            "--allow-writes" => allow_writes = true,
+            "-h" | "--help" => return Err(HELP.to_string()),
+            // a credential on the command line lands in the shell history
+            // and the process table, so refusing is friendlier than
+            // ignoring: the caller learns where it should have gone
+            "--password" | "--pass" => {
+                return Err(
+                    "adit never takes a password on the command line — it would be in your \
+                     shell history and the process table. Use password_command or \
+                     password_env in the profile."
+                        .into(),
+                );
+            }
+            other if other.starts_with('-') && other.len() > 1 => {
+                return Err(format!("unknown option {other:?}\n\n{HELP}"));
+            }
+            other => {
+                if literal.is_some() {
+                    return Err("give one statement, not several".into());
+                }
+                literal = Some(other.to_string());
+            }
+        }
+    }
+
+    let sql = match (literal, file, stdin) {
+        (Some(_), Some(_), _) | (Some(_), _, true) | (_, Some(_), true) => {
+            return Err("give the statement, or --file, not both".into());
+        }
+        (Some(s), None, false) => Source::Literal(s),
+        (None, Some(p), false) => Source::File(p),
+        (None, None, true) => Source::Stdin,
+        (None, None, false) => return Err(format!("no statement given\n\n{HELP}")),
+    };
+
+    Ok(Args {
+        profile,
+        format,
+        sql,
+        allow_writes,
+    })
+}
+
+impl Source {
+    pub fn read(&self) -> Result<String, String> {
+        match self {
+            Source::Literal(s) => Ok(s.clone()),
+            Source::File(p) => {
+                std::fs::read_to_string(p).map_err(|e| format!("reading {}: {e}", p.display()))
+            }
+            Source::Stdin => {
+                use std::io::Read;
+                let mut s = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut s)
+                    .map_err(|e| format!("reading stdin: {e}"))?;
+                Ok(s)
+            }
+        }
+    }
+}
+
+/// The one place a result becomes text, shared with `--dump` so two
+/// headless paths cannot disagree about what a row looks like.
+pub fn render(r: &QueryResult, format: Format) -> String {
+    match format {
+        Format::Csv => adit::ui::csv::encode(r),
+        Format::Json => {
+            let columns: Vec<serde_json::Value> = r
+                .columns
+                .iter()
+                .map(|(name, kind)| serde_json::json!({"name": name, "type": kind}))
+                .collect();
+            let caveats = adit::ui::csv::caveats(r);
+            let body = serde_json::json!({
+                "columns": columns,
+                // strings, always: a Decimal(38, 18) does not survive a
+                // JSON number, and an agent reasoning over a rounded
+                // figure is the failure this whole project exists to avoid
+                "rows": r.rows,
+                "row_count": r.rows.len(),
+                "truncated": r.truncated,
+                "cancelled": r.cancelled,
+                "cancel_error": r.cancel_error,
+                // present even when empty, so a caller can check one field
+                // rather than knowing which flags imply which warning
+                "caveats": caveats,
+            });
+            serde_json::to_string_pretty(&body).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+        }
+    }
+}
+
+/// What a run produced. The split is structural rather than a convention
+/// the body has to remember: `data` is the only thing that reaches stdout,
+/// so a caller can pipe it into a parser with nothing else in it.
+pub struct Outcome {
+    pub code: i32,
+    pub data: String,
+    /// diagnostics, caveats and failures — stderr
+    pub notes: Vec<String>,
+}
+
+impl Outcome {
+    fn failed(code: i32, note: String) -> Self {
+        Self {
+            code,
+            data: String::new(),
+            notes: vec![note],
+        }
+    }
+}
+
+/// Run it against the user's config. Returns the exit code; everything
+/// that is not data has already gone to stderr.
+pub async fn run(args: Args) -> i32 {
+    let path = Config::path();
+    // No dev fallback here, unlike the TUI: an agent pointed at a machine
+    // with no config must not quietly end up connected to whatever happens
+    // to be on loopback.
+    let cfg = match Config::load(&path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("adit: {e:#}");
+            return CANNOT_CONNECT;
+        }
+    };
+    let out = execute(cfg, args).await;
+    for n in &out.notes {
+        eprintln!("adit: {n}");
+    }
+    if !out.data.is_empty() {
+        println!("{}", out.data);
+    }
+    out.code
+}
+
+/// The same run against a config the caller supplies, returning what would
+/// have gone to stdout.
+///
+/// Split out so `--query-check` can drive the real path against the dev
+/// stack without reading anybody's config — a check that reaches a real
+/// database is a check nobody can run safely.
+pub async fn execute(cfg: Config, args: Args) -> Outcome {
+    let sql = match args.sql.read() {
+        Ok(s) => s,
+        Err(e) => return Outcome::failed(USAGE, e),
+    };
+    if sql.trim().is_empty() {
+        return Outcome::failed(USAGE, "the statement is empty".into());
+    }
+
+    let name = match cfg.select(args.profile.as_deref()) {
+        Ok((n, _)) => n.to_string(),
+        Err(e) => return Outcome::failed(USAGE, format!("{e:#}")),
+    };
+
+    let mut reg = Registry::new(cfg);
+    if !args.allow_writes {
+        reg = reg.read_only();
+    }
+    let db = match reg.acquire(&name).await {
+        Ok(db) => db,
+        Err(e) => return Outcome::failed(CANNOT_CONNECT, format!("{e:#}")),
+    };
+
+    let out = db.query(&sql).await;
+    db.close().await;
+    match out {
+        Ok(r) => Outcome {
+            code: OK,
+            data: render(&r, args.format),
+            // CSV has nowhere to put a caveat, so it is reported beside the
+            // data rather than inside it — JSON carries it as a field
+            notes: match args.format {
+                Format::Csv => adit::ui::csv::caveats(&r)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                Format::Json => Vec::new(),
+            },
+        },
+        Err(e) => Outcome::failed(QUERY_FAILED, format!("{e:#}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(rest: &[&str]) -> Vec<String> {
+        std::iter::once("adit".to_string())
+            .chain(std::iter::once("query".to_string()))
+            .chain(rest.iter().map(|s| (*s).to_string()))
+            .collect()
+    }
+
+    fn ok(rest: &[&str]) -> Args {
+        match parse(&argv(rest)) {
+            Some(Ok(a)) => a,
+            Some(Err(e)) => panic!("it should parse: {e}"),
+            None => panic!("`query` was not recognised"),
+        }
+    }
+
+    fn err(rest: &[&str]) -> String {
+        match parse(&argv(rest)) {
+            Some(Err(e)) => e,
+            Some(Ok(_)) => panic!("it should have refused"),
+            None => panic!("`query` was not recognised"),
+        }
+    }
+
+    #[test]
+    fn anything_that_is_not_query_is_left_alone() {
+        assert!(parse(&["adit".into()]).is_none());
+        assert!(parse(&["adit".into(), "--dump".into()]).is_none());
+    }
+
+    #[test]
+    fn the_statement_profile_and_format_are_read() {
+        let a = ok(&["-p", "pg-dev", "-f", "csv", "SELECT 1"]);
+        assert_eq!(a.profile.as_deref(), Some("pg-dev"));
+        assert_eq!(a.format, Format::Csv);
+        assert_eq!(a.sql, Source::Literal("SELECT 1".into()));
+        assert!(!a.allow_writes);
+    }
+
+    /// JSON by default: the caller most likely to use this is a program.
+    #[test]
+    fn the_default_format_is_json_and_the_default_is_read_only() {
+        let a = ok(&["SELECT 1"]);
+        assert_eq!(a.format, Format::Json);
+        assert!(!a.allow_writes, "writes must never be the default");
+    }
+
+    #[test]
+    fn writes_need_the_long_flag() {
+        assert!(ok(&["--allow-writes", "DELETE FROM t"]).allow_writes);
+        // and nothing short enough to be a typo turns them on
+        assert!(err(&["-w", "DELETE FROM t"]).contains("unknown option"));
+    }
+
+    /// A password on the command line is in the shell history and the
+    /// process table. Refusing teaches where it should have gone; ignoring
+    /// would leave the caller thinking it worked.
+    #[test]
+    fn a_password_argument_is_refused_with_the_reason() {
+        let why = err(&["--password", "hunter2", "SELECT 1"]);
+        assert!(why.contains("shell history"), "{why}");
+        assert!(why.contains("password_command"), "{why}");
+        assert!(!why.contains("hunter2"), "the refusal echoed the password");
+    }
+
+    #[test]
+    fn a_statement_can_come_from_a_file_or_stdin() {
+        assert_eq!(ok(&["--file", "q.sql"]).sql, Source::File("q.sql".into()));
+        assert_eq!(ok(&["--file", "-"]).sql, Source::Stdin);
+    }
+
+    /// Reading stdin when nobody asked would hang on a terminal, so `-` is
+    /// the only way in.
+    #[test]
+    fn giving_nothing_is_a_usage_error_rather_than_a_wait() {
+        assert!(err(&[]).contains("no statement given"));
+    }
+
+    #[test]
+    fn a_statement_and_a_file_together_are_refused() {
+        assert!(err(&["--file", "q.sql", "SELECT 1"]).contains("not both"));
+        assert!(err(&["--file", "-", "SELECT 1"]).contains("not both"));
+        assert!(err(&["SELECT 1", "SELECT 2"]).contains("one statement"));
+    }
+
+    #[test]
+    fn an_unknown_format_names_the_ones_there_are() {
+        let why = err(&["-f", "yaml", "SELECT 1"]);
+        assert!(why.contains("json or csv"), "{why}");
+    }
+
+    fn result() -> QueryResult {
+        QueryResult {
+            columns: vec![
+                ("id".into(), "UInt32".into()),
+                ("money".into(), "Decimal(38, 18)".into()),
+            ],
+            rows: vec![vec!["1".into(), "123456789.123456789012345678".into()]],
+            ..Default::default()
+        }
+    }
+
+    /// The claim the project is built on, at the one place it would be
+    /// easiest to lose: a JSON number is a double, and this value is not
+    /// representable as one.
+    #[test]
+    fn json_keeps_a_decimal_exactly_by_keeping_it_a_string() {
+        let out = render(&result(), Format::Json);
+        assert!(
+            out.contains("\"123456789.123456789012345678\""),
+            "the decimal was not quoted:\n{out}"
+        );
+        let back: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+        assert_eq!(
+            back["rows"][0][1].as_str(),
+            Some("123456789.123456789012345678")
+        );
+    }
+
+    /// An agent handed a truncated result silently is the same lie as a
+    /// human handed one, and worse: it will reason over it confidently.
+    #[test]
+    fn a_capped_result_says_so_in_the_output() {
+        let mut r = result();
+        r.truncated = true;
+        let out = render(&r, Format::Json);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+        assert_eq!(v["truncated"], serde_json::Value::Bool(true));
+        let caveats = v["caveats"].as_array().expect("an array");
+        assert!(
+            caveats
+                .iter()
+                .any(|c| c.as_str().unwrap_or("").contains("row cap")),
+            "{out}"
+        );
+    }
+
+    /// Present even when empty, so a caller checks one field rather than
+    /// knowing which flags imply which warning.
+    #[test]
+    fn the_caveats_field_is_always_there() {
+        let v: serde_json::Value =
+            serde_json::from_str(&render(&result(), Format::Json)).expect("valid json");
+        assert_eq!(v["caveats"].as_array().map(Vec::len), Some(0));
+        assert_eq!(v["row_count"], serde_json::json!(1));
+        assert_eq!(v["cancelled"], serde_json::Value::Bool(false));
+    }
+
+    #[test]
+    fn csv_is_the_same_encoder_the_export_key_uses() {
+        assert_eq!(
+            render(&result(), Format::Csv),
+            adit::ui::csv::encode(&result())
+        );
+    }
+
+    #[test]
+    fn a_cancelled_result_carries_the_reason_it_could_not_be_confirmed() {
+        let mut r = result();
+        r.cancelled = true;
+        r.cancel_error = Some("no privilege to KILL".into());
+        let v: serde_json::Value =
+            serde_json::from_str(&render(&r, Format::Json)).expect("valid json");
+        assert_eq!(v["cancel_error"], serde_json::json!("no privilege to KILL"));
+    }
+}
