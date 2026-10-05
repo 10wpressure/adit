@@ -18,7 +18,12 @@ async fn main() -> Result<()> {
     let started = std::time::Instant::now();
     let args: Vec<String> = std::env::args().collect();
     let profile = flag(&args, "--profile").or_else(|| flag(&args, "-p"));
-    let (reg, active, opened, settings) = open(profile.as_deref()).await?;
+    // A floor for this run, not a remembered preference: see the access design for
+    // why the state file it replaces was not worth building. There is no
+    // `--read-write` to match it on purpose — loosening stays a deliberate
+    // keystroke on the connection itself.
+    let read_only = args.iter().any(|a| a == "--read-only");
+    let (reg, active, opened, settings) = open(profile.as_deref(), read_only).await?;
     let (db, opening_failed) = match opened {
         Ok(db) => (Some(db), None),
         // not fatal: the tunnel may be down or a password command may have
@@ -101,7 +106,13 @@ type Opened = (Registry, String, Result<Arc<Db>>, Settings);
 /// The registry of profiles, plus an attempt at the first connection. The
 /// attempt's failure comes back rather than propagating: only a broken
 /// *config* should stop adit starting at all.
-async fn open(profile: Option<&str>) -> Result<Opened> {
+async fn open(profile: Option<&str>, read_only: bool) -> Result<Opened> {
+    // applied at every construction below, not just the happy one: a
+    // config that fails to load must not quietly drop the floor
+    let registry = |c: Config| {
+        let r = Registry::new(c);
+        if read_only { r.read_only() } else { r }
+    };
     let path = Config::path();
     if !path.exists() {
         if profile.is_some() {
@@ -119,16 +130,21 @@ async fn open(profile: Option<&str>) -> Result<Opened> {
                     password: PASS,
                     database: "",
                 },
-                Access::ReadWrite,
+                // the fallback opens writable, which `--read-only` has to
+                // reach as well — it is the one connection on this path
+                if read_only {
+                    Access::ReadOnly
+                } else {
+                    Access::ReadWrite
+                },
             )
             .await?,
         );
-        return Ok((
-            Registry::with_connection("dev", db.clone()),
-            "dev".to_string(),
-            Ok(db),
-            Settings::default(),
-        ));
+        let mut reg = Registry::with_connection("dev", db.clone());
+        if read_only {
+            reg = reg.read_only();
+        }
+        return Ok((reg, "dev".to_string(), Ok(db), Settings::default()));
     }
 
     // A file adit cannot read must not stop adit starting. The error is
@@ -140,10 +156,13 @@ async fn open(profile: Option<&str>) -> Result<Opened> {
         Ok(cfg) => cfg,
         Err(e) => {
             return Ok((
-                Registry::new(Config::default()),
+                registry(Config::default()),
                 String::new(),
                 Err(e),
-                Settings::default(),
+                Settings {
+                    read_only_lock: read_only,
+                    ..Settings::default()
+                },
             ));
         }
     };
@@ -155,10 +174,13 @@ async fn open(profile: Option<&str>) -> Result<Opened> {
         Ok(m) => m,
         Err(e) => {
             return Ok((
-                Registry::new(cfg),
+                registry(cfg),
                 String::new(),
                 Err(e),
-                Settings::default(),
+                Settings {
+                    read_only_lock: read_only,
+                    ..Settings::default()
+                },
             ));
         }
     };
@@ -166,20 +188,24 @@ async fn open(profile: Option<&str>) -> Result<Opened> {
         Ok((name, _)) => name.to_string(),
         Err(e) => {
             return Ok((
-                Registry::new(cfg),
+                registry(cfg),
                 String::new(),
                 Err(e),
-                Settings::default(),
+                Settings {
+                    read_only_lock: read_only,
+                    ..Settings::default()
+                },
             ));
         }
     };
     let settings = Settings {
         langmap,
+        read_only_lock: read_only,
         fold_others: cfg.tree.fold_others,
         focus_query: cfg.tree.focus_query,
         history_limit: cfg.history.limit,
     };
-    let mut reg = Registry::new(cfg);
+    let mut reg = registry(cfg);
     // the registry resolves the password and verifies a read-only guard, so a
     // profile that asked for read-only and did not get it fails here
     let db = reg.acquire(&name).await;
@@ -204,6 +230,10 @@ fn pick(from: &[String], preferred: &str) -> String {
 }
 
 async fn dump(db: &Db) -> Result<()> {
+    // first, because it is the thing a diagnostic is most often run to
+    // settle — and the only way to see from a shell that `--read-only`
+    // actually took effect
+    println!("access: {}", db.access().label());
     let dbs = db.databases().await?;
     println!("databases ({}):", dbs.len());
     for d in &dbs {

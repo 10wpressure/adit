@@ -80,7 +80,7 @@ they reach any program running inside them.
 | | |
 | --- | --- |
 | `␣ h j k l`, `␣ ←↓↑→`, `␣ ⇥` | move between panes |
-| `␣ r` | toggle read-only / read-write |
+| `␣ r` | toggle read-only / read-write (not under `--read-only`) |
 | `␣ c` | cancel the running query |
 | `␣ [`, `␣ ]` | older and newer in the query history |
 | `␣ f` | find a table on any open connection |
@@ -158,6 +158,13 @@ in, `/` resumes typing where you left off, and `esc` clears.
 
 There is no switch verb and no picker: navigating the tree is the
 interface, and connecting is what happens when you open a node.
+
+**`--read-only`** makes a whole run refuse writes, whatever the config
+says — profile, `default_access` and `␣r` all lose to it, and the bar
+says `ro locked` so the key refusing is not a mystery. There is
+deliberately no `--read-write` to match: loosening stays a deliberate
+keystroke on the connection in front of you, and a flag that grants
+writes is a flag that ends up in a shell alias.
 
 **Query** — modal vim editing via [edtui](https://github.com/preiter93/edtui),
 with SQL highlighted from the palette so it follows your terminal's colours.

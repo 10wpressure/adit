@@ -7,7 +7,7 @@
 
 use crate::config::{Backend, Config, DefaultAccess, Profile};
 use crate::db::{Access, Creds, Db};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -60,6 +60,9 @@ pub struct Registry {
     /// connection opened afterwards: choosing read-only and then opening
     /// another database should not quietly hand back a writable one.
     session_access: Option<Access>,
+    /// `--read-only` was given. A floor nothing in the session can lift:
+    /// not the profile, not `default_access`, not `␣r`.
+    locked_read_only: bool,
 }
 
 /// Name a connection: a profile, and on Postgres the database within
@@ -93,7 +96,27 @@ impl Registry {
             profiles: config.profiles,
             open: HashMap::new(),
             session_access: None,
+            locked_read_only: false,
         }
+    }
+
+    /// `--read-only`: refuse writes for this run whatever the config says.
+    ///
+    /// A *flag* rather than a remembered choice, which is the whole
+    /// argument of the access design: a persisted permission outlives the reason
+    /// for it, and the convenience it buys is already available by writing
+    /// `read_only = true` in the profile. This is explicit, it lasts
+    /// exactly one run, and there is deliberately no `--read-write` to
+    /// match it — loosening stays a deliberate keystroke on the connection
+    /// itself.
+    #[must_use]
+    pub fn read_only(mut self) -> Self {
+        self.locked_read_only = true;
+        self
+    }
+
+    pub fn is_locked_read_only(&self) -> bool {
+        self.locked_read_only
     }
 
     /// For the single-profile dev fallback, where there is no config at all.
@@ -111,6 +134,7 @@ impl Registry {
             open,
             default_access: DefaultAccess::default(),
             session_access: None,
+            locked_read_only: false,
         }
     }
 
@@ -150,11 +174,14 @@ impl Registry {
     }
 
     /// Access for a profile about to be opened, strictest-wins where it
-    /// matters: an explicit session choice beats the profile, which beats
-    /// `default_access`. The one thing a session choice may not do is make a
+    /// matters: `--read-only` beats everything, then an explicit session
+    /// choice, then the profile, then `default_access`. The one thing a session choice may not do is make a
     /// profile marked `production` writable behind the user's back — that
     /// still takes a deliberate `^R` on the connection itself.
     pub fn access_for(&self, name: &str) -> Access {
+        if self.locked_read_only {
+            return Access::ReadOnly;
+        }
         let configured = self
             .profiles
             .get(name)
@@ -232,6 +259,10 @@ impl Registry {
     /// means the read-only guard is established and confirmed by the same
     /// constructor as always. Switching to read-only really is read-only.
     pub async fn reopen_with(&mut self, name: &str, access: Access) -> Result<Arc<Db>> {
+        ensure!(
+            !(self.locked_read_only && access == Access::ReadWrite),
+            "this run was started with --read-only"
+        );
         let profile = self
             .profiles
             .get(name)
@@ -343,6 +374,56 @@ async fn open(name: &str, profile: &Profile, access: Access) -> Result<Db> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--read-only` is a floor, not a preference: nothing in the session
+    /// may lift it. The three things that otherwise decide access are a
+    /// profile saying `read_only = false`, `default_access = "read-write"`,
+    /// and an explicit session choice — so all three are tried against it.
+    #[test]
+    fn the_read_only_flag_beats_everything_that_would_loosen_it() {
+        let mut cfg = Config {
+            default_access: DefaultAccess::ReadWrite,
+            ..Config::default()
+        };
+        cfg.profiles
+            .insert("writable".into(), profile("http://h", None));
+        // the profile itself asks for writes
+        cfg.profiles.get_mut("writable").unwrap().read_only = Some(false);
+
+        // the control: without the flag, this opens writable
+        let loose = Registry::new(cfg.clone());
+        assert_eq!(loose.access_for("writable"), Access::ReadWrite);
+
+        let mut locked = Registry::new(cfg).read_only();
+        assert_eq!(locked.access_for("writable"), Access::ReadOnly);
+
+        // and an explicit session choice cannot lift it either
+        locked.session_access = Some(Access::ReadWrite);
+        assert_eq!(
+            locked.access_for("writable"),
+            Access::ReadOnly,
+            "a session choice lifted the floor"
+        );
+        assert!(locked.is_locked_read_only());
+    }
+
+    /// Defence in depth: the UI refuses first, but the one path that
+    /// actually opens a writable connection refuses too, so a caller that
+    /// skipped the check cannot get one.
+    #[tokio::test]
+    async fn reopening_writable_is_refused_under_the_flag() {
+        let mut cfg = Config::default();
+        cfg.profiles.insert("p".into(), profile("http://h", None));
+        let mut reg = Registry::new(cfg).read_only();
+
+        let why = reg
+            .reopen_with("p", Access::ReadWrite)
+            .await
+            .err()
+            .expect("it should refuse")
+            .to_string();
+        assert!(why.contains("--read-only"), "{why}");
+    }
 
     fn profile(url: &str, production: Option<bool>) -> Profile {
         Profile {

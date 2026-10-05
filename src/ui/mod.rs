@@ -184,6 +184,10 @@ struct App {
     fold_others: bool,
     /// go to the query pane when a table is opened
     focus_query: bool,
+    /// `--read-only`: a floor for this run that `␣r` cannot lift. Carried
+    /// on `App` because the registry is behind an async lock and this
+    /// never changes after startup.
+    read_only_lock: bool,
     /// the overlay, while it is up
     picker: Option<picker::Picker>,
     /// the add-or-edit-a-profile form, while it is up
@@ -634,6 +638,8 @@ pub enum TabAction {
 
 pub struct Settings {
     pub langmap: langmap::LangMap,
+    /// `--read-only` was given, so `␣r` has nothing to offer
+    pub read_only_lock: bool,
     pub fold_others: bool,
     pub focus_query: bool,
     pub history_limit: usize,
@@ -643,6 +649,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             langmap: langmap::LangMap::default(),
+            read_only_lock: false,
             fold_others: false,
             focus_query: true,
             history_limit: 100,
@@ -849,6 +856,7 @@ fn build_app(
 ) -> App {
     let Settings {
         langmap,
+        read_only_lock,
         fold_others,
         focus_query,
         history_limit,
@@ -870,6 +878,7 @@ fn build_app(
         access: db.as_ref().map_or(Access::ReadOnly, |d| d.access()),
         theme: theme::Palette::default(),
         langmap,
+        read_only_lock,
         fold_others,
         focus_query,
         picker: None,
@@ -1693,6 +1702,10 @@ fn request_access(
     access: Access,
 ) {
     app.confirm = None;
+    if app.read_only_lock && access == Access::ReadWrite {
+        app.status = "this run was started with --read-only".into();
+        return;
+    }
     if access == app.access {
         app.status = format!("already {}", verbose(access));
         return;

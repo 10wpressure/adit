@@ -657,3 +657,37 @@ fn folding_works_for_an_already_cached_database() {
         cat.nodes
     );
 }
+
+/// `␣r` under `--read-only` has nothing to offer, and saying nothing would
+/// read as a broken key.
+#[tokio::test]
+async fn space_r_refuses_to_loosen_a_locked_run() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.read_only_lock = true;
+    a.access = crate::db::Access::ReadOnly;
+
+    press(&mut a, " r");
+    assert!(
+        a.status.contains("--read-only"),
+        "it said nothing useful: {:?}",
+        a.status
+    );
+    assert!(a.confirm.is_none(), "it should not even ask");
+    assert_eq!(a.access, crate::db::Access::ReadOnly);
+}
+
+/// And the bar says so, because `ro` on its own looks like a choice you
+/// could change.
+#[test]
+fn the_bar_says_when_the_run_is_locked() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.access = crate::db::Access::ReadOnly;
+    assert!(!render(&mut a, 120, 20).contains("locked"));
+
+    a.read_only_lock = true;
+    assert!(
+        render(&mut a, 120, 20).contains("ro locked"),
+        "{}",
+        render(&mut a, 120, 20)
+    );
+}

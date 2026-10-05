@@ -944,8 +944,14 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         if app.busy { " ⟳ " } else { " • " },
         app.theme.activity(app.busy),
     );
+    // the lock is worth a word: `ro` alone looks like a choice you could
+    // change, and `␣r` refusing without explanation reads as a broken key
     let access = Span::styled(
-        format!("{} ", app.access.label()),
+        if app.read_only_lock {
+            format!("{} locked ", app.access.label())
+        } else {
+            format!("{} ", app.access.label())
+        },
         app.theme.access(app.access),
     );
     let mut spans = vec![left, Span::from(format!("{} ", app.active)).bold()];
