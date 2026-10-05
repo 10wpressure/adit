@@ -42,6 +42,8 @@ pub enum Cmd {
     HistoryForward,
     /// the last status line, for pasting into a bug report
     CopyMessage,
+    /// the picker, over every table on every open connection
+    Find,
     /// a new query buffer on this connection
     NewTab,
     CloseTab,
@@ -64,6 +66,7 @@ pub const KEYS: &[(char, Cmd, &str)] = &[
     // nobody can see, is the worst available outcome.
     ('[', Cmd::HistoryBack, "older"),
     (']', Cmd::HistoryForward, "newer"),
+    ('f', Cmd::Find, "find"),
     ('t', Cmd::NewTab, "new tab"),
     ('w', Cmd::CloseTab, "close tab"),
     ('y', Cmd::CopyMessage, "message"),
@@ -95,23 +98,45 @@ pub fn lookup(c: char) -> Option<Cmd> {
 /// group means a second row, not shorter words.
 const MENU: &[(&str, &str)] = &[
     ("hjkl⇥", "pane"),
+    ("f", "find"),
+    ("tw1-9", "tab"),
+    ("[]", "past"),
     ("p", "conf"),
     ("r", "ro/rw"),
     ("c", "stop"),
-    ("[]", "past"),
-    ("tw1-9", "tab"),
     ("y", "msg"),
     ("q", "quit"),
 ];
 
+/// How many groups go on the first row. The bar is two rows as of `␣f`:
+/// nine groups do not fit in seventy columns and the honest fix was the
+/// second row rather than shorter words nobody can read.
+///
+/// The split is by meaning, not by width — moving and finding above,
+/// changing the session and leaving below — so the row a key is on is
+/// something you can learn rather than an artefact of arithmetic.
+const FIRST_ROW: usize = 4;
+
 /// What the hint bar shows while the leader is pending. Zellij's model:
 /// press, read the bar, press the letter — a visible state rather than a
 /// race against a timeout.
+///
+/// Two rows. One would mean abbreviating the labels past the point of
+/// being readable, which defeats the only documentation adit has.
+pub fn menu_rows() -> [String; 2] {
+    let row = |g: &[(&str, &str)]| {
+        g.iter()
+            .map(|(k, what)| format!("{k} {what}"))
+            .collect::<Vec<_>>()
+            .join("  ")
+    };
+    [row(&MENU[..FIRST_ROW]), row(&MENU[FIRST_ROW..])]
+}
+
+/// Both rows as one string, for the tests and anything that only wants to
+/// know what is bound.
 pub fn menu() -> String {
-    MENU.iter()
-        .map(|(k, what)| format!("{k} {what}"))
-        .collect::<Vec<_>>()
-        .join("  ")
+    menu_rows().join("  ")
 }
 
 /// The other access level, for `<space>r`.
@@ -157,16 +182,27 @@ mod tests {
     }
 
     /// The bar is the only documentation, so it must not be cut off on an
-    /// 80-column terminal. `draw_status` spends 2 columns on the border and
-    /// 7 on the ` space ` badge plus a gap, leaving 70.
+    /// 80-column terminal. The popup spends 2 columns on its border and 2
+    /// on padding, leaving 76 per row.
     ///
     /// Counted in characters, not bytes: `⇥` is three bytes and one cell,
     /// and the byte count this check used before overstated the width of
     /// every glyph in it.
     #[test]
     fn the_menu_fits_a_narrow_terminal() {
-        let width = menu().chars().count();
-        assert!(width <= 70, "{width} columns, 70 available: {}", menu());
+        for r in menu_rows() {
+            let width = r.chars().count();
+            assert!(width <= 76, "{width} columns, 76 available: {r}");
+        }
+    }
+
+    /// Both rows have to carry something, or the split is a bug that looks
+    /// like a layout choice.
+    #[test]
+    fn both_rows_are_used() {
+        let [top, bottom] = menu_rows();
+        assert!(!top.is_empty() && !bottom.is_empty());
+        assert!(FIRST_ROW < MENU.len(), "everything is on one row");
     }
 
     /// The numbers the menu advertises are the ones `tabs` will accept.

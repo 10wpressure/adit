@@ -14,7 +14,9 @@ use ratatui::{
     layout::{Constraint, Direction, Flex, Layout, Rect},
     style::{Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Clear, List, ListItem, Paragraph, Row, Table, TableState},
+    widgets::{
+        Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState,
+    },
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -187,6 +189,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_results(f, app, right[1]);
     draw_status(f, app, right[2]);
     draw_menu(f, app, right[0]);
+    // the picker is modal, so it goes over everything and after everything
+    draw_picker(f, app, f.area());
+    draw_leader(f, app, f.area());
     // both panes draw server-supplied text, which may be wide; re-send
     // each only when it actually changed
     // The workspace's own epoch, not the active catalog's: a reply
@@ -531,6 +536,113 @@ fn draw_menu(f: &mut Frame, app: &mut App, editor: Rect) {
             .highlight_style(app.theme.selection(true)),
         area,
         &mut menu.state,
+    );
+}
+
+/// The picker: prompt, ranked list, and how much of the catalog it has.
+///
+/// Modal and centred rather than a pane, because it is a thing you are
+/// doing rather than a thing you are looking at, and because an overlay
+/// gets its own keymap — no argument about who owns `␣` or `q`.
+fn draw_picker(f: &mut Frame, app: &App, screen: Rect) {
+    let Some(p) = app.picker.as_ref() else {
+        return;
+    };
+    let area = centred(
+        screen,
+        screen.width.saturating_sub(8).min(100),
+        screen.height * 3 / 4,
+    );
+    f.render_widget(Clear, area);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(3)])
+        .split(area);
+
+    // what it is searching, so "nothing matches" can be told apart from
+    // "it has not finished looking"
+    let scope = match p.pending() {
+        0 => format!(" {} tables ", p.total()),
+        n => format!(" {} tables · indexing {n} more ", p.total(), n = n),
+    };
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::raw(format!("> {}", display(p.query()))),
+            Span::styled("▏", app.theme.hint()),
+        ]))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(app.theme.border(true))
+                .title(" find ")
+                .title_bottom(Span::styled(scope, app.theme.hint())),
+        ),
+        rows[0],
+    );
+
+    let window = rows[1].height.saturating_sub(2) as usize;
+    let first = p.at().saturating_sub(window.saturating_sub(1));
+    let items: Vec<ListItem> = p
+        .hits()
+        .iter()
+        .skip(first)
+        .take(window.max(1))
+        .map(|h| {
+            let c = p.candidate(h);
+            ListItem::new(Line::from(highlight(&c.label, &h.matched, 0, app.theme)))
+        })
+        .collect();
+
+    let title = if p.hits().is_empty() && p.pending() > 0 {
+        " looking… ".to_string()
+    } else {
+        format!(" {} of {} ", p.hits().len().min(p.at() + 1), p.hits().len())
+    };
+    f.render_stateful_widget(
+        List::new(items)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(app.theme.border(true))
+                    .title(title),
+            )
+            .highlight_style(app.theme.selection(true)),
+        rows[1],
+        &mut ListState::default().with_selected(p.at().checked_sub(first)),
+    );
+}
+
+/// The leader menu, as a popup above the status bar.
+///
+/// Two rows since `␣f`: nine groups do not fit in one, and abbreviating
+/// the labels further would defeat the only documentation adit has. A
+/// popup rather than a taller status bar, so the panes do not jump every
+/// time the leader is pressed.
+fn draw_leader(f: &mut Frame, app: &App, screen: Rect) {
+    if !app.leader {
+        return;
+    }
+    let [top, bottom] = crate::ui::leader::menu_rows();
+    // the menu is a handful of words; `the_menu_fits_a_narrow_terminal`
+    // pins it under 76 columns, so this cannot overflow a u16
+    let width = u16::try_from(top.chars().count().max(bottom.chars().count())).unwrap_or(u16::MAX);
+    let width = width.saturating_add(4);
+    let area = Rect {
+        x: screen.x,
+        y: screen.height.saturating_sub(7),
+        width: width.min(screen.width),
+        height: 4,
+    };
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(vec![Line::from(top), Line::from(bottom)]).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(app.theme.border(true))
+                .title(" space "),
+        ),
+        area,
     );
 }
 

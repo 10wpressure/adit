@@ -17,6 +17,7 @@ pub mod history;
 mod keys;
 pub mod langmap;
 mod leader;
+pub mod picker;
 mod restore;
 mod sql;
 pub mod tabs;
@@ -68,6 +69,8 @@ enum Work {
     Schemas(String, Vec<String>),
     /// columns of one table, fetched because completion asked
     Columns(String, String, Vec<String>),
+    /// every table on one connection, fetched because the picker asked
+    Index(Vec<(String, String, String)>),
     /// a query outcome, success or failure — the one thing that clears
     /// `running`, so a catalog reply arriving mid-query cannot silently
     /// discard the handle that would have cancelled it
@@ -131,6 +134,12 @@ struct App {
     fold_others: bool,
     /// go to the query pane when a table is opened
     focus_query: bool,
+    /// the overlay, while it is up
+    picker: Option<picker::Picker>,
+    /// every table per connection, fetched once. The tree's lazy fetch is
+    /// right for browsing and wrong for searching, so the picker keeps its
+    /// own and they do not share a cache.
+    index: HashMap<String, Vec<(String, String, String)>>,
     /// whole buffers you have had, which is not edtui's undo
     history: history::History,
     /// The active connection's query. The others are parked.
@@ -353,6 +362,46 @@ impl App {
         self.row_offset = 0;
     }
 
+    /// Open connections whose index has not arrived yet.
+    fn indexes_pending(&self) -> usize {
+        self.dbs
+            .keys()
+            .filter(|c| !self.index.contains_key(*c))
+            .count()
+    }
+
+    /// Open the picker over every table on every open connection, asking
+    /// the ones that have not been indexed yet.
+    fn open_picker(&mut self, tx: &mpsc::Sender<Msg>) {
+        let mut candidates = Vec::new();
+        let mut ask = Vec::new();
+        for name in self.dbs.keys().cloned().collect::<Vec<_>>() {
+            match self.index.get(&name) {
+                Some(tables) => candidates.extend(candidates_of(&name, tables)),
+                None => ask.push(name),
+            }
+        }
+        if !ask.is_empty() {
+            self.busy = true;
+        }
+        for name in &ask {
+            let db = self.dbs[name].clone();
+            let origin = self.origin(name);
+            spawn_index(&db, tx, origin);
+        }
+        self.picker = Some(picker::Picker::new(candidates, ask.len()));
+    }
+
+    fn picker_move(&mut self, up: bool) {
+        if let Some(p) = self.picker.as_mut() {
+            if up {
+                p.up();
+            } else {
+                p.down();
+            }
+        }
+    }
+
     /// Where the tabs are, for the pane title.
     fn tab_position(&self) -> (usize, usize) {
         self.tabs
@@ -450,6 +499,26 @@ impl Default for Settings {
     }
 }
 
+/// One connection's index arrived.
+fn index_arrived(app: &mut App, origin: &Origin, tables: Vec<(String, String, String)>) {
+    let fresh = candidates_of(&origin.profile, &tables);
+    app.index.insert(origin.profile.clone(), tables);
+    app.busy = app.running.is_some();
+    let pending = app.indexes_pending();
+    if let Some(p) = app.picker.as_mut() {
+        p.extend(fresh, pending);
+    }
+}
+
+fn candidates_of(connection: &str, tables: &[(String, String, String)]) -> Vec<picker::Candidate> {
+    tables
+        .iter()
+        .map(|(database, qualifier, name)| {
+            picker::Candidate::table(connection, database, qualifier, name)
+        })
+        .collect()
+}
+
 /// Everything the first frame needs, in one place.
 fn build_app(
     active: &str,
@@ -483,6 +552,8 @@ fn build_app(
         langmap,
         fold_others,
         focus_query,
+        picker: None,
+        index: HashMap::new(),
         history: history::History::with_limit(history_limit),
         editor: EditorState::new(Lines::from("SELECT 1")),
         tabs: HashMap::new(),
@@ -645,6 +716,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
         Work::Columns(database, table, names) => {
             columns_arrived(app, &origin, database, table, names);
         }
+        Work::Index(tables) => index_arrived(app, &origin, tables),
         Work::Tables(database, qualifier, names) => {
             app.busy = app.running.is_some();
             let narrate = origin.profile == app.active_profile();
@@ -846,6 +918,21 @@ fn spawn_databases(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, origin: Origin) {
         let work = match db.databases().await {
             Ok(v) => Work::Databases(v),
             Err(e) => Work::Status(format!("catalog failed: {e}")),
+        };
+        let _ = tx.send(Msg::Work(origin, work)).await;
+    });
+}
+
+/// Every table on one connection, for the picker.
+fn spawn_index(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, origin: Origin) {
+    let (db, tx) = (db.clone(), tx.clone());
+    tokio::spawn(async move {
+        let work = match db.all_tables().await {
+            Ok(v) => Work::Index(v),
+            // not a status line: one connection refusing the index is a
+            // fact about that connection, and the picker says so in place
+            // of its rows rather than over the whole application
+            Err(_) => Work::Index(Vec::new()),
         };
         let _ = tx.send(Msg::Work(origin, work)).await;
     });

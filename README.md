@@ -83,6 +83,7 @@ they reach any program running inside them.
 | `␣ r` | toggle read-only / read-write |
 | `␣ c` | cancel the running query |
 | `␣ [`, `␣ ]` | older and newer in the query history |
+| `␣ f` | find a table on any open connection |
 | `␣ t`, `␣ w`, `␣ 1`-`␣ 9` | new query tab, close it, go to one |
 | `␣ y` | copy the last message, for pasting into a bug report |
 | `␣ q`, `^C` | quit |
@@ -92,6 +93,16 @@ Everything global is on the leader. `^E` is the one exception, because
 the leader is normal-mode only — in insert mode space is a character you
 are typing — and running a query mid-sentence is the point of it. `^C`
 is the terminal's convention rather than ours.
+
+**Find** — `␣f` opens a picker over every table on every open connection,
+including databases and schemas you have never expanded: it asks each
+connection for its whole table list once, rather than searching the part
+of the tree you happened to open. Type to rank, `⏎` opens the table
+exactly as the tree does. The connection name is part of what you match,
+so `pg ord` narrows to one engine, and a space means "and".
+
+This is a different verb from `/`, not a better one. `/` narrows the tree
+you are standing in; `␣f` jumps you to a thing you named.
 
 **Tabs** — up to nine query buffers per connection, so a half-written
 join can wait while you go and look something up. The count sits in the

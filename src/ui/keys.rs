@@ -64,6 +64,11 @@ fn is_text(app: &App) -> bool {
     if app.confirm.is_some() || app.leader {
         return false;
     }
+    // the picker's prompt is a text field over the whole application, so
+    // it answers before the focused pane does
+    if app.picker.is_some() {
+        return true;
+    }
     match app.focus {
         Focus::Editor => matches!(app.editor.mode, EditorMode::Insert | EditorMode::Search),
         Focus::Catalog => app.workspace.filter.as_ref().is_some_and(|f| f.typing),
@@ -117,7 +122,11 @@ pub fn quits(app: &App, k: &KeyEvent) -> bool {
     let typing = app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal;
     let filtering =
         app.focus == Focus::Catalog && app.workspace.filter.as_ref().is_some_and(|f| f.typing);
-    app.confirm.is_none() && !typing && !filtering && k.code == KeyCode::Char('q')
+    app.confirm.is_none()
+        && app.picker.is_none()
+        && !typing
+        && !filtering
+        && k.code == KeyCode::Char('q')
 }
 
 pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
@@ -130,6 +139,13 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
             KeyCode::Char('n' | 'N') | KeyCode::Esc => answer(app, reg, tx, false),
             _ => {}
         }
+        return;
+    }
+    // and so does the picker, whose prompt is a text field: `q` is a
+    // letter you search for and `␣` is nucleo's "and", so neither can mean
+    // what it means elsewhere while this is up
+    if app.picker.is_some() {
+        picker_key(app, k, tx, ctrl);
         return;
     }
     // a pending leader owns the next key, and esc takes it back
@@ -319,6 +335,7 @@ fn run_leader(
         }
         Cmd::HistoryBack => step_history(app, true),
         Cmd::HistoryForward => step_history(app, false),
+        Cmd::Find => app.open_picker(tx),
         Cmd::NewTab => app.tab(crate::ui::TabAction::New),
         Cmd::CloseTab => app.tab(crate::ui::TabAction::Close),
         Cmd::GoTab(n) => app.tab(crate::ui::TabAction::Go(n)),
@@ -507,6 +524,102 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
     }
 }
 
+/// The picker overlay's own keymap.
+///
+/// Deliberately small and deliberately not the catalog's: `j`/`k` cannot
+/// move here because they are letters being typed, so the vertical keys
+/// are the arrows and the vim-adjacent `^N`/`^P` that every completion
+/// menu already uses.
+fn picker_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>, ctrl: bool) {
+    match k.code {
+        KeyCode::Esc => app.picker = None,
+        KeyCode::Down => app.picker_move(false),
+        KeyCode::Up => app.picker_move(true),
+        KeyCode::Char('n') if ctrl => app.picker_move(false),
+        KeyCode::Char('p') if ctrl => app.picker_move(true),
+        KeyCode::Backspace => {
+            if let Some(p) = app.picker.as_mut() {
+                p.pop();
+            }
+        }
+        KeyCode::Enter => {
+            let chosen = app.picker.as_ref().and_then(|p| p.selected()).cloned();
+            match chosen {
+                Some(c) => {
+                    app.picker = None;
+                    let crate::ui::picker::Target::Table {
+                        connection,
+                        database,
+                        qualifier,
+                        name,
+                    } = c.target;
+                    go_to_table(app, tx, &connection, &database, &qualifier, &name);
+                }
+                // closing on a miss would throw away the query that found
+                // nothing, which is the one you want to correct
+                None => app.status = "nothing matches".into(),
+            }
+        }
+        KeyCode::Char(c) if !ctrl => {
+            if let Some(p) = app.picker.as_mut() {
+                p.push(c);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Open a table: point the editor at the right connection, write the
+/// query and run it.
+///
+/// Shared by the tree and the picker rather than written twice. Two paths
+/// to the same act drift, and the one that drifts is the one used less.
+pub(crate) fn go_to_table(
+    app: &mut App,
+    tx: &mpsc::Sender<Msg>,
+    profile: &str,
+    database: &str,
+    qualifier: &str,
+    name: &str,
+) {
+    // The filter has done its job: hold it, so the tree stays narrowed but
+    // `␣` is the leader again rather than a character in the query. Only
+    // here, not on a schema or a connection — expanding those is still
+    // browsing, and browsing is when you want to carry on narrowing.
+    if let Some(f) = app.workspace.filter.as_mut() {
+        f.hold();
+    }
+    // and the pane that is about to change is the one to be in: this
+    // writes a query and runs it, and what you want next is almost always
+    // to edit it
+    if app.focus_query {
+        app.focus = Focus::Editor;
+    }
+    // Opening a table is a deliberate act, so this is one of the places
+    // `active` may move — and moving it carries the query buffer, which is
+    // why the cursor alone never does.
+    //
+    // Postgres cannot reach another database from this connection, so the
+    // table's own database decides which connection the editor runs
+    // against from here.
+    let primary = app.dbs.get(profile).cloned();
+    let bound = primary.as_ref().and_then(|d| d.connected_database());
+    let want = match bound {
+        Some(b) if b != database => crate::conn::conn_key(profile, Some(database)),
+        _ => profile.to_owned(),
+    };
+    let Some(db) = app.dbs.get(&want).cloned() else {
+        app.status = format!("{database} is not open yet — ⏎ it first");
+        return;
+    };
+    if want != app.active {
+        app.swap_buffer(profile);
+        app.active = want;
+    }
+    let quoted = db.quote(&[qualifier, name]);
+    open_table(app, tx, &quoted);
+}
+
 /// `⏎` on a database row.
 ///
 /// On an engine with schemas the children are schemas, and only the
@@ -657,47 +770,7 @@ fn open_row(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
             database,
             qualifier,
             name,
-        }) => {
-            // The filter has done its job: hold it, so the tree stays
-            // narrowed but `␣` is the leader again rather than a character
-            // in the query. Only here, not on a schema or a connection —
-            // expanding those is still browsing, and browsing is when you
-            // want to carry on narrowing.
-            if let Some(f) = app.workspace.filter.as_mut() {
-                f.hold();
-            }
-            // and the pane that is about to change is the one to be in:
-            // `⏎` writes a query and runs it, and what you want next is
-            // almost always to edit it
-            if app.focus_query {
-                app.focus = Focus::Editor;
-            }
-            // Opening a table is a deliberate act, so this is one of the
-            // places `active` may move — and moving it carries the query
-            // buffer, which is why the cursor alone never does.
-            //
-            // Postgres cannot reach another database from this
-            // connection, so the table's own database decides which
-            // connection the editor runs against from here.
-            let primary = app.dbs.get(&profile).cloned();
-            let bound = primary.as_ref().and_then(|d| d.connected_database());
-            let want = match bound {
-                Some(b) if b != database => {
-                    crate::conn::conn_key(&profile, Some(database.as_str()))
-                }
-                _ => profile.clone(),
-            };
-            let Some(db) = app.dbs.get(&want).cloned() else {
-                app.status = format!("{database} is not open yet — ⏎ it first");
-                return;
-            };
-            if want != app.active {
-                app.swap_buffer(&profile);
-                app.active = want;
-            }
-            let quoted = db.quote(&[&qualifier, &name]);
-            open_table(app, tx, &quoted);
-        }
+        }) => go_to_table(app, tx, &profile, &database, &qualifier, &name),
         None => {}
     }
     app.rebuild_workspace();
