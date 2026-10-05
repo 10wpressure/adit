@@ -276,7 +276,7 @@ impl ClickHouseDb {
     /// One query instead of one per database, because a picker that only
     /// knows the databases you already expanded is a picker over what you
     /// already found.
-    pub async fn all_tables(&self) -> Result<Vec<(String, String)>> {
+    pub async fn all_tables(&self) -> Result<(Vec<(String, String)>, bool)> {
         let sql = "SELECT database, name FROM system.tables \
                    WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') \
                    ORDER BY database, name";

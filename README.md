@@ -94,12 +94,19 @@ the leader is normal-mode only — in insert mode space is a character you
 are typing — and running a query mid-sentence is the point of it. `^C`
 is the terminal's convention rather than ours.
 
-**Find** — `␣f` opens a picker over every table on every open connection,
-including databases and schemas you have never expanded: it asks each
-connection for its whole table list once, rather than searching the part
-of the tree you happened to open. Type to rank, `⏎` opens the table
+**Find** — `␣f` opens a picker over every table on every open connection.
+It asks each connection for its whole table list once, rather than
+searching the part of the tree you happened to expand, so a table in a
+schema you have never opened is still there. Type to rank, `⏎` opens it
 exactly as the tree does. The connection name is part of what you match,
 so `pg ord` narrows to one engine, and a space means "and".
+
+On ClickHouse and MySQL that covers the whole server, unopened databases
+included. Postgres cannot read another database from one connection, so
+there it covers every schema of the database you are in, and the picker
+says how many databases it has not been given a connection to rather than
+leaving you to wonder why a table is missing. Open one in the tree and it
+joins the index.
 
 This is a different verb from `/`, not a better one. `/` narrows the tree
 you are standing in; `␣f` jumps you to a thing you named.

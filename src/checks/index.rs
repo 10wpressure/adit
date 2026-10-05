@@ -75,8 +75,11 @@ pub async fn index_check() -> Result<()> {
 
 async fn one(reg: &mut Registry, e: &Engine) -> Result<String> {
     let db = reg.acquire(e.profile).await?;
-    let index = db.all_tables().await?;
+    let (index, truncated) = db.all_tables().await?;
     ensure!(!index.is_empty(), "the index is empty");
+    // the fixtures are a handful of tables, so a cap hit here would mean
+    // the cap is far lower than anything this check could reason about
+    ensure!(!truncated, "the index hit the row cap on the dev stack");
 
     for want in MUST_HAVE {
         ensure!(

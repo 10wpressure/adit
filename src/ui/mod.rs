@@ -28,7 +28,7 @@ use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use edtui::{EditorEventHandler, EditorState, Lines};
 use futures::StreamExt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -60,6 +60,10 @@ enum Msg {
     Closed(Vec<String>),
 }
 
+/// `(database, qualifier, name)` per table, and whether the row cap cut
+/// the list short.
+type Index = (Vec<(String, String, String)>, bool);
+
 enum Work {
     Databases(Vec<String>),
     /// `(database, qualifier, names)`. The database is carried
@@ -69,8 +73,12 @@ enum Work {
     Schemas(String, Vec<String>),
     /// columns of one table, fetched because completion asked
     Columns(String, String, Vec<String>),
-    /// every table on one connection, fetched because the picker asked
-    Index(Vec<(String, String, String)>),
+    /// every table on one connection, fetched because the picker asked.
+    /// `Err` and the truncation flag both reach the overlay: a failure
+    /// cached as an empty index would drop that connection out of the
+    /// picker for the rest of the session, and a short one looks exactly
+    /// like a server with fewer tables.
+    Index(Result<Index, String>),
     /// a query outcome, success or failure — the one thing that clears
     /// `running`, so a catalog reply arriving mid-query cannot silently
     /// discard the handle that would have cancelled it
@@ -140,6 +148,12 @@ struct App {
     /// right for browsing and wrong for searching, so the picker keeps its
     /// own and they do not share a cache.
     index: HashMap<String, Vec<(String, String, String)>>,
+    /// connections whose index failed, so asking again is a retry rather
+    /// than a cache hit on nothing
+    failed_index: HashSet<String>,
+    /// what to tell the user about an index, per connection: a failure, or
+    /// a row cap that cut it short
+    index_notes: HashMap<String, String>,
     /// whole buffers you have had, which is not edtui's undo
     history: history::History,
     /// The active connection's query. The others are parked.
@@ -362,12 +376,48 @@ impl App {
         self.row_offset = 0;
     }
 
-    /// Open connections whose index has not arrived yet.
+    /// Open connections whose index has not arrived yet. Computed rather
+    /// than counted down, so a reply dropped by the epoch guard does not
+    /// leave the overlay saying "indexing" for ever.
     fn indexes_pending(&self) -> usize {
         self.dbs
             .keys()
-            .filter(|c| !self.index.contains_key(*c))
+            .filter(|c| !self.index.contains_key(*c) && !self.failed_index.contains(*c))
             .count()
+    }
+
+    /// Databases adit knows exist but has no connection to, and so cannot
+    /// index.
+    ///
+    /// Only Postgres: `system.tables` and `information_schema.tables` are
+    /// server-wide, so on the other two engines an unopened database is
+    /// still in the index. Postgres cannot read another database from this
+    /// connection at all, so those tables are genuinely not searchable
+    /// until that database is opened — and the picker has to say so rather
+    /// than quietly not offering them.
+    pub(crate) fn unindexed_databases(&self) -> usize {
+        self.dbs
+            .iter()
+            .filter(|(_, db)| db.capabilities().has_schemas)
+            .map(|(name, db)| {
+                let (profile, _) = crate::conn::split_conn(name);
+                let bound = db.connected_database();
+                self.catalogs.get(profile).map_or(0, |c| {
+                    c.nodes
+                        .iter()
+                        .filter(|n| match n {
+                            catalog::Node::Database { name, .. } => {
+                                Some(name.as_str()) != bound
+                                    && !self
+                                        .dbs
+                                        .contains_key(&crate::conn::conn_key(profile, Some(name)))
+                            }
+                            _ => false,
+                        })
+                        .count()
+                })
+            })
+            .sum()
     }
 
     /// Open the picker over every table on every open connection, asking
@@ -378,9 +428,14 @@ impl App {
         for name in self.dbs.keys().cloned().collect::<Vec<_>>() {
             match self.index.get(&name) {
                 Some(tables) => candidates.extend(candidates_of(&name, tables)),
+                // a previous failure is retried rather than remembered:
+                // the usual cause is a timeout, and the usual fix is to
+                // ask again
                 None => ask.push(name),
             }
         }
+        self.failed_index.clear();
+        self.index_notes.clear();
         if !ask.is_empty() {
             self.busy = true;
         }
@@ -499,22 +554,54 @@ impl Default for Settings {
     }
 }
 
-/// One connection's index arrived.
-fn index_arrived(app: &mut App, origin: &Origin, tables: Vec<(String, String, String)>) {
+/// One connection's index arrived, or did not.
+fn index_arrived(app: &mut App, origin: &Origin, reply: Result<Index, String>) {
+    app.busy = app.running.is_some();
+    let tables = match reply {
+        Ok((tables, truncated)) => {
+            if truncated {
+                app.index_notes.insert(
+                    origin.profile.clone(),
+                    format!("{} hit the row cap", origin.profile),
+                );
+            }
+            tables
+        }
+        Err(why) => {
+            // deliberately not cached: one timeout would otherwise drop
+            // this connection out of the picker for the rest of the
+            // session, with nothing to say why
+            app.index_notes
+                .insert(origin.profile.clone(), format!("{}: {why}", origin.profile));
+            app.failed_index.insert(origin.profile.clone());
+            if let Some(p) = app.picker.as_mut() {
+                let pending = p.pending().saturating_sub(1);
+                p.extend(Vec::new(), pending);
+            }
+            return;
+        }
+    };
+    app.failed_index.remove(&origin.profile);
     let fresh = candidates_of(&origin.profile, &tables);
     app.index.insert(origin.profile.clone(), tables);
-    app.busy = app.running.is_some();
     let pending = app.indexes_pending();
     if let Some(p) = app.picker.as_mut() {
         p.extend(fresh, pending);
     }
 }
 
+/// Candidates for one connection.
+///
+/// The connection is split back into its profile and database, because
+/// `go_to_table` takes the *profile* — the tree passes `pg-dev` and
+/// `analytics` separately, and a picker passing `pg-dev/analytics` as the
+/// profile would swap to a different buffer for the same table.
 fn candidates_of(connection: &str, tables: &[(String, String, String)]) -> Vec<picker::Candidate> {
+    let (profile, _) = crate::conn::split_conn(connection);
     tables
         .iter()
         .map(|(database, qualifier, name)| {
-            picker::Candidate::table(connection, database, qualifier, name)
+            picker::Candidate::table(profile, database, qualifier, name)
         })
         .collect()
 }
@@ -554,6 +641,8 @@ fn build_app(
         focus_query,
         picker: None,
         index: HashMap::new(),
+        failed_index: HashSet::new(),
+        index_notes: HashMap::new(),
         history: history::History::with_limit(history_limit),
         editor: EditorState::new(Lines::from("SELECT 1")),
         tabs: HashMap::new(),
@@ -927,13 +1016,10 @@ fn spawn_databases(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, origin: Origin) {
 fn spawn_index(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, origin: Origin) {
     let (db, tx) = (db.clone(), tx.clone());
     tokio::spawn(async move {
-        let work = match db.all_tables().await {
-            Ok(v) => Work::Index(v),
-            // not a status line: one connection refusing the index is a
-            // fact about that connection, and the picker says so in place
-            // of its rows rather than over the whole application
-            Err(_) => Work::Index(Vec::new()),
-        };
+        // not a status line: one connection refusing the index is a fact
+        // about that connection, and the picker says so in its own footer
+        // rather than over the whole application
+        let work = Work::Index(db.all_tables().await.map_err(|e| e.to_string()));
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
 }

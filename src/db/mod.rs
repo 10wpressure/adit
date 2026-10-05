@@ -104,16 +104,24 @@ pub struct Capabilities {
     pub can_cancel: bool,
 }
 
-/// The first two cells of every row, for the two-column catalog queries.
-/// Rows with fewer cells are dropped rather than guessed at.
-pub(crate) fn pairs(r: QueryResult) -> Vec<(String, String)> {
-    r.rows
+/// The first two cells of every row, for the two-column catalog queries,
+/// and whether the row cap cut the answer short. Rows with fewer cells are
+/// dropped rather than guessed at.
+///
+/// The truncation flag is not optional here: a short index looks exactly
+/// like a server with fewer tables, and a picker that quietly does not
+/// offer what you are looking for is worse than one that says it ran out.
+pub(crate) fn pairs(r: QueryResult) -> (Vec<(String, String)>, bool) {
+    let truncated = r.truncated;
+    let rows = r
+        .rows
         .into_iter()
         .filter_map(|row| {
             let mut it = row.into_iter();
             Some((it.next()?, it.next()?))
         })
-        .collect()
+        .collect();
+    (rows, truncated)
 }
 
 pub(crate) fn render_cell(v: &serde_json::Value) -> String {
@@ -314,14 +322,14 @@ impl Db {
     /// database *is* the qualifier; on Postgres the qualifier is the
     /// schema and the database is whichever one this connection is bound
     /// to, since it cannot see the others.
-    pub async fn all_tables(&self) -> Result<Vec<(String, String, String)>> {
-        let pairs = match self {
+    pub async fn all_tables(&self) -> Result<(Vec<(String, String, String)>, bool)> {
+        let (pairs, truncated) = match self {
             Db::ClickHouse(c) => c.all_tables().await?,
             Db::Postgres(p) => p.all_tables().await?,
             Db::MySql(m) => m.all_tables().await?,
         };
         let bound = self.connected_database().map(ToOwned::to_owned);
-        Ok(pairs
+        let rows = pairs
             .into_iter()
             .map(|(qualifier, name)| match &bound {
                 // Postgres: the qualifier is a schema inside this database
@@ -329,7 +337,8 @@ impl Db {
                 // ClickHouse and MySQL: the qualifier is the database
                 _ => (qualifier.clone(), qualifier, name),
             })
-            .collect())
+            .collect();
+        Ok((rows, truncated))
     }
 
     /// Quote an identifier the way this engine expects.

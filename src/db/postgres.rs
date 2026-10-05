@@ -305,7 +305,7 @@ impl PgDb {
     /// Only this database: Postgres cannot query across them, so the
     /// others are a different connection's index and belong to that
     /// connection's entry.
-    pub async fn all_tables(&self) -> Result<Vec<(String, String)>> {
+    pub async fn all_tables(&self) -> Result<(Vec<(String, String)>, bool)> {
         let sql = "SELECT schemaname, tablename FROM pg_tables \
                    WHERE schemaname NOT IN ('pg_catalog', 'information_schema') \
                    ORDER BY schemaname, tablename";

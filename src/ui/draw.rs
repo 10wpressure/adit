@@ -545,6 +545,8 @@ fn draw_menu(f: &mut Frame, app: &mut App, editor: Rect) {
 /// doing rather than a thing you are looking at, and because an overlay
 /// gets its own keymap — no argument about who owns `␣` or `q`.
 fn draw_picker(f: &mut Frame, app: &App, screen: Rect) {
+    use std::fmt::Write;
+
     let Some(p) = app.picker.as_ref() else {
         return;
     };
@@ -560,12 +562,24 @@ fn draw_picker(f: &mut Frame, app: &App, screen: Rect) {
         .constraints([Constraint::Length(3), Constraint::Min(3)])
         .split(area);
 
-    // what it is searching, so "nothing matches" can be told apart from
-    // "it has not finished looking"
-    let scope = match p.pending() {
-        0 => format!(" {} tables ", p.total()),
-        n => format!(" {} tables · indexing {n} more ", p.total(), n = n),
-    };
+    // What it is searching, so "nothing matches" can be told apart from
+    // "it has not finished looking" and from "that database is not open".
+    // The last is not a detail: on Postgres a connection cannot read
+    // another database at all, so those tables are genuinely unsearchable
+    // until it is opened, and a picker that did not say so would look like
+    // it had searched them.
+    let mut scope = format!(" {} tables", p.total());
+    if p.pending() > 0 {
+        let _ = write!(scope, " · indexing {} more", p.pending());
+    }
+    let shut = app.unindexed_databases();
+    if shut > 0 {
+        let _ = write!(scope, " · {shut} databases not open");
+    }
+    for note in app.index_notes.values() {
+        let _ = write!(scope, " · {note}");
+    }
+    scope.push(' ');
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::raw(format!("> {}", display(p.query()))),
@@ -732,13 +746,14 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     // while the leader is pending the bar is the menu, which is the point:
     // press, read the bar, press the letter
+    // the menu itself is a popup now, since it needs two rows and this bar
+    // is only the right-hand column — it drew a truncated copy of both
+    // rows under the popup until 2026-10-05
     if app.leader {
-        let menu = crate::ui::leader::menu();
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(" space ", app.theme.production_badge()),
-                Span::from(" "),
-                Span::from(menu),
+                Span::styled(" waiting for a key", app.theme.hint()),
             ]))
             .block(Block::default().borders(Borders::ALL)),
             area,

@@ -277,7 +277,7 @@ impl MySqlDb {
     }
 
     /// Every table on the server, for the picker.
-    pub async fn all_tables(&self) -> Result<Vec<(String, String)>> {
+    pub async fn all_tables(&self) -> Result<(Vec<(String, String)>, bool)> {
         let sql = "SELECT table_schema, table_name FROM information_schema.tables \
                    WHERE table_schema NOT IN \
                      ('mysql', 'information_schema', 'performance_schema', 'sys') \

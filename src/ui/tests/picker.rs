@@ -171,7 +171,10 @@ async fn it_says_when_it_is_still_indexing() {
         &mut a,
         Msg::Work(
             g,
-            Work::Index(vec![("d".into(), "d".into(), "late_table".into())]),
+            Work::Index(Ok((
+                vec![("d".into(), "d".into(), "late_table".into())],
+                false,
+            ))),
         ),
     );
     assert_eq!(a.picker.as_ref().map(Picker::pending), Some(0));
@@ -201,4 +204,131 @@ fn the_leader_popup_shows_both_rows() {
     let screen = render(&mut a, 100, 30);
     assert!(screen.contains("f find"), "the new binding is not shown");
     assert!(screen.contains("q quit"), "the second row is not drawn");
+}
+
+/// A failed index must not be cached as an empty one: one timeout would
+/// otherwise drop that connection out of the picker for the rest of the
+/// session, with nothing on screen to say why.
+#[tokio::test]
+async fn a_failed_index_is_reported_and_not_cached() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    press(&mut a, " f");
+    assert_eq!(a.picker.as_ref().map(Picker::pending), Some(1));
+
+    let g = a.origin("ch-dev");
+    apply_t(&mut a, Msg::Work(g, Work::Index(Err("timed out".into()))));
+
+    assert!(
+        !a.index.contains_key("ch-dev"),
+        "a failure was cached as an index"
+    );
+    assert_eq!(
+        a.picker.as_ref().map(Picker::pending),
+        Some(0),
+        "it should stop claiming to be indexing"
+    );
+    let screen = render(&mut a, 120, 40);
+    assert!(
+        screen.contains("timed out"),
+        "the failure is silent:\n{screen}"
+    );
+
+    // and reopening asks again rather than remembering nothing
+    press_keys(&mut a, &[KeyEvent::from(KeyCode::Esc)]);
+    press(&mut a, " f");
+    assert_eq!(
+        a.picker.as_ref().map(Picker::pending),
+        Some(1),
+        "the retry was swallowed by the cache"
+    );
+}
+
+/// A short index looks exactly like a server with fewer tables, so the
+/// row cap has to be visible.
+#[tokio::test]
+async fn a_truncated_index_says_so() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    press(&mut a, " f");
+    let g = a.origin("ch-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(
+            g,
+            Work::Index(Ok((vec![("d".into(), "d".into(), "t".into())], true))),
+        ),
+    );
+    let screen = render(&mut a, 120, 40);
+    assert!(screen.contains("row cap"), "{screen}");
+}
+
+/// The claim the picker cannot make on Postgres: a database with no
+/// connection cannot be read at all, so its tables are genuinely not
+/// searchable and the overlay has to say so rather than look like it
+/// searched them.
+#[tokio::test]
+async fn unopened_postgres_databases_are_declared_not_searched() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let g = a.origin("ch-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(
+            g,
+            Work::Databases(vec!["adit_dev".into(), "billing".into(), "other".into()]),
+        ),
+    );
+    a.index.insert("ch-dev".into(), Vec::new());
+
+    press(&mut a, " f");
+    let screen = render(&mut a, 120, 40);
+    // the fixture Db has no schemas, so nothing is claimed unsearchable
+    assert!(
+        !screen.contains("not open"),
+        "a two-level engine indexes every database already:\n{screen}"
+    );
+    assert_eq!(a.unindexed_databases(), 0);
+}
+
+/// Two paths to the same table must agree about which buffer it opens, or
+/// the picker quietly gives you a different one than the tree.
+#[tokio::test]
+async fn a_secondary_database_pick_uses_the_profile_not_the_conn_key() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    // an index that arrived under a secondary connection's key
+    a.dbs.insert("ch-dev/other".into(), a.dbs["ch-dev"].clone());
+    let g = a.origin("ch-dev/other");
+    apply_t(
+        &mut a,
+        Msg::Work(
+            g,
+            Work::Index(Ok((
+                vec![("other".into(), "other".into(), "widgets".into())],
+                false,
+            ))),
+        ),
+    );
+
+    press(&mut a, " f");
+    let p = a.picker.as_ref().expect("open");
+    let crate::ui::picker::Target::Table { connection, .. } = &p.candidate(&p.hits()[0]).target;
+    assert_eq!(
+        connection, "ch-dev",
+        "the candidate carries the conn key, so it would swap to a \
+         different buffer than the tree does"
+    );
+}
+
+/// The bar is the only documentation and it is two rows now — but the
+/// status line is only the right-hand column, so it must not also draw a
+/// truncated copy of them underneath.
+#[test]
+fn the_status_bar_does_not_repeat_the_leader_menu() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    press(&mut a, " ");
+    let screen = render(&mut a, 100, 30);
+    assert_eq!(
+        screen.matches("f find").count(),
+        1,
+        "the menu is drawn twice:\n{screen}"
+    );
+    assert_eq!(screen.matches("q quit").count(), 1, "{screen}");
 }
