@@ -133,7 +133,11 @@ impl Default for History {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+fn default_focus_query() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct Tree {
     /// Close the previous database or schema when another is opened, so
     /// only one path is unfolded at a time.
@@ -144,6 +148,26 @@ pub struct Tree {
     /// scroll, which is why it exists at all.
     #[serde(default)]
     pub fold_others: bool,
+
+    /// Move to the query pane when a table is opened.
+    ///
+    /// On by default: `⏎` on a table writes a `SELECT` and runs it, and
+    /// the next thing you want is almost always to edit that query — add a
+    /// `WHERE`, change the limit. Leaving the cursor in the tree means the
+    /// pane that just changed is not the pane you are in. Browsing a schema
+    /// without editing is the rarer trip, and it costs those people one
+    /// line of config.
+    #[serde(default = "default_focus_query")]
+    pub focus_query: bool,
+}
+
+impl Default for Tree {
+    fn default() -> Self {
+        Self {
+            fold_others: false,
+            focus_query: default_focus_query(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -501,6 +525,31 @@ password_env = "ADIT_TEST_PW"
         toml::from_str(SAMPLE).unwrap()
     }
 
+    /// A default-true setting is the one kind that a bare
+    /// `#[serde(default)]` gets silently wrong, and the failure is
+    /// invisible: the feature is simply off for everyone who did not ask
+    /// for it. Both the missing section and the present-but-silent one.
+    #[test]
+    fn going_to_the_query_pane_is_on_unless_turned_off() {
+        assert!(cfg().tree.focus_query, "no [tree] section at all");
+        assert!(
+            toml::from_str::<Config>("[tree]\nfold_others = true\n")
+                .unwrap()
+                .tree
+                .focus_query,
+            "a [tree] section that does not mention it"
+        );
+        assert!(
+            !toml::from_str::<Config>("[tree]\nfocus_query = false\n")
+                .unwrap()
+                .tree
+                .focus_query,
+            "turning it off did nothing"
+        );
+        // and the other one in the section keeps its own default
+        assert!(!cfg().tree.fold_others, "fold_others should stay off");
+    }
+
     #[test]
     fn secret_never_prints_itself() {
         let s = Secret("hunter2".into());
@@ -648,6 +697,23 @@ password_env = "ADIT_TEST_PW"
             EXAMPLE.contains("password_command"),
             "and the thing it exists to teach"
         );
+    }
+
+    /// adit writes this file for anyone who has none, so a typo in it is a
+    /// first run that cannot load its own config. Nothing checked that
+    /// until 2026-10-05, which is a long time to ship a template on the
+    /// strength of it looking fine.
+    #[test]
+    fn the_shipped_example_parses() {
+        let c: Config = toml::from_str(EXAMPLE).expect("the example must load");
+        assert!(
+            !c.profiles.is_empty(),
+            "every profile in it is commented out, so it teaches nothing"
+        );
+        // the commented-out sections are the documentation for the
+        // defaults, so the defaults are what an unedited copy gets
+        assert!(c.tree.focus_query, "the example should show the default on");
+        assert!(!c.tree.fold_others);
     }
 
     #[test]

@@ -184,6 +184,11 @@ async fn slash_resumes_a_held_filter_rather_than_clearing_it() {
     press_catalog(&mut a, "/ord");
     select_table(&mut a);
     press_keys(&mut a, &[KeyEvent::from(KeyCode::Enter)]);
+    // opening a table moves to the query pane, so getting back to the
+    // tree is part of resuming the filter — and `␣h` only works at all
+    // because the filter let go of the keyboard
+    press(&mut a, " h");
+    assert_eq!(a.focus, Focus::Catalog);
 
     press_catalog(&mut a, "/");
     assert!(a.workspace.filter.as_ref().is_some_and(|f| f.typing));
@@ -204,6 +209,8 @@ async fn esc_clears_a_held_filter() {
     press_catalog(&mut a, "/ord");
     select_table(&mut a);
     press_keys(&mut a, &[KeyEvent::from(KeyCode::Enter)]);
+    press(&mut a, " h");
+
     press_keys(&mut a, &[KeyEvent::from(KeyCode::Esc)]);
     assert!(a.workspace.filter.is_none(), "esc did not clear");
 }
@@ -241,4 +248,61 @@ async fn the_title_shows_a_cursor_only_while_the_filter_takes_keys() {
         !held.contains("/ord▏"),
         "a held filter still shows a cursor"
     );
+}
+
+/// `⏎` on a table writes a query and runs it, and what you want next is
+/// almost always to edit it. The pane that just changed should be the pane
+/// you are in.
+#[tokio::test]
+async fn opening_a_table_goes_to_the_query_pane() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    with_a_table(&mut a);
+    select_table(&mut a);
+
+    press_keys(&mut a, &[KeyEvent::from(KeyCode::Enter)]);
+    assert_eq!(a.focus, Focus::Editor);
+}
+
+/// Off restores the old behaviour, asserted rather than assumed — the
+/// flag is only worth having if it is read.
+#[tokio::test]
+async fn focus_query_off_leaves_you_in_the_tree() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.focus_query = false;
+    with_a_table(&mut a);
+    select_table(&mut a);
+
+    press_keys(&mut a, &[KeyEvent::from(KeyCode::Enter)]);
+    assert_eq!(a.focus, Focus::Catalog);
+}
+
+/// Expanding a database or a schema does not fill the editor, so it must
+/// not move focus either way: you are still browsing, and being thrown
+/// into an unchanged query pane mid-browse is worse than the problem the
+/// setting fixes.
+#[tokio::test]
+async fn expanding_a_node_never_moves_focus() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    with_a_table(&mut a);
+
+    // the connection row, then the database row
+    a.workspace.state.select(Some(0));
+    press_keys(&mut a, &[KeyEvent::from(KeyCode::Enter)]);
+    assert_eq!(a.focus, Focus::Catalog, "a connection row moved focus");
+
+    let db_row = a
+        .workspace
+        .rows()
+        .iter()
+        .position(|r| match r.kind {
+            crate::ui::workspace::RowKind::Node(i) => matches!(
+                a.catalogs[&r.profile].nodes[i],
+                catalog::Node::Database { .. }
+            ),
+            crate::ui::workspace::RowKind::Connection => false,
+        })
+        .expect("a database row");
+    a.workspace.state.select(Some(db_row));
+    press_keys(&mut a, &[KeyEvent::from(KeyCode::Enter)]);
+    assert_eq!(a.focus, Focus::Catalog, "a database row moved focus");
 }

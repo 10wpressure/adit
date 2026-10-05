@@ -110,6 +110,10 @@ move, `/` filters across every connection at once, `s` shows a table's
 columns, types, nullability and keys, `y` copies the name, `r`
 refetches.
 
+Opening a table takes you to the query pane, since `⏎` writes a `SELECT`
+and runs it and the next thing you want is to edit it; `[tree]
+focus_query = false` keeps you in the tree.
+
 `/` narrows rather than jumping to a match, and it keeps narrowing as you
 type — a space separates terms, so `ord item` wants both. Opening a table
 holds the filter: the tree stays narrowed, but the keys go back to the

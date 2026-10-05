@@ -173,6 +173,7 @@ async fn open(profile: Option<&str>) -> Result<Opened> {
     let settings = Settings {
         langmap,
         fold_others: cfg.tree.fold_others,
+        focus_query: cfg.tree.focus_query,
         history_limit: cfg.history.limit,
     };
     let mut reg = Registry::new(cfg);

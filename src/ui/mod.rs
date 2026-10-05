@@ -129,6 +129,8 @@ struct App {
     langmap: langmap::LangMap,
     /// close the previous database or schema when another opens
     fold_others: bool,
+    /// go to the query pane when a table is opened
+    focus_query: bool,
     /// whole buffers you have had, which is not edtui's undo
     history: history::History,
     /// The active connection's query. The others are parked.
@@ -433,6 +435,7 @@ pub enum TabAction {
 pub struct Settings {
     pub langmap: langmap::LangMap,
     pub fold_others: bool,
+    pub focus_query: bool,
     pub history_limit: usize,
 }
 
@@ -441,6 +444,7 @@ impl Default for Settings {
         Self {
             langmap: langmap::LangMap::default(),
             fold_others: false,
+            focus_query: true,
             history_limit: 100,
         }
     }
@@ -457,6 +461,7 @@ fn build_app(
     let Settings {
         langmap,
         fold_others,
+        focus_query,
         history_limit,
     } = settings;
     let profiles = profiles.to_vec();
@@ -477,6 +482,7 @@ fn build_app(
         theme: theme::Palette::default(),
         langmap,
         fold_others,
+        focus_query,
         history: history::History::with_limit(history_limit),
         editor: EditorState::new(Lines::from("SELECT 1")),
         tabs: HashMap::new(),

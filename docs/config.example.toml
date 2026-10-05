@@ -1,4 +1,18 @@
-# adit profiles. Copy to ~/.config/adit/config.toml.
+# adit's configuration. Copy to ~/.config/adit/config.toml.
+#
+# One file, in two halves. The top is the databases: a handful of
+# whole-file keys, then one `[profiles.<name>]` table each. The bottom is
+# the settings, one banner-headed `[section]` per part of the application —
+# `[keys]`, `[tree]`, `[history]`. A new setting goes in the section for
+# the thing it changes, or gets a new banner; a new database goes above.
+#
+# Settings and profiles are not split across two files on purpose. TOML
+# sections already group them, both halves are hand-written by the same
+# person on the same machine, and two paths would double the "which file
+# does this go in" question for every setting added after this one. What
+# does live elsewhere is anything adit writes rather than reads: that goes
+# under the state directory, because the rule here is that this file is
+# yours and adit does not edit it behind you.
 #
 # This file holds references to credentials, never credential values.
 # Passwords come from `password_command` (stdout) or `password_env`.
@@ -13,6 +27,10 @@
 # points off this machine — a config adit wrote must not hand anyone a
 # writable connection they did not ask for. The dev stack's own profiles,
 # which do need writes for the checks, live in dev/xdg/adit/config.toml.
+
+# ---------------------------------------------------------------------------
+# Databases
+# ---------------------------------------------------------------------------
 
 # Read-only unless a profile says otherwise. The wrong default here is a
 # write to the wrong database; the right one costs one keystroke (^R) to undo.
@@ -138,6 +156,13 @@ password_command = "printf adit"
 # opened is the kind of help that is infuriating when it guesses wrong — but
 # on a server with twenty-five databases it is the difference between a tree
 # and a scroll.
+#
+# [tree]
+# focus_query = false
+#
+# Opening a table moves you to the query pane. On by default: ⏎ on a table
+# writes a SELECT and runs it, and the next thing you want is almost always
+# to edit that query. Turn it off if you browse schemas more than you edit.
 
 
 # ---------------------------------------------------------------------------

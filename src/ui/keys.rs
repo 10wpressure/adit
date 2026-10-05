@@ -666,6 +666,12 @@ fn open_row(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
             if let Some(f) = app.workspace.filter.as_mut() {
                 f.hold();
             }
+            // and the pane that is about to change is the one to be in:
+            // `⏎` writes a query and runs it, and what you want next is
+            // almost always to edit it
+            if app.focus_query {
+                app.focus = Focus::Editor;
+            }
             // Opening a table is a deliberate act, so this is one of the
             // places `active` may move — and moving it carries the query
             // buffer, which is why the cursor alone never does.
