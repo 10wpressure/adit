@@ -10,7 +10,7 @@ use adit::conn::Registry;
 use adit::db::{Access, Creds, Db};
 use adit::ui::Settings;
 use adit::ui::langmap::LangMap;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::sync::Arc;
 
 // fallback so a fresh checkout plus `mise run up` works with no setup
@@ -43,7 +43,22 @@ async fn main() -> Result<()> {
     // `--read-write` to match it on purpose — loosening stays a deliberate
     // keystroke on the connection itself.
     let read_only = args.iter().any(|a| a == "--read-only");
-    let (reg, active, opened, settings) = open(profile.as_deref(), read_only).await?;
+    // What the editor starts with. For `adit.nvim`, which hands over the
+    // visual selection — a file rather than an argument, because a long
+    // statement on argv is shell-quoting misery and lands in the process
+    // table besides.
+    let initial_sql = match starting_sql(&args) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("adit: {e:#}");
+            std::process::exit(query::USAGE);
+        }
+    };
+    let (reg, active, opened, mut settings) = open(profile.as_deref(), read_only).await?;
+    // set here rather than inside `open`, which has four exits and no
+    // business knowing about command-line flags
+    settings.read_only_lock = read_only;
+    settings.initial_sql = initial_sql;
     let (db, opening_failed) = match opened {
         Ok(db) => (Some(db), None),
         // not fatal: the tunnel may be down or a password command may have
@@ -129,6 +144,22 @@ type Opened = (Registry, String, Result<Arc<Db>>, Settings);
 /// The registry of profiles, plus an attempt at the first connection. The
 /// attempt's failure comes back rather than propagating: only a broken
 /// *config* should stop adit starting at all.
+/// `--sql TEXT` or `--sql-file PATH`, for a caller that has a statement
+/// already — `adit.nvim` handing over the visual selection, in practice.
+fn starting_sql(args: &[String]) -> Result<Option<String>> {
+    let literal = flag(args, "--sql");
+    let path = flag(args, "--sql-file");
+    anyhow::ensure!(
+        !(literal.is_some() && path.is_some()),
+        "--sql and --sql-file are alternatives, not a pair"
+    );
+    if let Some(p) = path {
+        let text = std::fs::read_to_string(&p).with_context(|| format!("reading {p}"))?;
+        return Ok(Some(text));
+    }
+    Ok(literal)
+}
+
 async fn open(profile: Option<&str>, read_only: bool) -> Result<Opened> {
     // applied at every construction below, not just the happy one: a
     // config that fails to load must not quietly drop the floor
@@ -182,10 +213,7 @@ async fn open(profile: Option<&str>, read_only: bool) -> Result<Opened> {
                 registry(Config::default()),
                 String::new(),
                 Err(e),
-                Settings {
-                    read_only_lock: read_only,
-                    ..Settings::default()
-                },
+                Settings::default(),
             ));
         }
     };
@@ -196,37 +224,23 @@ async fn open(profile: Option<&str>, read_only: bool) -> Result<Opened> {
     let langmap = match LangMap::from_config(&cfg.keys) {
         Ok(m) => m,
         Err(e) => {
-            return Ok((
-                registry(cfg),
-                String::new(),
-                Err(e),
-                Settings {
-                    read_only_lock: read_only,
-                    ..Settings::default()
-                },
-            ));
+            return Ok((registry(cfg), String::new(), Err(e), Settings::default()));
         }
     };
     let name = match cfg.select(profile) {
         Ok((name, _)) => name.to_string(),
         Err(e) => {
-            return Ok((
-                registry(cfg),
-                String::new(),
-                Err(e),
-                Settings {
-                    read_only_lock: read_only,
-                    ..Settings::default()
-                },
-            ));
+            return Ok((registry(cfg), String::new(), Err(e), Settings::default()));
         }
     };
     let settings = Settings {
         langmap,
-        read_only_lock: read_only,
         fold_others: cfg.tree.fold_others,
         focus_query: cfg.tree.focus_query,
         history_limit: cfg.history.limit,
+        // the command-line ones are filled in by the caller: `open` has
+        // four exits and no business knowing about flags
+        ..Settings::default()
     };
     let mut reg = registry(cfg);
     // the registry resolves the password and verifies a read-only guard, so a

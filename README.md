@@ -72,6 +72,14 @@ a GPG key until you actually open that profile.
 reference: production marking, per-profile access, DSN formats, keyboard
 layouts.
 
+## Starting with a statement
+
+`adit --sql 'SELECT 1'` opens the TUI with that in the editor;
+`adit --sql-file q.sql` reads it from a file, which is what you want for
+anything long enough to fight the shell over. Text you supply is treated
+as yours: opening a table inserts the name beside it rather than
+replacing it, which only happens to the placeholder adit writes itself.
+
 ## For scripts and agents
 
 ```

@@ -221,3 +221,29 @@ fn a_successful_save_closes_the_form() {
     assert!(a.form.is_none());
     assert!(a.status.contains("pg-new"), "{}", a.status);
 }
+
+/// `--sql` seeds the editor. The text is the caller's, so opening a table
+/// must insert beside it rather than replace it — only the placeholder
+/// adit writes itself is replaceable.
+#[test]
+fn a_supplied_statement_seeds_the_editor_as_the_users_own_text() {
+    let seeded = crate::ui::build_app(
+        "ch-dev",
+        crate::ui::Settings {
+            initial_sql: Some("SELECT seeded".into()),
+            ..crate::ui::Settings::default()
+        },
+        &[],
+        None,
+        None,
+    );
+    assert_eq!(seeded.sql(), "SELECT seeded");
+    assert!(
+        !seeded.autofilled,
+        "text the caller supplied must not be adit's to replace"
+    );
+
+    let plain = crate::ui::build_app("ch-dev", crate::ui::Settings::default(), &[], None, None);
+    assert_eq!(plain.sql(), "SELECT 1");
+    assert!(plain.autofilled, "the placeholder is adit's to replace");
+}

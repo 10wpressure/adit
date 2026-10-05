@@ -640,6 +640,10 @@ pub struct Settings {
     pub langmap: langmap::LangMap,
     /// `--read-only` was given, so `␣r` has nothing to offer
     pub read_only_lock: bool,
+    /// `--sql` or `--sql-file`: what the editor starts with, instead of
+    /// the `SELECT 1` placeholder. Treated as the user's own text, so
+    /// opening a table inserts beside it rather than replacing it.
+    pub initial_sql: Option<String>,
     pub fold_others: bool,
     pub focus_query: bool,
     pub history_limit: usize,
@@ -650,6 +654,7 @@ impl Default for Settings {
         Self {
             langmap: langmap::LangMap::default(),
             read_only_lock: false,
+            initial_sql: None,
             fold_others: false,
             focus_query: true,
             history_limit: 100,
@@ -857,6 +862,7 @@ fn build_app(
     let Settings {
         langmap,
         read_only_lock,
+        initial_sql,
         fold_others,
         focus_query,
         history_limit,
@@ -891,9 +897,11 @@ fn build_app(
         preview_generation: 0,
         preview_fetching: None,
         history: history::History::with_limit(history_limit),
-        editor: EditorState::new(Lines::from("SELECT 1")),
+        editor: EditorState::new(Lines::from(initial_sql.as_deref().unwrap_or("SELECT 1"))),
         tabs: HashMap::new(),
-        autofilled: true,
+        // text the caller supplied is the user's, so opening a table must
+        // insert beside it rather than replace it
+        autofilled: initial_sql.is_none(),
         events: EditorEventHandler::default(),
         result: QueryResult::default(),
         result_from: active.to_owned(),
