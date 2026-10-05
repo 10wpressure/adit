@@ -270,6 +270,19 @@ impl ClickHouseDb {
         let r = self.query(&sql).await?;
         Ok(r.rows.into_iter().filter_map(|mut c| c.pop()).collect())
     }
+
+    /// Every table on the server, for the picker.
+    ///
+    /// One query instead of one per database, because a picker that only
+    /// knows the databases you already expanded is a picker over what you
+    /// already found.
+    pub async fn all_tables(&self) -> Result<Vec<(String, String)>> {
+        let sql = "SELECT database, name FROM system.tables \
+                   WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') \
+                   ORDER BY database, name";
+        let r = self.query(sql).await?;
+        Ok(super::pairs(r))
+    }
 }
 
 /// Is this trailing row `ClickHouse`'s exception rather than data?

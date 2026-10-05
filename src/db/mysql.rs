@@ -275,6 +275,18 @@ impl MySqlDb {
             .await?;
         Ok(r.rows.into_iter().filter_map(|mut c| c.pop()).collect())
     }
+
+    /// Every table on the server, for the picker.
+    pub async fn all_tables(&self) -> Result<Vec<(String, String)>> {
+        let sql = "SELECT table_schema, table_name FROM information_schema.tables \
+                   WHERE table_schema NOT IN \
+                     ('mysql', 'information_schema', 'performance_schema', 'sys') \
+                   ORDER BY table_schema, table_name";
+        let r = self
+            .query_cancellable(sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
+            .await?;
+        Ok(super::pairs(r))
+    }
 }
 
 fn cell_to_string(row: &MySqlRow, i: usize, declared: &str) -> String {

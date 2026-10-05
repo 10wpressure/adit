@@ -122,6 +122,7 @@ run = [
   "cargo run --bin adit -- --switch-check",
   "cargo run --bin adit -- --stream-check",
   "cargo run --bin adit -- --structure-check",
+  "cargo run --bin adit -- --index-check",
   "cargo run --bin adit -- --cross-engine-check",
 ]
 

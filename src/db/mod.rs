@@ -104,6 +104,18 @@ pub struct Capabilities {
     pub can_cancel: bool,
 }
 
+/// The first two cells of every row, for the two-column catalog queries.
+/// Rows with fewer cells are dropped rather than guessed at.
+pub(crate) fn pairs(r: QueryResult) -> Vec<(String, String)> {
+    r.rows
+        .into_iter()
+        .filter_map(|row| {
+            let mut it = row.into_iter();
+            Some((it.next()?, it.next()?))
+        })
+        .collect()
+}
+
 pub(crate) fn render_cell(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::Null => "NULL".to_string(),
@@ -292,6 +304,32 @@ impl Db {
             Db::Postgres(p) => p.tables(database).await,
             Db::MySql(m) => m.tables(database).await,
         }
+    }
+
+    /// Every table the connection can see, as `(database, qualifier,
+    /// name)` — the three parts `catalog::Node::Table` is keyed by.
+    ///
+    /// One round trip per connection, for the picker, rather than the
+    /// lazy per-schema fetch the tree uses. On the two-level engines the
+    /// database *is* the qualifier; on Postgres the qualifier is the
+    /// schema and the database is whichever one this connection is bound
+    /// to, since it cannot see the others.
+    pub async fn all_tables(&self) -> Result<Vec<(String, String, String)>> {
+        let pairs = match self {
+            Db::ClickHouse(c) => c.all_tables().await?,
+            Db::Postgres(p) => p.all_tables().await?,
+            Db::MySql(m) => m.all_tables().await?,
+        };
+        let bound = self.connected_database().map(ToOwned::to_owned);
+        Ok(pairs
+            .into_iter()
+            .map(|(qualifier, name)| match &bound {
+                // Postgres: the qualifier is a schema inside this database
+                Some(db) if self.capabilities().has_schemas => (db.clone(), qualifier, name),
+                // ClickHouse and MySQL: the qualifier is the database
+                _ => (qualifier.clone(), qualifier, name),
+            })
+            .collect())
     }
 
     /// Quote an identifier the way this engine expects.

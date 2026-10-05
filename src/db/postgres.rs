@@ -299,6 +299,21 @@ impl PgDb {
             .await?;
         Ok(res.rows.into_iter().filter_map(|mut c| c.pop()).collect())
     }
+
+    /// Every table this connection can see, for the picker.
+    ///
+    /// Only this database: Postgres cannot query across them, so the
+    /// others are a different connection's index and belong to that
+    /// connection's entry.
+    pub async fn all_tables(&self) -> Result<Vec<(String, String)>> {
+        let sql = "SELECT schemaname, tablename FROM pg_tables \
+                   WHERE schemaname NOT IN ('pg_catalog', 'information_schema') \
+                   ORDER BY schemaname, tablename";
+        let res = self
+            .query_cancellable(sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
+            .await?;
+        Ok(super::pairs(res))
+    }
 }
 
 /// Values become text without passing through `f64`; numerics keep their

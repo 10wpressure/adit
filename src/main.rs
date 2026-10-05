@@ -74,6 +74,9 @@ async fn main() -> Result<()> {
     if std::env::args().any(|a| a == "--stream-check") {
         return checks::stream::stream_check().await;
     }
+    if std::env::args().any(|a| a == "--index-check") {
+        return checks::index::index_check().await;
+    }
     if std::env::args().any(|a| a == "--structure-check") {
         return checks::structure::structure_check().await;
     }
