@@ -332,3 +332,140 @@ fn the_status_bar_does_not_repeat_the_leader_menu() {
     );
     assert_eq!(screen.matches("q quit").count(), 1, "{screen}");
 }
+
+fn preview_of(name: &str) -> crate::ui::Preview {
+    crate::ui::Preview {
+        connection: "ch-dev".into(),
+        database: "adit_dev".into(),
+        qualifier: "adit_dev".into(),
+        name: name.into(),
+    }
+}
+
+fn columns() -> QueryResult {
+    QueryResult {
+        columns: vec![
+            ("name".into(), "String".into()),
+            ("type".into(), "String".into()),
+            ("nullable".into(), "String".into()),
+            ("key".into(), "String".into()),
+        ],
+        rows: vec![vec!["id".into(), "UInt32".into(), "NO".into(), "PK".into()]],
+        ..Default::default()
+    }
+}
+
+/// The rule the whole preview design turns on. Telescope previews a file
+/// read, which is free; this is a query against a database, so holding a
+/// movement key down must not become one round trip per row.
+#[tokio::test]
+async fn moving_the_selection_does_not_fetch() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    indexed(&mut a);
+    press(&mut a, " f");
+
+    // the tick armed when the picker opened
+    let stale = a.preview_generation;
+    let first = a.selected_preview().expect("something selected");
+
+    press_keys(&mut a, &[KeyEvent::from(KeyCode::Down)]);
+    press_keys(&mut a, &[KeyEvent::from(KeyCode::Down)]);
+    assert!(
+        a.preview_generation > stale,
+        "moving must invalidate the tick in flight"
+    );
+
+    // the stale tick arrives: it must query nothing
+    let g = a.origin("ch-dev");
+    apply_t(&mut a, Msg::Work(g, Work::PreviewDue(stale, first)));
+    assert!(
+        a.preview_fetching.is_none(),
+        "a tick for a row you have left started a query"
+    );
+
+    // the current one does
+    let now = a.preview_generation;
+    let here = a.selected_preview().expect("something selected");
+    let g = a.origin("ch-dev");
+    apply_t(&mut a, Msg::Work(g, Work::PreviewDue(now, here.clone())));
+    assert_eq!(a.preview_fetching, Some(here));
+}
+
+/// Typing moves the selection as surely as the arrows do.
+#[tokio::test]
+async fn typing_invalidates_the_tick_in_flight() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    indexed(&mut a);
+    press(&mut a, " f");
+    let stale = a.preview_generation;
+
+    press(&mut a, "sess");
+    assert!(a.preview_generation > stale);
+    let first = preview_of("orders");
+    let g = a.origin("ch-dev");
+    apply_t(&mut a, Msg::Work(g, Work::PreviewDue(stale, first)));
+    assert!(a.preview_fetching.is_none());
+}
+
+/// A picker is walked back and forth, so the second visit costs nothing.
+#[tokio::test]
+async fn a_known_preview_is_not_fetched_again() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    indexed(&mut a);
+    press(&mut a, " f");
+    let what = a.selected_preview().expect("something selected");
+    a.previews.insert(what.clone(), Ok(columns()));
+
+    let now = a.preview_generation;
+    let g = a.origin("ch-dev");
+    apply_t(&mut a, Msg::Work(g, Work::PreviewDue(now, what)));
+    assert!(
+        a.preview_fetching.is_none(),
+        "it queried for something it already had"
+    );
+}
+
+#[tokio::test]
+async fn the_preview_shows_columns_and_never_rows() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    indexed(&mut a);
+    press(&mut a, " f");
+    let what = a.selected_preview().expect("something selected");
+    a.previews.insert(what, Ok(columns()));
+
+    let screen = render(&mut a, 140, 40);
+    assert!(screen.contains("UInt32"), "no columns drawn:\n{screen}");
+    assert!(screen.contains("PK"), "{screen}");
+}
+
+/// A preview that failed says why, rather than looking like a table with
+/// no columns.
+#[tokio::test]
+async fn a_failed_preview_says_so() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    indexed(&mut a);
+    press(&mut a, " f");
+    let what = a.selected_preview().expect("something selected");
+    a.previews.insert(what, Err("permission denied".into()));
+
+    let screen = render(&mut a, 140, 40);
+    assert!(screen.contains("permission denied"), "{screen}");
+}
+
+/// Narrow terminals drop the preview rather than squeezing both halves
+/// into something neither of which can be read.
+#[tokio::test]
+async fn a_narrow_terminal_keeps_the_list_and_drops_the_preview() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    indexed(&mut a);
+    press(&mut a, " f");
+    let what = a.selected_preview().expect("something selected");
+    a.previews.insert(what, Ok(columns()));
+
+    let screen = render(&mut a, 70, 30);
+    assert!(screen.contains("orders"), "the list went too:\n{screen}");
+    assert!(
+        !screen.contains("UInt32"),
+        "the preview was squeezed in:\n{screen}"
+    );
+}

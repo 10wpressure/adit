@@ -101,6 +101,13 @@ schema you have never opened is still there. Type to rank, `⏎` opens it
 exactly as the tree does. The connection name is part of what you match,
 so `pg ord` narrows to one engine, and a space means "and".
 
+Whatever is highlighted shows its columns, types and keys beside the
+list. That is a catalog lookup, never a read of the table, and it waits
+for the cursor to settle before asking — holding a movement key down
+should not become one query per row against somebody's production
+server. Answers are kept for the session, so walking back costs nothing,
+and the pane is dropped rather than squeezed on a narrow terminal.
+
 On ClickHouse and MySQL that covers the whole server, unopened databases
 included. Postgres cannot read another database from one connection, so
 there it covers every schema of the database you are in, and the picker

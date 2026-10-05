@@ -53,6 +53,18 @@ struct Origin {
     epoch: Generation,
 }
 
+impl Origin {
+    /// For work that belongs to no connection. The preview messages carry
+    /// this because they are taken before the epoch guard; it must never
+    /// be used for anything the guard is meant to protect.
+    fn anywhere() -> Self {
+        Self {
+            profile: String::new(),
+            epoch: Generation::FIRST,
+        }
+    }
+}
+
 enum Msg {
     /// tagged with the connection it ran on
     Work(Origin, Work),
@@ -63,6 +75,26 @@ enum Msg {
 /// `(database, qualifier, name)` per table, and whether the row cap cut
 /// the list short.
 type Index = (Vec<(String, String, String)>, bool);
+
+/// Which table a preview is of. The connection is the profile, not the
+/// conn key, for the same reason candidates carry the profile.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Preview {
+    pub connection: String,
+    pub database: String,
+    pub qualifier: String,
+    pub name: String,
+}
+
+/// How long the selection must sit still before the preview is worth a
+/// round trip.
+///
+/// Telescope previews a file read, which is free and local. This is a
+/// query against a database, so holding `^N` down in a picker over a big
+/// server would be a denial of service we wrote. A tenth of a second is
+/// below the threshold where a pause is noticed and far above the rate
+/// a held key repeats at.
+const PREVIEW_AFTER: std::time::Duration = std::time::Duration::from_millis(120);
 
 enum Work {
     Databases(Vec<String>),
@@ -79,6 +111,13 @@ enum Work {
     /// picker for the rest of the session, and a short one looks exactly
     /// like a server with fewer tables.
     Index(Result<Index, String>),
+    /// the debounce expiring: the selection has been still long enough to
+    /// be worth a round trip. Carries the generation it was armed with, so
+    /// a tick for a selection you have already moved off is discarded
+    /// without querying anything.
+    PreviewDue(u64, Preview),
+    /// a preview's columns, for the table it was asked about
+    Previewed(Preview, Result<QueryResult, String>),
     /// a query outcome, success or failure — the one thing that clears
     /// `running`, so a catalog reply arriving mid-query cannot silently
     /// discard the handle that would have cancelled it
@@ -154,6 +193,14 @@ struct App {
     /// what to tell the user about an index, per connection: a failure, or
     /// a row cap that cut it short
     index_notes: HashMap<String, String>,
+    /// structure per previewed table, kept for the session. A picker is
+    /// walked back and forth, so the second visit should cost nothing.
+    pub(crate) previews: HashMap<Preview, Result<QueryResult, String>>,
+    /// bumped every time the selection moves, so a debounce tick armed for
+    /// the row you have left is discarded rather than queried
+    preview_generation: u64,
+    /// what a fetch is out for, so the pane can say so
+    pub(crate) preview_fetching: Option<Preview>,
     /// whole buffers you have had, which is not edtui's undo
     history: history::History,
     /// The active connection's query. The others are parked.
@@ -445,9 +492,10 @@ impl App {
             spawn_index(&db, tx, origin);
         }
         self.picker = Some(picker::Picker::new(candidates, ask.len()));
+        self.arm_preview(tx);
     }
 
-    fn picker_move(&mut self, up: bool) {
+    fn picker_move(&mut self, up: bool, tx: &mpsc::Sender<Msg>) {
         if let Some(p) = self.picker.as_mut() {
             if up {
                 p.up();
@@ -455,6 +503,45 @@ impl App {
                 p.down();
             }
         }
+        self.arm_preview(tx);
+    }
+
+    /// The selection changed. Arm a debounce for whatever is under it now,
+    /// and invalidate any tick already in flight.
+    pub(crate) fn arm_preview(&mut self, tx: &mpsc::Sender<Msg>) {
+        self.preview_fetching = None;
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        let Some(what) = self.selected_preview() else {
+            return;
+        };
+        if self.previews.contains_key(&what) {
+            return;
+        }
+        let (generation, tx) = (self.preview_generation, tx.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(PREVIEW_AFTER).await;
+            let _ = tx
+                .send(Msg::Work(
+                    Origin::anywhere(),
+                    Work::PreviewDue(generation, what),
+                ))
+                .await;
+        });
+    }
+
+    pub(crate) fn selected_preview(&self) -> Option<Preview> {
+        let picker::Target::Table {
+            connection,
+            database,
+            qualifier,
+            name,
+        } = &self.picker.as_ref()?.selected()?.target;
+        Some(Preview {
+            connection: connection.clone(),
+            database: database.clone(),
+            qualifier: qualifier.clone(),
+            name: name.clone(),
+        })
     }
 
     /// Where the tabs are, for the pane title.
@@ -590,6 +677,39 @@ fn index_arrived(app: &mut App, origin: &Origin, reply: Result<Index, String>) {
     }
 }
 
+/// The debounce expired. Fetch only if the selection has not moved since
+/// this tick was armed, and only if the answer is not already known.
+fn preview_due(app: &mut App, generation: u64, what: &Preview, tx: &mpsc::Sender<Msg>) {
+    if generation != app.preview_generation || app.previews.contains_key(what) {
+        return;
+    }
+    // the profile itself where it is bound to this database, and the
+    // secondary connection's key where it is not — the same choice
+    // `go_to_table` makes, for the same reason
+    let key = if app.dbs.contains_key(&what.connection) {
+        what.connection.clone()
+    } else {
+        crate::conn::conn_key(&what.connection, Some(&what.database))
+    };
+    let Some(db) = app.dbs.get(&key).cloned() else {
+        return;
+    };
+    app.preview_fetching = Some(what.clone());
+    let (tx, what) = (tx.clone(), what.clone());
+    tokio::spawn(async move {
+        // Structure, never rows. A preview that read data would make
+        // moving the cursor a scan of somebody's production table, and
+        // this is a catalog lookup — the same one `s` makes.
+        let reply = db
+            .structure(&what.qualifier, &what.name)
+            .await
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx
+            .send(Msg::Work(Origin::anywhere(), Work::Previewed(what, reply)))
+            .await;
+    });
+}
+
 /// Candidates for one connection.
 ///
 /// The connection is split back into its profile and database, because
@@ -643,6 +763,9 @@ fn build_app(
         index: HashMap::new(),
         failed_index: HashSet::new(),
         index_notes: HashMap::new(),
+        previews: HashMap::new(),
+        preview_generation: 0,
+        preview_fetching: None,
         history: history::History::with_limit(history_limit),
         editor: EditorState::new(Lines::from("SELECT 1")),
         tabs: HashMap::new(),
@@ -776,6 +899,19 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
         Msg::Closed(names) => return swept(app, &names),
         Msg::Work(o, work) => (o, work),
     };
+    // The picker's previews answer to their own generation rather than to
+    // a connection's epoch — they are keyed by table, and `preview_due`
+    // checks the connection is still open before it queries anything — so
+    // they are taken before the epoch guard rather than carrying an origin
+    // that would mean nothing.
+    match work {
+        Work::PreviewDue(generation, what) => return preview_due(app, generation, &what, tx),
+        Work::Previewed(what, reply) => {
+            app.previews.insert(what, reply);
+            return;
+        }
+        _ => {}
+    }
     // a reply from a connection that has since been closed, reopened or
     // swapped. Replies from *other* live connections are wanted, and are
     // routed to their own catalog below.
@@ -783,6 +919,8 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
         return;
     }
     match work {
+        // taken above, before the epoch guard
+        Work::PreviewDue(..) | Work::Previewed(..) => {}
         Work::Query(r) => {
             app.busy = false;
             app.running = None;

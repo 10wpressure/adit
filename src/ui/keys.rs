@@ -533,14 +533,15 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
 fn picker_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>, ctrl: bool) {
     match k.code {
         KeyCode::Esc => app.picker = None,
-        KeyCode::Down => app.picker_move(false),
-        KeyCode::Up => app.picker_move(true),
-        KeyCode::Char('n') if ctrl => app.picker_move(false),
-        KeyCode::Char('p') if ctrl => app.picker_move(true),
+        KeyCode::Down => app.picker_move(false, tx),
+        KeyCode::Up => app.picker_move(true, tx),
+        KeyCode::Char('n') if ctrl => app.picker_move(false, tx),
+        KeyCode::Char('p') if ctrl => app.picker_move(true, tx),
         KeyCode::Backspace => {
             if let Some(p) = app.picker.as_mut() {
                 p.pop();
             }
+            app.arm_preview(tx);
         }
         KeyCode::Enter => {
             let chosen = app.picker.as_ref().and_then(|p| p.selected()).cloned();
@@ -564,6 +565,9 @@ fn picker_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>, ctrl: bool) {
             if let Some(p) = app.picker.as_mut() {
                 p.push(c);
             }
+            // typing moves the selection as surely as the arrows do: the
+            // row under it is a different table now
+            app.arm_preview(tx);
         }
         _ => {}
     }

@@ -595,7 +595,20 @@ fn draw_picker(f: &mut Frame, app: &App, screen: Rect) {
         rows[0],
     );
 
-    let window = rows[1].height.saturating_sub(2) as usize;
+    // The preview is the half that makes a picker better than a list, and
+    // it is also the half that costs a round trip, so it is dropped rather
+    // than squeezed when there is no room for both.
+    let (list_area, preview_area) = if rows[1].width >= 80 {
+        let halves = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .split(rows[1]);
+        (halves[0], Some(halves[1]))
+    } else {
+        (rows[1], None)
+    };
+
+    let window = list_area.height.saturating_sub(2) as usize;
     let first = p.at().saturating_sub(window.saturating_sub(1));
     let items: Vec<ListItem> = p
         .hits()
@@ -622,9 +635,72 @@ fn draw_picker(f: &mut Frame, app: &App, screen: Rect) {
                     .title(title),
             )
             .highlight_style(app.theme.selection(true)),
-        rows[1],
+        list_area,
         &mut ListState::default().with_selected(p.at().checked_sub(first)),
     );
+
+    if let Some(area) = preview_area {
+        draw_preview(f, app, area);
+    }
+}
+
+/// The highlighted table's columns.
+///
+/// Structure, never rows. Telescope previews a file read, which is free;
+/// this is a query, so it shows the catalog lookup `s` makes and never
+/// touches the data — moving the cursor must not become a scan of
+/// somebody's production table.
+fn draw_preview(f: &mut Frame, app: &App, area: Rect) {
+    let Some(what) = app.selected_preview() else {
+        return;
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(app.theme.border(false))
+        .title(format!(
+            " {}.{} ",
+            display(&what.qualifier),
+            display(&what.name)
+        ));
+
+    let body = match app.previews.get(&what) {
+        Some(Ok(r)) => r
+            .rows
+            .iter()
+            .map(|row| {
+                let name = row.first().map_or("", String::as_str);
+                let kind = row.get(1).map_or("", String::as_str);
+                let key = row.get(3).map_or("", String::as_str);
+                Line::from(vec![
+                    Span::raw(display(name).into_owned()),
+                    Span::styled(format!("  {}", display(kind)), app.theme.hint()),
+                    Span::styled(
+                        if key.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  {}", display(key))
+                        },
+                        app.theme.access(crate::db::Access::ReadOnly),
+                    ),
+                ])
+            })
+            .collect(),
+        Some(Err(why)) => vec![Line::from(Span::styled(
+            display(why).into_owned(),
+            app.theme.hint(),
+        ))],
+        // nothing has been asked for yet: the selection has not sat still
+        // long enough to be worth a round trip
+        None => vec![Line::from(Span::styled(
+            if app.preview_fetching.as_ref() == Some(&what) {
+                "reading columns…"
+            } else {
+                "…"
+            },
+            app.theme.hint(),
+        ))],
+    };
+    f.render_widget(Paragraph::new(body).block(block), area);
 }
 
 /// The leader menu, as a popup above the status bar.
