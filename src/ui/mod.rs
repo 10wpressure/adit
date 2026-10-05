@@ -13,6 +13,7 @@ pub mod complete;
 pub mod csv;
 mod draw;
 mod filter;
+pub mod form;
 pub mod history;
 mod keys;
 pub mod langmap;
@@ -118,6 +119,8 @@ enum Work {
     PreviewDue(u64, Preview),
     /// a preview's columns, for the table it was asked about
     Previewed(Preview, Result<QueryResult, String>),
+    /// a profile was written, or could not be: the name, or why not
+    ProfileSaved(Result<String, String>),
     /// a query outcome, success or failure — the one thing that clears
     /// `running`, so a catalog reply arriving mid-query cannot silently
     /// discard the handle that would have cancelled it
@@ -183,6 +186,10 @@ struct App {
     focus_query: bool,
     /// the overlay, while it is up
     picker: Option<picker::Picker>,
+    /// the add-or-edit-a-profile form, while it is up
+    form: Option<form::Form>,
+    /// a save is out: the connection is being tested, or the file written
+    saving: bool,
     /// every table per connection, fetched once. The tree's lazy fetch is
     /// right for browsing and wrong for searching, so the picker keeps its
     /// own and they do not share a cache.
@@ -279,6 +286,8 @@ pub(crate) enum Pending {
     Reopen(Access),
     /// let go of this connection, cancelling the query it is running
     Disconnect(String),
+    /// remove this profile from the config file
+    DeleteProfile(String),
     /// write the reference config at this path, where there is none.
     /// The path is carried rather than recomputed so the question and
     /// the action cannot disagree about which file they mean.
@@ -641,6 +650,110 @@ impl Default for Settings {
     }
 }
 
+/// The save landed, or did not.
+fn profile_saved(app: &mut App, r: Result<String, String>) {
+    app.saving = false;
+    match r {
+        Ok(name) => {
+            app.form = None;
+            app.status = format!("saved {name}");
+        }
+        // the form stays open with what was typed in it: a refused save is
+        // something to correct, not something to retype
+        Err(why) => {
+            if let Some(f) = app.form.as_mut() {
+                f.error = Some(why.clone());
+            }
+            app.status = why;
+        }
+    }
+}
+
+/// Write the form's profile, optionally testing the connection first.
+///
+/// The test comes before the write, as the task asked, and is skippable
+/// because a server being down does not make the profile wrong — the
+/// footer says which key does which.
+fn save_profile(
+    app: &mut App,
+    reg: &Arc<Mutex<Registry>>,
+    tx: &mpsc::Sender<Msg>,
+    test_first: bool,
+) {
+    let Some(form) = app.form.as_mut() else {
+        return;
+    };
+    // validated here rather than in the task, so a draft that was never
+    // going to be written does not cost a connection attempt
+    if let Err(e) = form.draft.validate() {
+        let why = format!("{e:#}");
+        form.error = Some(why.clone());
+        app.status = why;
+        return;
+    }
+    let draft = form.draft.clone();
+    let replacing = form.editing.clone();
+    app.saving = true;
+    app.status = if test_first {
+        format!("testing {}…", draft.name.trim())
+    } else {
+        format!("saving {}…", draft.name.trim())
+    };
+
+    let (reg, tx) = (reg.clone(), tx.clone());
+    let origin = app.origin(&app.active);
+    let path = crate::config::Config::path();
+    tokio::spawn(async move {
+        let name = draft.name.trim().to_owned();
+        if test_first && let Err(e) = test_connection(&draft).await {
+            let work = Work::ProfileSaved(Err(format!(
+                "{e:#} — ^S saves it anyway if the server is simply down"
+            )));
+            let _ = tx.send(Msg::Work(origin, work)).await;
+            return;
+        }
+        if let Err(e) = crate::config_edit::upsert(&path, &draft, replacing.as_deref()) {
+            let work = Work::ProfileSaved(Err(format!("{e:#}")));
+            let _ = tx.send(Msg::Work(origin, work)).await;
+            return;
+        }
+        // read back rather than trusting what was written, as
+        // `create_config` does, so the profile is usable without a restart
+        let work = match crate::config::Config::load(&path) {
+            Ok(cfg) => {
+                let mut guard = reg.lock().await;
+                guard.adopt(cfg);
+                let rows = guard.rows();
+                drop(guard);
+                let _ = tx
+                    .send(Msg::Work(origin.clone(), Work::Profiles(rows)))
+                    .await;
+                Work::ProfileSaved(Ok(name))
+            }
+            Err(e) => {
+                Work::ProfileSaved(Err(format!("wrote it, but could not read it back: {e:#}")))
+            }
+        };
+        let _ = tx.send(Msg::Work(origin, work)).await;
+    });
+}
+
+/// Open a connection with this draft and immediately let go of it.
+///
+/// A whole `Registry` holding only this profile, so the attempt cannot
+/// touch or disturb any connection that is already open, and so the
+/// read-only guarantee is established by the same constructor every other
+/// connection goes through.
+async fn test_connection(draft: &crate::config_edit::Draft) -> anyhow::Result<()> {
+    let name = draft.name.trim().to_owned();
+    let mut cfg = crate::config::Config::default();
+    cfg.profiles.insert(name.clone(), draft.to_profile());
+    let mut probe = Registry::new(cfg);
+    let db = probe.acquire(&name).await?;
+    db.close().await;
+    Ok(())
+}
+
 /// One connection's index arrived, or did not.
 fn index_arrived(app: &mut App, origin: &Origin, reply: Result<Index, String>) {
     app.busy = app.running.is_some();
@@ -760,6 +873,8 @@ fn build_app(
         fold_others,
         focus_query,
         picker: None,
+        form: None,
+        saving: false,
         index: HashMap::new(),
         failed_index: HashSet::new(),
         index_notes: HashMap::new(),
@@ -972,6 +1087,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             }
         }
         Work::Profiles(rows) => profiles_reloaded(app, rows),
+        Work::ProfileSaved(r) => profile_saved(app, r),
         Work::Status(s) => {
             app.busy = app.running.is_some();
             app.status = s;
@@ -1607,9 +1723,47 @@ fn answer(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, yes
             app.status = format!("left {profile} alone");
         }
         (true, Pending::CreateConfig(path)) => create_config(app, reg, tx, path),
+        (true, Pending::DeleteProfile(name)) => delete_profile(app, reg, tx, &name),
+        (false, Pending::DeleteProfile(name)) => app.status = format!("kept {name}"),
         (false, Pending::Reopen(_)) => app.status = format!("left {}", verbose(app.access)),
         (false, Pending::CreateConfig(_)) => app.status = "left it alone".into(),
     }
+}
+
+/// Remove a profile from the config file and reload.
+fn delete_profile(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, name: &str) {
+    let path = crate::config::Config::path();
+    if let Err(e) = crate::config_edit::remove(&path, name) {
+        app.status = format!("{e:#}");
+        return;
+    }
+    app.status = format!("deleted {name}");
+    reload_profiles(reg, tx, app.origin(&app.active), path);
+}
+
+/// Read the config back and hand the registry the new profile list.
+///
+/// Read back rather than trusting what was written, as `create_config`
+/// does: a file adit wrote that does not parse is a bug worth hearing
+/// about from the same path a hand-edited one would report it.
+fn reload_profiles(
+    reg: &Arc<Mutex<Registry>>,
+    tx: &mpsc::Sender<Msg>,
+    origin: Origin,
+    path: std::path::PathBuf,
+) {
+    let (reg, tx) = (reg.clone(), tx.clone());
+    tokio::spawn(async move {
+        let work = match crate::config::Config::load(&path) {
+            Ok(cfg) => {
+                let mut guard = reg.lock().await;
+                guard.adopt(cfg);
+                Work::Profiles(guard.rows())
+            }
+            Err(e) => Work::Status(format!("wrote it, but could not read it back: {e:#}")),
+        };
+        let _ = tx.send(Msg::Work(origin, work)).await;
+    });
 }
 
 /// Offer to write a config when there is none.

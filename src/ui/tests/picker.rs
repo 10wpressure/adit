@@ -469,3 +469,35 @@ async fn a_narrow_terminal_keeps_the_list_and_drops_the_preview() {
         "the preview was squeezed in:\n{screen}"
     );
 }
+
+/// The popup belongs to the status bar, not to the screen. Anchored to the
+/// screen it sat at column zero and punched a hole through the connections
+/// tree — which reads as a drawing bug rather than as a menu.
+#[test]
+fn the_leader_popup_stays_out_of_the_catalog_pane() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    press(&mut a, " ");
+    let screen = render(&mut a, 120, 30);
+
+    let row = screen
+        .lines()
+        .find(|l| l.contains("f find"))
+        .expect("the menu should be drawn");
+    let at = row.find("f find").expect("found above");
+    assert!(
+        at >= 34,
+        "the popup starts at column {at}, inside the 34-column catalog:\n{screen}"
+    );
+
+    // and the catalog's own border is still whole down the left edge
+    let broken: Vec<usize> = screen
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.starts_with('│') && !l.starts_with('┌') && !l.starts_with('└'))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        broken.is_empty(),
+        "the catalog's left border is broken on rows {broken:?}:\n{screen}"
+    );
+}

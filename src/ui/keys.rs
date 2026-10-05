@@ -64,10 +64,13 @@ fn is_text(app: &App) -> bool {
     if app.confirm.is_some() || app.leader {
         return false;
     }
-    // the picker's prompt is a text field over the whole application, so
-    // it answers before the focused pane does
+    // the picker's prompt and the form's rows are text fields over the
+    // whole application, so they answer before the focused pane does
     if app.picker.is_some() {
         return true;
+    }
+    if let Some(f) = app.form.as_ref() {
+        return f.current().is_text();
     }
     match app.focus {
         Focus::Editor => matches!(app.editor.mode, EditorMode::Insert | EditorMode::Search),
@@ -124,6 +127,7 @@ pub fn quits(app: &App, k: &KeyEvent) -> bool {
         app.focus == Focus::Catalog && app.workspace.filter.as_ref().is_some_and(|f| f.typing);
     app.confirm.is_none()
         && app.picker.is_none()
+        && app.form.is_none()
         && !typing
         && !filtering
         && k.code == KeyCode::Char('q')
@@ -146,6 +150,10 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
     // what it means elsewhere while this is up
     if app.picker.is_some() {
         picker_key(app, k, tx, ctrl);
+        return;
+    }
+    if app.form.is_some() {
+        form_key(app, k, reg, tx, ctrl);
         return;
     }
     // a pending leader owns the next key, and esc takes it back
@@ -431,6 +439,37 @@ fn structure(app: &mut App, tx: &mpsc::Sender<Msg>) {
     spawn_structure(&db, tx, qualifier, name, origin);
 }
 
+/// `e` on a connection row: open the form on that profile.
+fn edit_profile(app: &mut App) {
+    let Some((profile, _)) = cursor(app) else {
+        app.status = "nothing selected".into();
+        return;
+    };
+    // the base profile, not a secondary database's connection key: there
+    // is no config entry for `pg-dev/analytics`
+    let (profile, _) = crate::conn::split_conn(&profile);
+    // read it out of the file rather than out of the registry: the file
+    // is what is about to be rewritten, so it is what should be shown
+    let path = crate::config::Config::path();
+    match crate::config_edit::draft_from(&path, profile) {
+        Ok(draft) => app.form = Some(crate::ui::form::Form::editing(profile, draft)),
+        Err(e) => app.status = format!("{e:#}"),
+    }
+}
+
+/// `E` on a connection row: remove it from the config, having asked.
+fn delete_profile(app: &mut App) {
+    let Some((profile, _)) = cursor(app) else {
+        app.status = "nothing selected".into();
+        return;
+    };
+    let (profile, _) = crate::conn::split_conn(&profile);
+    app.confirm = Some(crate::ui::Confirm {
+        question: format!("delete the profile {profile} from the config?  y / n"),
+        action: crate::ui::Pending::DeleteProfile(profile.to_owned()),
+    });
+}
+
 fn cursor(app: &App) -> Option<(String, Option<usize>)> {
     let row = app.workspace.row()?;
     Some(match row.kind {
@@ -511,6 +550,11 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
             }
         }
         KeyCode::Char('s') => structure(app, tx),
+        KeyCode::Char('a') => app.form = Some(crate::ui::form::Form::adding()),
+        KeyCode::Char('e') => edit_profile(app),
+        // capital, and it asks: this is the one key here that deletes
+        // something off disk rather than letting go of a socket
+        KeyCode::Char('E') => delete_profile(app),
         KeyCode::Char('r') => reload(app, tx),
         // `x`, not `d`: in vim `d` is delete, and a key that reads as
         // "destroy this" for something that is only "let go of the
@@ -521,6 +565,64 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
         },
         KeyCode::Enter | KeyCode::Char('o') => open_row(app, reg, tx),
         _ => {}
+    }
+}
+
+/// The form's own keymap.
+///
+/// `⇥` moves between rows rather than `j`/`k`, because most of the rows
+/// are text and those are letters — the same reason the picker uses the
+/// arrows. `␣` cycles a row that is a choice rather than a field, which
+/// is unambiguous precisely because those rows do not take text.
+fn form_key(
+    app: &mut App,
+    k: KeyEvent,
+    reg: &Arc<Mutex<Registry>>,
+    tx: &mpsc::Sender<Msg>,
+    ctrl: bool,
+) {
+    // a save is out: let it land rather than queueing a second one
+    if app.saving && !matches!(k.code, KeyCode::Esc) {
+        return;
+    }
+    let text_row = app.form.as_ref().is_some_and(|f| f.current().is_text());
+    match k.code {
+        KeyCode::Esc => {
+            app.form = None;
+            app.status.clear();
+        }
+        KeyCode::Tab | KeyCode::Down => form_mut(app, crate::ui::form::Form::next),
+        KeyCode::BackTab | KeyCode::Up => form_mut(app, crate::ui::form::Form::previous),
+        KeyCode::Char('n') if ctrl => form_mut(app, crate::ui::form::Form::next),
+        KeyCode::Char('p') if ctrl => form_mut(app, crate::ui::form::Form::previous),
+        KeyCode::Right => cycle(app, true),
+        KeyCode::Left => cycle(app, false),
+        KeyCode::Char(' ') if !text_row => cycle(app, true),
+        KeyCode::Enter => crate::ui::save_profile(app, reg, tx, true),
+        KeyCode::Char('s') if ctrl => crate::ui::save_profile(app, reg, tx, false),
+        KeyCode::Backspace => {
+            if let Some(f) = app.form.as_mut() {
+                f.pop();
+            }
+        }
+        KeyCode::Char(c) if !ctrl => {
+            if let Some(f) = app.form.as_mut() {
+                f.push(c);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn form_mut(app: &mut App, what: fn(&mut crate::ui::form::Form)) {
+    if let Some(f) = app.form.as_mut() {
+        what(f);
+    }
+}
+
+fn cycle(app: &mut App, forward: bool) {
+    if let Some(f) = app.form.as_mut() {
+        f.cycle(forward);
     }
 }
 

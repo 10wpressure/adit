@@ -191,7 +191,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_menu(f, app, right[0]);
     // the picker is modal, so it goes over everything and after everything
     draw_picker(f, app, f.area());
-    draw_leader(f, app, f.area());
+    draw_form(f, app, f.area());
+    draw_leader(f, app, right[2]);
     // both panes draw server-supplied text, which may be wide; re-send
     // each only when it actually changed
     // The workspace's own epoch, not the active catalog's: a reply
@@ -703,13 +704,100 @@ fn draw_preview(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(body).block(block), area);
 }
 
-/// The leader menu, as a popup above the status bar.
+/// The add-or-edit-a-profile form.
+///
+/// The password row says what it wants — a command, or a variable name —
+/// rather than leaving someone to hunt for a password box that does not
+/// exist. There is nowhere in `Draft` to put one, and the form saying so
+/// plainly is the difference between a design decision and a missing
+/// feature.
+fn draw_form(f: &mut Frame, app: &App, screen: Rect) {
+    let Some(form) = app.form.as_ref() else {
+        return;
+    };
+    let fields = form.fields();
+    let height = u16::try_from(fields.len()).unwrap_or(8) + 6;
+    let area = centred(screen, screen.width.saturating_sub(10).min(76), height);
+    f.render_widget(Clear, area);
+
+    let title = match &form.editing {
+        Some(name) => format!(" edit {} ", display(name)),
+        None => " new profile ".to_string(),
+    };
+    let mut lines: Vec<Line> = fields
+        .iter()
+        .enumerate()
+        .map(|(i, &field)| {
+            let here = i == form.at();
+            let value = form.value(field);
+            let shown = if value.is_empty() && field.is_text() {
+                Span::styled(
+                    match field {
+                        crate::ui::form::Field::Url => "postgres://host:5432/db",
+                        crate::ui::form::Field::SecretValue => "gopass show -o db/name",
+                        _ => "—",
+                    },
+                    app.theme.hint(),
+                )
+            } else {
+                Span::raw(display(&value).into_owned())
+            };
+            Line::from(vec![
+                Span::styled(
+                    format!(" {:<14} ", field.label(&form.draft)),
+                    app.theme.hint(),
+                ),
+                shown,
+                // the cursor, on the row that is taking keys
+                Span::styled(
+                    if here && field.is_text() { "▏" } else { "" },
+                    app.theme.hint(),
+                ),
+            ])
+            .style(if here {
+                app.theme.selection(true)
+            } else {
+                Style::default()
+            })
+        })
+        .collect();
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        match &form.error {
+            Some(why) => format!(" {}", display(why)),
+            None if app.saving => " working…".into(),
+            None => " adit stores a reference to the password, never the password".into(),
+        },
+        app.theme.hint(),
+    )));
+
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(app.theme.border(true))
+                .title(title)
+                .title_bottom(Span::styled(
+                    " ⇥ next · ␣/←→ change · ⏎ test and save · ^S save · esc ",
+                    app.theme.hint(),
+                )),
+        ),
+        area,
+    );
+}
+
+/// The leader menu, as a popup sitting on the status bar it belongs to.
 ///
 /// Two rows since `␣f`: nine groups do not fit in one, and abbreviating
 /// the labels further would defeat the only documentation adit has. A
 /// popup rather than a taller status bar, so the panes do not jump every
 /// time the leader is pressed.
-fn draw_leader(f: &mut Frame, app: &App, screen: Rect) {
+///
+/// `status` is the bar's own area, not the whole screen. Anchored to the
+/// screen instead, it sat at column zero and punched a hole through the
+/// connections tree, which read as a drawing bug rather than a menu.
+fn draw_leader(f: &mut Frame, app: &App, status: Rect) {
     if !app.leader {
         return;
     }
@@ -717,12 +805,13 @@ fn draw_leader(f: &mut Frame, app: &App, screen: Rect) {
     // the menu is a handful of words; `the_menu_fits_a_narrow_terminal`
     // pins it under 76 columns, so this cannot overflow a u16
     let width = u16::try_from(top.chars().count().max(bottom.chars().count())).unwrap_or(u16::MAX);
-    let width = width.saturating_add(4);
+    let width = width.saturating_add(4).min(status.width);
+    let height = 4.min(status.y);
     let area = Rect {
-        x: screen.x,
-        y: screen.height.saturating_sub(7),
-        width: width.min(screen.width),
-        height: 4,
+        x: status.x,
+        y: status.y.saturating_sub(height),
+        width,
+        height,
     };
     f.render_widget(Clear, area);
     f.render_widget(

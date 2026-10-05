@@ -133,7 +133,17 @@ expands a database or loads a table; `x` lets go of a connection and
 asks first only if that would cancel a query it is running. `j`/`k`
 move, `/` filters across every connection at once, `s` shows a table's
 columns, types, nullability and keys, `y` copies the name, `r`
-refetches.
+refetches. `a` adds a profile, `e` edits the selected one, and `E` —
+capital, and it asks — removes it from the config.
+
+**Profiles** — the form writes one profile back into your config and
+leaves the rest of the file exactly as it was, comments included. There
+is no password box, and not because it is hidden: adit's config holds a
+*reference* to a credential, never the credential, so the form collects a
+command to run or a variable to read. A url with a password in it is
+refused against anything but loopback, for the same reason. `⏎` tests the
+connection before writing; `^S` writes without testing, for when the
+server is simply down.
 
 Opening a table takes you to the query pane, since `⏎` writes a `SELECT`
 and runs it and the next thing you want is to edit it; `[tree]

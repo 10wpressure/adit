@@ -30,9 +30,38 @@ pub enum Source {
     Command(String),
     /// the name of an environment variable holding it
     Env(String),
-    /// neither: adit asks at connect time
+    /// neither — the connection is made with an empty password.
+    ///
+    /// Not "ask at connect time", which is what this was called while it
+    /// was only a plan: adit owns the terminal and `one_of` returns an
+    /// empty secret rather than prompting, deliberately — see the note in
+    /// `run_secret_command` about a passphrase prompt that cannot reach
+    /// you. The name stays `None` so nothing reads as a promise to ask.
     #[default]
-    Prompt,
+    None,
+}
+
+impl Draft {
+    /// The profile this draft would become, for testing a connection with
+    /// it before anything is written.
+    pub fn to_profile(&self) -> crate::config::Profile {
+        crate::config::Profile {
+            backend: self.backend,
+            url: self.url.trim().to_owned(),
+            user: self.user.trim().to_owned(),
+            database: self.database.trim().to_owned(),
+            password_command: match &self.secret {
+                Source::Command(c) => Some(c.trim().to_owned()),
+                _ => None,
+            },
+            password_env: match &self.secret {
+                Source::Env(v) => Some(v.trim().to_owned()),
+                _ => None,
+            },
+            read_only: self.read_only,
+            ..crate::config::Profile::default()
+        }
+    }
 }
 
 /// A profile as the form collects it. Deliberately not `config::Profile`:
@@ -58,7 +87,7 @@ impl Default for Draft {
             url: String::new(),
             user: String::new(),
             database: String::new(),
-            secret: Source::Prompt,
+            secret: Source::None,
             read_only: None,
         }
     }
@@ -133,15 +162,66 @@ impl Draft {
                     "that is a variable *name*, not an assignment: `{v}`"
                 );
             }
-            Source::Prompt => {}
+            Source::None => {}
         }
         Ok(())
     }
 }
 
+/// Read one profile out of the file as a draft the form can hold.
+///
+/// Refuses a profile the form cannot represent. `config::Profile` gives
+/// every field three spellings — the value, a `_command` and an `_env` —
+/// and the form offers only the literal one for all of them except the
+/// password. Opening such a profile and saving it would quietly drop the
+/// `url_command` that makes it work, so it is not opened at all.
+pub fn draft_from(path: &Path, name: &str) -> Result<Draft> {
+    let cfg = crate::config::Config::load(path)?;
+    let p = cfg
+        .profiles
+        .get(name)
+        .with_context(|| format!("there is no profile called `{name}` in {}", path.display()))?;
+
+    let indirect = [
+        ("url_command", p.url_command.is_some()),
+        ("url_env", p.url_env.is_some()),
+        ("user_command", p.user_command.is_some()),
+        ("user_env", p.user_env.is_some()),
+    ];
+    let used: Vec<&str> = indirect
+        .iter()
+        .filter(|(_, set)| *set)
+        .map(|(k, _)| *k)
+        .collect();
+    ensure!(
+        used.is_empty(),
+        "`{name}` uses {}, which this form cannot show — editing it here \
+         would drop it. Edit the file directly.",
+        used.join(" and ")
+    );
+
+    Ok(Draft {
+        name: name.to_owned(),
+        backend: p.backend,
+        url: p.url.clone(),
+        user: p.user.clone(),
+        database: p.database.clone(),
+        secret: match (&p.password_command, &p.password_env) {
+            (Some(c), _) => Source::Command(c.clone()),
+            (_, Some(v)) => Source::Env(v.clone()),
+            _ => Source::None,
+        },
+        read_only: p.read_only,
+    })
+}
+
 /// Add or replace one profile, leaving everything else in the file exactly
 /// as it was.
-pub fn upsert(path: &Path, draft: &Draft) -> Result<()> {
+/// `replacing` is the profile this draft opened on, when it is an edit.
+/// A rename removes the old entry in the *same* document as it writes the
+/// new one: two writes could be interrupted between them, and the state
+/// that leaves is the old profile gone and the new one absent.
+pub fn upsert(path: &Path, draft: &Draft, replacing: Option<&str>) -> Result<()> {
     draft.validate()?;
     let mut doc = read_doc(path)?;
     let name = draft.name.trim();
@@ -179,7 +259,13 @@ pub fn upsert(path: &Path, draft: &Draft) -> Result<()> {
     match &draft.secret {
         Source::Command(c) => t["password_command"] = toml_edit::value(c.trim()),
         Source::Env(v) => t["password_env"] = toml_edit::value(v.trim()),
-        Source::Prompt => {}
+        Source::None => {}
+    }
+
+    if let Some(old) = replacing.filter(|o| *o != name)
+        && let Some(t) = doc.get_mut("profiles").and_then(|p| p.as_table_mut())
+    {
+        t.remove(old);
     }
 
     write_atomically(path, &doc.to_string())
@@ -317,7 +403,7 @@ user = "me"
         let path = scratch("roundtrip");
         std::fs::write(&path, HAND_WRITTEN).expect("write");
 
-        upsert(&path, &draft("my-dev")).expect("upsert");
+        upsert(&path, &draft("my-dev"), None).expect("upsert");
         let after = written(&path);
 
         assert!(after.contains("# My databases."), "the header comment went");
@@ -347,7 +433,7 @@ user = "me"
     #[test]
     fn only_a_reference_to_the_secret_is_written() {
         let path = scratch("reference");
-        upsert(&path, &draft("my-dev")).expect("upsert");
+        upsert(&path, &draft("my-dev"), None).expect("upsert");
         let after = written(&path);
 
         assert!(after.contains(r#"password_command = "gopass show -o db/my""#));
@@ -364,12 +450,12 @@ user = "me"
     #[test]
     fn changing_the_secret_source_clears_the_previous_one() {
         let path = scratch("switch");
-        upsert(&path, &draft("my-dev")).expect("first");
+        upsert(&path, &draft("my-dev"), None).expect("first");
         assert!(written(&path).contains("password_command"));
 
         let mut d = draft("my-dev");
         d.secret = Source::Env("ADIT_MY_PW".into());
-        upsert(&path, &d).expect("second");
+        upsert(&path, &d, None).expect("second");
         let after = written(&path);
         assert!(after.contains(r#"password_env = "ADIT_MY_PW""#));
         assert!(
@@ -378,8 +464,8 @@ user = "me"
         );
 
         let mut d = draft("my-dev");
-        d.secret = Source::Prompt;
-        upsert(&path, &d).expect("third");
+        d.secret = Source::None;
+        upsert(&path, &d, None).expect("third");
         let after = written(&path);
         assert!(!after.contains("password_env"), "{after}");
         assert!(!after.contains("password_command"), "{after}");
@@ -418,7 +504,7 @@ user = "me"
     #[test]
     fn the_file_is_not_world_readable() {
         let path = scratch("perms");
-        upsert(&path, &draft("my-dev")).expect("upsert");
+        upsert(&path, &draft("my-dev"), None).expect("upsert");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -438,7 +524,7 @@ user = "me"
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).expect("chmod");
-            upsert(&path, &draft("my-dev")).expect("upsert");
+            upsert(&path, &draft("my-dev"), None).expect("upsert");
             let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
             assert!(
                 mode <= 0o600,
@@ -457,12 +543,12 @@ user = "me"
 
         let mut d = draft("my-dev");
         d.url = "postgres://me:hunter2@db.example/app".into();
-        upsert(&path, &d).expect_err("it should refuse");
+        upsert(&path, &d, None).expect_err("it should refuse");
         assert_eq!(written(&path), HAND_WRITTEN, "the file changed anyway");
 
         let mut d = draft("");
         d.name = "  ".into();
-        upsert(&path, &d).expect_err("a nameless profile");
+        upsert(&path, &d, None).expect_err("a nameless profile");
         assert_eq!(written(&path), HAND_WRITTEN);
     }
 
@@ -493,7 +579,7 @@ user = "me"
         d.backend = Backend::ClickHouse;
         d.url = "http://ch2.example:8123".into();
         d.user = "someone-else".into();
-        upsert(&path, &d).expect("upsert");
+        upsert(&path, &d, None).expect("upsert");
 
         let cfg: crate::config::Config = toml::from_str(&written(&path)).expect("valid");
         assert_eq!(cfg.profiles["ch-dev"].url, "http://ch2.example:8123");
@@ -502,6 +588,65 @@ user = "me"
             cfg.profiles["pg-dev"].url, "postgres://pg.example:5432/app",
             "the neighbour changed"
         );
+    }
+
+    /// A rename is one write, not a remove and an add: two writes can be
+    /// interrupted between them, and that leaves the old profile gone and
+    /// the new one absent — every connection in it lost.
+    #[test]
+    fn a_rename_removes_the_old_entry_in_the_same_write() {
+        let path = scratch("rename");
+        std::fs::write(&path, HAND_WRITTEN).expect("write");
+
+        let mut d = draft("pg-prod");
+        d.backend = Backend::Postgres;
+        upsert(&path, &d, Some("pg-dev")).expect("upsert");
+
+        let after = written(&path);
+        assert!(
+            !after.contains("[profiles.pg-dev]"),
+            "the old name stayed:\n{after}"
+        );
+        assert!(after.contains("[profiles.pg-prod]"), "{after}");
+        assert!(after.contains("[profiles.ch-dev]"), "a bystander went");
+
+        let cfg: crate::config::Config = toml::from_str(&after).expect("valid");
+        assert_eq!(cfg.profiles.len(), 2);
+    }
+
+    /// Editing without renaming must not remove anything.
+    #[test]
+    fn editing_under_the_same_name_keeps_it() {
+        let path = scratch("same-name");
+        std::fs::write(&path, HAND_WRITTEN).expect("write");
+        let mut d = draft("pg-dev");
+        d.backend = Backend::Postgres;
+        upsert(&path, &d, Some("pg-dev")).expect("upsert");
+
+        let cfg: crate::config::Config = toml::from_str(&written(&path)).expect("valid");
+        assert_eq!(cfg.profiles.len(), 2);
+        assert_eq!(cfg.profiles["pg-dev"].user, "me");
+    }
+
+    /// What the form would test a connection with, before writing it.
+    #[test]
+    fn the_draft_becomes_a_profile_with_the_source_in_the_right_field() {
+        let d = draft("x");
+        let p = d.to_profile();
+        assert_eq!(p.password_command.as_deref(), Some("gopass show -o db/my"));
+        assert_eq!(p.password_env, None);
+
+        let mut d = draft("x");
+        d.secret = Source::Env("ADIT_PW".into());
+        let p = d.to_profile();
+        assert_eq!(p.password_env.as_deref(), Some("ADIT_PW"));
+        assert_eq!(p.password_command, None);
+
+        let mut d = draft("x");
+        d.secret = Source::None;
+        let p = d.to_profile();
+        assert_eq!(p.password_command, None);
+        assert_eq!(p.password_env, None);
     }
 
     #[test]
@@ -528,8 +673,8 @@ user = "me"
         d.user = String::new();
         d.database = "  ".into();
         d.read_only = None;
-        d.secret = Source::Prompt;
-        upsert(&path, &d).expect("upsert");
+        d.secret = Source::None;
+        upsert(&path, &d, None).expect("upsert");
 
         let after = written(&path);
         assert!(!after.contains("user ="), "{after}");
@@ -541,7 +686,7 @@ user = "me"
     fn a_missing_file_is_created_rather_than_refused() {
         let path = scratch("missing");
         let _ = std::fs::remove_file(&path);
-        upsert(&path, &draft("first")).expect("upsert");
+        upsert(&path, &draft("first"), None).expect("upsert");
         let cfg: crate::config::Config = toml::from_str(&written(&path)).expect("valid");
         assert_eq!(cfg.profiles.len(), 1);
     }
@@ -552,7 +697,7 @@ user = "me"
     #[test]
     fn no_temporary_file_is_left_behind() {
         let path = scratch("temp");
-        upsert(&path, &draft("my-dev")).expect("upsert");
+        upsert(&path, &draft("my-dev"), None).expect("upsert");
         let dir = path.parent().expect("parent");
         let strays: Vec<_> = std::fs::read_dir(dir)
             .expect("read dir")
