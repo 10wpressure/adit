@@ -1038,6 +1038,9 @@ pub async fn run(
             restore.now();
             let outcome = edit_config_file();
             terminal = ratatui::init();
+            // the guard was spent by the `now` above, and `init` has just
+            // taken the terminal again
+            restore.rearm();
             terminal.clear()?;
             match outcome {
                 Ok(()) => {

@@ -32,10 +32,27 @@ impl Restore {
     /// Restore now rather than at the end of the scope, so anything printed
     /// afterwards — a cancellation that could not be confirmed, say — lands
     /// on the user's actual screen. Idempotent.
-    pub fn now(&self) {
+    ///
+    /// Returns whether it did anything, which is what makes the arming
+    /// testable without a terminal to look at.
+    pub fn now(&self) -> bool {
         if self.armed.replace(false) {
             ratatui::restore();
+            return true;
         }
+        false
+    }
+
+    /// The terminal was taken again after a `now`, so the guard has
+    /// something to put back once more.
+    ///
+    /// Without this, handing the terminal to `$EDITOR` and coming back
+    /// left the guard spent: adit re-entered the alternate screen and
+    /// then never left it, so the shell drew its prompt onto adit's last
+    /// frame. It looked like a redraw bug and reproduced "only
+    /// sometimes" — only in sessions where `␣p` had been pressed.
+    pub fn rearm(&self) {
+        self.armed.set(true);
     }
 }
 
@@ -64,8 +81,13 @@ mod tests {
         let guard = Restore::install();
         // restoring twice must be harmless: the explicit call and the drop
         // both run on a clean exit
-        guard.now();
-        guard.now();
+        assert!(guard.now(), "the first restore did nothing");
+        assert!(!guard.now(), "it restored twice");
+
+        // and taking the terminal again arms it again, or adit leaves the
+        // alternate screen up after `␣p`
+        guard.rearm();
+        assert!(guard.now(), "the guard stayed spent after rearm");
 
         let panicked = std::panic::catch_unwind(|| panic!("inside the tui")).is_err();
         drop(guard);
