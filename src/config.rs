@@ -57,7 +57,7 @@ pub enum Backend {
     Sqlite,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Profile {
     pub backend: Backend,
     /// Every field below comes in three spellings: the value, a `_command`

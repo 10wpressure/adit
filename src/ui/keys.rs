@@ -346,6 +346,7 @@ fn run_leader(
         Cmd::Find => app.open_picker(tx),
         Cmd::NewTab => app.tab(crate::ui::TabAction::New),
         Cmd::CloseTab => app.ask_close_tab(),
+        Cmd::WriteQuery => crate::ui::write_query(app),
         Cmd::GoTab(n) => app.tab(crate::ui::TabAction::Go(n)),
         Cmd::Quit => app.quit = true,
     }

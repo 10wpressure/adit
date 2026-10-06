@@ -47,6 +47,8 @@ pub enum Cmd {
     /// a new query buffer on this connection
     NewTab,
     CloseTab,
+    /// write the query in front of you to a file
+    WriteQuery,
     /// `␣1`-`␣9`, the tab with that number
     GoTab(usize),
     Quit,
@@ -68,7 +70,11 @@ pub const KEYS: &[(char, Cmd, &str)] = &[
     (']', Cmd::HistoryForward, "newer"),
     ('f', Cmd::Find, "find"),
     ('t', Cmd::NewTab, "new tab"),
-    ('w', Cmd::CloseTab, "close tab"),
+    // `x`, not `w`: in vim `:w` writes, and a `␣w` that threw the buffer
+    // away was read as "save" by the first person to meet it. `x` is what
+    // the tree already uses for letting go of something.
+    ('x', Cmd::CloseTab, "close tab"),
+    ('w', Cmd::WriteQuery, "write the query to a file"),
     ('y', Cmd::CopyMessage, "message"),
     ('q', Cmd::Quit, "quit"),
 ];
@@ -99,7 +105,8 @@ pub fn lookup(c: char) -> Option<Cmd> {
 const MENU: &[(&str, &str)] = &[
     ("hjkl⇥", "pane"),
     ("f", "find"),
-    ("tw1-9", "tab"),
+    ("tx1-9", "tab"),
+    ("w", "write"),
     ("[]", "past"),
     ("p", "conf"),
     ("r", "ro/rw"),

@@ -84,13 +84,13 @@ pub fn caveats(r: &QueryResult) -> Vec<&'static str> {
 
 /// A filename nobody has to invent, in the directory they ran adit from,
 /// which is where a file is easiest to find again.
-pub fn filename(profile: &str) -> String {
+pub fn filename(profile: &str, ext: &str) -> String {
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let safe: String = profile
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    format!("adit-{safe}-{stamp}.csv")
+    format!("adit-{safe}-{stamp}.{ext}")
 }
 
 #[cfg(test)]
@@ -179,7 +179,7 @@ mod tests {
 
     #[test]
     fn a_filename_cannot_escape_its_directory() {
-        let name = filename("../../etc/pass wd");
+        let name = filename("../../etc/pass wd", "csv");
         assert!(!name.contains('/'), "{name}");
         assert!(!name.contains(".."), "{name}");
         assert!(name.starts_with("adit-"), "{name}");

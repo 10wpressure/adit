@@ -83,7 +83,7 @@ fn switching_tabs_clears_the_result_grid() {
 #[test]
 fn the_last_tab_will_not_close_and_keeps_its_text() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
-    press(&mut a, " w");
+    press(&mut a, " x");
     assert_eq!(a.sql(), "SELECT 1", "the refusal ate the buffer");
     assert!(a.status.contains("last tab"), "{}", a.status);
 }
@@ -94,7 +94,7 @@ fn closing_a_tab_lands_on_its_neighbour() {
     press(&mut a, " t");
     set_buffer(&mut a, "SELECT 2");
 
-    press(&mut a, " w");
+    press(&mut a, " x");
     press(&mut a, "y"); // tab 2 has a query in it, so it asks
     assert_eq!(a.sql(), "SELECT 1", "closing tab 2 should land on tab 1");
     assert!(render(&mut a, 100, 30).contains("query · NORMAL"));
@@ -190,7 +190,7 @@ fn a_refused_tab_command_leaves_focus_alone() {
     let mut a = app(Focus::Results, EditorMode::Normal);
     press(&mut a, " 5");
     assert_eq!(a.focus, Focus::Results);
-    press(&mut a, " w");
+    press(&mut a, " x");
     assert_eq!(a.focus, Focus::Results);
 }
 
@@ -362,7 +362,7 @@ fn the_reported_sequence_brings_the_query_back() {
     assert_eq!(a.tab_position(), (2, 2), "the new tab did not open");
     assert_eq!(a.sql(), "");
 
-    press(&mut a, " w");
+    press(&mut a, " x");
     assert_eq!(a.tab_position(), (1, 1), "the tab did not close");
     assert_eq!(a.sql(), "SELECT mine", "the query was lost");
 }
@@ -376,7 +376,7 @@ fn closing_a_tab_with_a_query_in_it_asks_first() {
     press(&mut a, " t");
     set_buffer(&mut a, "SELECT the one I just wrote");
 
-    press(&mut a, " w");
+    press(&mut a, " x");
     assert!(
         a.confirm.is_some(),
         "it closed the tab and dropped the query without asking"
@@ -390,7 +390,38 @@ fn closing_a_tab_with_a_query_in_it_asks_first() {
 fn closing_an_empty_tab_does_not_ask() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
     press(&mut a, " t");
-    press(&mut a, " w");
+    press(&mut a, " x");
     assert!(a.confirm.is_none(), "it asked about a blank tab");
     assert_eq!(a.tab_position(), (1, 1));
+}
+
+/// Closing a tab is not losing the query: the ring already holds every
+/// buffer you have had, so the closed one joins it and `␣[` brings it
+/// back. That is most of what persisting queries would buy, without the
+/// decision about writing SQL to disk.
+#[test]
+fn a_closed_tab_s_query_is_recoverable_from_the_history() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    press(&mut a, " t");
+    set_buffer(&mut a, "SELECT the abandoned one");
+
+    press(&mut a, " x");
+    press(&mut a, "y");
+    assert_eq!(a.tab_position(), (1, 1), "it did not close");
+    assert_eq!(a.sql(), "SELECT 1", "we should be back on tab 1");
+
+    press(&mut a, " [");
+    assert_eq!(
+        a.sql(),
+        "SELECT the abandoned one",
+        "the closed tab's query is not in the history"
+    );
+}
+
+/// And the keys say what they mean: in vim `:w` writes.
+#[test]
+fn space_w_writes_and_space_x_closes() {
+    use crate::ui::leader::{Cmd, lookup};
+    assert_eq!(lookup('w'), Some(Cmd::WriteQuery));
+    assert_eq!(lookup('x'), Some(Cmd::CloseTab));
 }

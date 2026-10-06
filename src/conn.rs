@@ -206,9 +206,34 @@ impl Registry {
     /// config written where there was none, so the one live connection is
     /// the local fallback — still usable until the user switches away,
     /// and not worth closing underneath them.
-    pub fn adopt(&mut self, config: Config) {
+    /// Returns the connections it closed, so the UI can say so.
+    ///
+    /// A profile that changed takes its connection with it. Leaving them
+    /// open meant that editing a host and reloading left you talking to
+    /// the old one while the tree said "connected" — reported 2026-10-07,
+    /// and the reporter was right that nobody expects that.
+    ///
+    /// Only the ones that changed. Closing every connection because one
+    /// profile was edited would throw away work nobody asked to lose, and
+    /// a profile adit did not touch has no reason to reconnect.
+    pub async fn adopt(&mut self, config: Config) -> Vec<String> {
+        let stale: Vec<String> = self
+            .open
+            .keys()
+            .filter(|name| {
+                // a secondary database's connection belongs to its profile
+                let (profile, _) = split_conn(name);
+                self.profiles.get(profile) != config.profiles.get(profile)
+            })
+            .cloned()
+            .collect();
+
         self.default_access = config.default_access;
         self.profiles = config.profiles;
+        for name in &stale {
+            self.close(name).await;
+        }
+        stale
     }
 
     pub fn rows(&self) -> Vec<ProfileRow> {
@@ -426,6 +451,73 @@ mod tests {
             .expect("it should refuse")
             .to_string();
         assert!(why.contains("--read-only"), "{why}");
+    }
+
+    /// A read-write `ClickHouse` client does no IO to build, so none of
+    /// the reload tests touch the network.
+    async fn fake_db() -> Db {
+        Db::clickhouse("http://x", crate::db::Creds::default(), Access::ReadWrite)
+            .await
+            .expect("building a ClickHouse client is offline")
+    }
+
+    /// Editing a host and reloading used to leave you talking to the old
+    /// one while the tree said "connected".
+    #[tokio::test]
+    async fn reloading_closes_the_connections_whose_profile_changed() {
+        let mut cfg = Config::default();
+        cfg.profiles.insert("a".into(), profile("http://one", None));
+        cfg.profiles.insert("b".into(), profile("http://two", None));
+        let mut reg = Registry::new(cfg.clone());
+
+        // pretend both are open, and a secondary database of `a` too
+        let db = std::sync::Arc::new(fake_db().await);
+        for name in ["a", "b", "a/other"] {
+            reg.insert(name, db.clone());
+        }
+        assert!(reg.is_open("a") && reg.is_open("b") && reg.is_open("a/other"));
+
+        // change only `a`
+        let mut next = cfg.clone();
+        next.profiles
+            .insert("a".into(), profile("http://moved", None));
+        let mut closed = reg.adopt(next).await;
+        closed.sort();
+
+        assert_eq!(closed, ["a", "a/other"], "closed the wrong set");
+        assert!(!reg.is_open("a"), "the edited profile stayed open");
+        assert!(
+            !reg.is_open("a/other"),
+            "a secondary database of the edited profile stayed open"
+        );
+        assert!(reg.is_open("b"), "an untouched profile was closed anyway");
+    }
+
+    /// A reload that changed nothing must not disturb anything: closing
+    /// every connection because the file was saved would throw away work
+    /// nobody asked to lose.
+    #[tokio::test]
+    async fn reloading_an_unchanged_config_closes_nothing() {
+        let mut cfg = Config::default();
+        cfg.profiles.insert("a".into(), profile("http://one", None));
+        let mut reg = Registry::new(cfg.clone());
+        reg.insert("a", std::sync::Arc::new(fake_db().await));
+
+        assert_eq!(reg.adopt(cfg).await, Vec::<String>::new());
+        assert!(reg.is_open("a"));
+    }
+
+    /// A profile deleted from the config takes its connection too.
+    #[tokio::test]
+    async fn a_removed_profile_loses_its_connection() {
+        let mut cfg = Config::default();
+        cfg.profiles
+            .insert("gone".into(), profile("http://one", None));
+        let mut reg = Registry::new(cfg);
+        reg.insert("gone", std::sync::Arc::new(fake_db().await));
+
+        assert_eq!(reg.adopt(Config::default()).await, ["gone"]);
+        assert!(!reg.is_open("gone"));
     }
 
     fn profile(url: &str, production: Option<bool>) -> Profile {

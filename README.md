@@ -156,7 +156,8 @@ they reach any program running inside them.
 | `␣ c` | cancel the running query |
 | `␣ [`, `␣ ]` | older and newer in the query history |
 | `␣ f` | find a table on any open connection |
-| `␣ t`, `␣ w`, `␣ 1`-`␣ 9` | new query tab, close it, go to one |
+| `␣ t`, `␣ x`, `␣ 1`-`␣ 9` | new query tab, close it, go to one |
+| `␣ w` | write the query to a `.sql` file beside you |
 | `␣ y` | copy the last message, for pasting into a bug report |
 | `␣ q`, `^C` | quit |
 | `^E` | run — from any pane, in any mode |
@@ -193,8 +194,9 @@ you are standing in; `␣f` jumps you to a thing you named.
 **Tabs** — up to nine query buffers per connection, so a half-written
 join can wait while you go and look something up. Every tab is drawn in
 the editor's title with the current one marked, rather than in a tab bar
-of its own: a bar would cost a row of the editor permanently. Closing a
-tab that has a query in it asks first. Buffers are per
+of its own: a bar would cost a row of the editor permanently. Closing a tab that has a query in it asks first, and the query it closes
+joins the history ring — `␣[` brings it back for the rest of the session.
+`␣w` writes the query to a `.sql` file if you want it after that. Buffers are per
 connection and live in memory only, like the history: a query can hold an
 inlined credential, and keeping credentials out of files is the point of
 the config design.
@@ -221,6 +223,13 @@ server is simply down.
 Opening a table takes you to the query pane, since `⏎` writes a `SELECT`
 and runs it and the next thing you want is to edit it; `[tree]
 focus_query = false` keeps you in the tree.
+
+`␣p` opens the config in `$VISUAL`, then `$EDITOR`, then `vi`, and
+reloads when the editor exits — closing any connection whose profile
+changed, so the next query cannot go to the host you just edited away
+from. A windowed editor needs its wait flag (`zed --wait`, `code -w`,
+`subl -w`) or it returns before you have typed anything; adit notices and
+says so.
 
 `/` narrows rather than jumping to a match, and it keeps narrowing as you
 type — a space separates terms, so `ord item` wants both. Opening a table

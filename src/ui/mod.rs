@@ -194,6 +194,9 @@ struct App {
     form: Option<form::Form>,
     /// a save is out: the connection is being tested, or the file written
     saving: bool,
+    /// the text last written with `␣w`, so closing a tab can tell a
+    /// query that is only in memory from one that is also on disk
+    saved_sql: String,
     /// `␣p`: hand the terminal to `$EDITOR` at the next frame. Set here
     /// and acted on by the event loop, which is the only place that owns
     /// the terminal and can give it back.
@@ -385,17 +388,31 @@ impl App {
         let (at, of) = self.tab_position();
         // nothing to ask about when nothing will happen, and nothing to
         // discard when the buffer is blank
-        if of <= 1 || self.sql().trim().is_empty() {
+        let sql = self.sql();
+        // nothing to ask about when nothing will happen, nothing to
+        // discard when the buffer is blank, and nothing lost when `␣w`
+        // has already put this exact text on disk
+        if of <= 1 || sql.trim().is_empty() || sql == self.saved_sql {
             self.tab(TabAction::Close);
             return;
         }
         self.confirm = Some(Confirm {
-            question: format!("close tab {at}? the query in it is not saved  y / n"),
+            question: format!(
+                "close tab {at}? ␣[ brings the query back, ␣w writes it to a file  y / n"
+            ),
             action: Pending::CloseTab,
         });
     }
 
     fn close_tab(&mut self) {
+        // Into the ring before it goes. The ring is already "the query
+        // buffers you have had" and it already survives the session, so a
+        // closed tab is recoverable with `␣[` rather than gone — which is
+        // most of what persisting them would have bought, without the
+        // decision about writing SQL to disk.
+        let sql = self.sql();
+        let here = self.active.clone();
+        self.history.remember(&sql, &here);
         self.tab(TabAction::Close);
     }
 
@@ -769,9 +786,14 @@ fn save_profile(
         let work = match crate::config::Config::load(&path) {
             Ok(cfg) => {
                 let mut guard = reg.lock().await;
-                guard.adopt(cfg);
+                // the profile just edited takes its connection with it,
+                // or the next query runs against the settings it replaced
+                let closed = guard.adopt(cfg).await;
                 let rows = guard.rows();
                 drop(guard);
+                if !closed.is_empty() {
+                    let _ = tx.send(Msg::Closed(closed)).await;
+                }
                 let _ = tx
                     .send(Msg::Work(origin.clone(), Work::Profiles(rows)))
                     .await;
@@ -925,6 +947,7 @@ fn build_app(
         picker: None,
         form: None,
         saving: false,
+        saved_sql: String::new(),
         edit_config: false,
         index: HashMap::new(),
         failed_index: HashSet::new(),
@@ -1272,7 +1295,7 @@ fn export_file(app: &mut App) {
     let text = csv::encode(&app.result);
     let rows = app.result.rows.len();
     let dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
-    app.status = match write_new(&dir, &csv::filename(&app.result_from), &text) {
+    app.status = match write_new(&dir, &csv::filename(&app.result_from, "csv"), &text) {
         Ok(path) => with_caveats(format!("wrote {rows} rows to {path}"), &app.result),
         Err(e) => format!("could not write: {e:#}"),
     };
@@ -1288,7 +1311,12 @@ fn write_new(dir: &std::path::Path, name: &str, text: &str) -> anyhow::Result<St
     for attempt in 0..100 {
         let path = match attempt {
             0 => dir.join(name),
-            n => dir.join(name.replace(".csv", &format!("-{n}.csv"))),
+            n => {
+                // `name-1.sql`, not `name.sql-1`: an extension a tool can
+                // recognise is the point of writing a file at all
+                let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+                dir.join(format!("{stem}-{n}.{ext}"))
+            }
         };
         match std::fs::File::create_new(&path) {
             Ok(mut f) => {
@@ -1849,8 +1877,16 @@ fn reload_profiles(
         let work = match crate::config::Config::load(&path) {
             Ok(cfg) => {
                 let mut guard = reg.lock().await;
-                guard.adopt(cfg);
-                Work::Profiles(guard.rows())
+                let closed = guard.adopt(cfg).await;
+                let rows = guard.rows();
+                drop(guard);
+                if !closed.is_empty() {
+                    // the same message the idle sweep sends, so the tree
+                    // stops claiming they are open by the path that
+                    // already knows how
+                    let _ = tx.send(Msg::Closed(closed)).await;
+                }
+                Work::Profiles(rows)
             }
             Err(e) => Work::Status(format!("wrote it, but could not read it back: {e:#}")),
         };
@@ -1883,6 +1919,32 @@ fn offer_config(app: &mut App, path: &std::path::Path) {
     });
 }
 
+/// `␣w`: write the query to a file beside you.
+///
+/// adit keeps queries in memory on purpose — see `ui::history` — so this
+/// is the way one leaves. A generated name in the directory adit was run
+/// from, like the CSV export, so there is no filename to invent and no
+/// text input to build; never over an existing file.
+fn write_query(app: &mut App) {
+    let sql = app.sql();
+    if sql.trim().is_empty() {
+        app.status = "nothing to write".into();
+        return;
+    }
+    let Ok(dir) = std::env::current_dir() else {
+        app.status = "cannot tell what directory adit is in".into();
+        return;
+    };
+    let name = csv::filename(&app.active, "sql");
+    app.status = match write_new(&dir, &name, &sql) {
+        Ok(path) => {
+            app.saved_sql = sql;
+            format!("wrote {path}")
+        }
+        Err(e) => format!("{e:#}"),
+    };
+}
+
 /// Hand the terminal to the user's editor, on the config file.
 ///
 /// `$VISUAL` then `$EDITOR`, which is the order every other terminal
@@ -1905,12 +1967,24 @@ fn edit_config_file() -> Result<()> {
     let program = parts
         .next()
         .context("$EDITOR is set but empty; unset it or name an editor")?;
+    let began = std::time::Instant::now();
     let status = std::process::Command::new(program)
         .args(parts)
         .arg(&path)
         .status()
         .with_context(|| format!("running {editor}"))?;
     anyhow::ensure!(status.success(), "{editor} exited with {status}");
+
+    // A GUI editor hands the file to an already-running window and
+    // returns at once unless told to wait, so adit would reload a file
+    // nobody had edited yet and then never reload the version they did.
+    // That is a confusing failure to be left to work out alone.
+    anyhow::ensure!(
+        began.elapsed() >= std::time::Duration::from_millis(300),
+        "{editor} returned immediately, so nothing has been edited yet. \
+         A windowed editor needs a wait flag — `zed --wait`, `code -w`, \
+         `subl -w` — set in $VISUAL or $EDITOR."
+    );
     Ok(())
 }
 
@@ -2053,7 +2127,10 @@ fn create_config(
         let work = match crate::config::Config::load(&path) {
             Ok(cfg) => {
                 let mut guard = reg.lock().await;
-                guard.adopt(cfg);
+                // nothing to close: this path only runs where there was
+                // no config at all, so no profile has changed under a
+                // connection
+                let _ = guard.adopt(cfg).await;
                 Work::Profiles(guard.rows())
             }
             Err(e) => Work::Status(format!("wrote it, but could not read it back: {e:#}")),
