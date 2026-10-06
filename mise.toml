@@ -124,6 +124,8 @@ run = [
   "cargo run --bin adit -- --structure-check",
   "cargo run --bin adit -- --index-check",
   "cargo run --bin adit -- --query-check",
+  # needs no server, so it is the one check a clean checkout can run alone
+  "cargo run --bin adit -- --sqlite-check",
   "cargo run --bin adit -- --cross-engine-check",
 ]
 

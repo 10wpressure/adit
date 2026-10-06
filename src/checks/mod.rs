@@ -9,6 +9,7 @@ pub mod index;
 pub mod key_probe;
 pub mod query_cli;
 pub mod read_only;
+pub mod sqlite_file;
 pub mod stream;
 pub mod structure;
 pub mod switch;

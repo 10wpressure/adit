@@ -367,6 +367,9 @@ async fn open(name: &str, profile: &Profile, access: Access) -> Result<Db> {
         Backend::ClickHouse => Db::clickhouse(url, creds, access).await,
         Backend::Postgres => Db::postgres(url, creds, access).await,
         Backend::MySql => Db::mysql(url, creds, access).await,
+        // no creds: a file has no user and no password, and passing them
+        // would imply a profile could set them usefully
+        Backend::Sqlite => Db::sqlite(url, access).await,
     }
     .with_context(|| format!("opening profile {name:?}"))
 }

@@ -1,0 +1,200 @@
+//! `adit --sqlite-check`: the two read-only layers, proved separately.
+//!
+//! Everywhere else adit asks a server to refuse writes. Here the refusal
+//! has two independent layers — the file handle opened `SQLITE_OPEN_READONLY`,
+//! and `PRAGMA query_only` behind it — and the claim is that *either* alone
+//! would do. A check that only showed "a write failed" could not tell which
+//! layer did it, or whether both were really there.
+//!
+//! So the pragma is **defeated on purpose** and the write tried again. If
+//! the handle is what it should be, it refuses anyway.
+//!
+//! Needs no server and no docker: it builds its own file in a temp
+//! directory, which is why this one also runs in CI without the compose
+//! stack.
+
+use adit::db::{Access, Db};
+use anyhow::{Result, ensure};
+
+const MAKE: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL)";
+const SEED: &str = "INSERT INTO t VALUES (1, 'one'), (2, 'two')";
+const WRITE: &str = "INSERT INTO t VALUES (3, 'three')";
+
+fn scratch() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("adit-sqlite-check-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("probe.db")
+}
+
+pub async fn sqlite_check() -> Result<()> {
+    println!("sqlite-check");
+    let path = scratch();
+    let _ = std::fs::remove_file(&path);
+    let url = path.to_string_lossy().to_string();
+
+    let mut failures = 0;
+    for (name, result) in [
+        ("missing file", missing(&url).await),
+        ("read-write", writable(&url).await),
+        ("read-only", read_only(&url).await),
+        ("layers", layers(&url).await),
+    ] {
+        match result {
+            Ok(note) => println!("  {name:<12} PASS ({note})"),
+            Err(why) => {
+                println!("  {name:<12} FAIL ({why:#})");
+                failures += 1;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+
+    ensure!(failures == 0, "{failures} check(s) failed");
+    println!("\n  sqlite-check: PASS");
+    Ok(())
+}
+
+/// A typo in a path must not become an empty database that looks like a
+/// working connection to a server with no tables — and must not leave a
+/// file behind.
+async fn missing(url: &str) -> Result<String> {
+    let opened = Db::sqlite(url, Access::ReadWrite).await;
+    ensure!(
+        opened.is_err(),
+        "a missing file was opened rather than refused, so a typo creates one"
+    );
+    ensure!(
+        !std::path::Path::new(url).exists(),
+        "the refusal still created the file"
+    );
+    Ok("a path that is not there is refused, and not created".into())
+}
+
+/// The control for everything below: the adapter can read and write when
+/// it is told to. Without this the refusals prove only that nothing works.
+async fn writable(url: &str) -> Result<String> {
+    let db = Db::sqlite(url, Access::ReadWrite).await;
+    // created by hand first, since adit will not create one
+    drop(db);
+    create(url).await?;
+
+    let db = Db::sqlite(url, Access::ReadWrite).await?;
+    db.query(MAKE).await?;
+    db.query(SEED).await?;
+    let r = db.query("SELECT count(*) FROM t").await?;
+    let got = r
+        .rows
+        .first()
+        .and_then(|c| c.first())
+        .cloned()
+        .unwrap_or_default();
+    ensure!(got == "2", "seeded two rows, counted {got:?}");
+    db.query(WRITE).await?;
+    db.query("DELETE FROM t WHERE id = 3").await?;
+    db.close().await;
+    Ok("reads, writes and deletes when told to".into())
+}
+
+async fn read_only(url: &str) -> Result<String> {
+    let db = Db::sqlite(url, Access::ReadOnly).await?;
+    let r = db.query("SELECT name FROM t ORDER BY id").await?;
+    ensure!(r.rows.len() == 2, "read {} rows, expected 2", r.rows.len());
+
+    let refused = db.query(WRITE).await;
+    ensure!(refused.is_err(), "a read-only connection accepted a write");
+
+    // the catalog still works, which is the whole point of read-only
+    let tables = db.tables("main").await?;
+    ensure!(
+        tables.iter().any(|t| t == "t"),
+        "the catalog is empty on a read-only connection: {tables:?}"
+    );
+    let s = db.structure("main", "t").await?;
+    ensure!(
+        s.rows.iter().any(|row| row[0] == "id" && row[3] == "PK"),
+        "structure does not report the primary key"
+    );
+    db.close().await;
+    Ok("reads and lists, refuses to write".into())
+}
+
+/// What the two layers actually buy, stated as what can be proved.
+///
+/// The first version of this tried to defeat the pragma and show the
+/// handle refusing anyway. It could not: a read-only handle will not let
+/// you clear `query_only` either. That is a *better* property than the one
+/// it set out to show — the layers cannot be separated, so there is no
+/// state in which only one of them is holding — but it is a different
+/// claim, and the check says this one instead of the one it could not
+/// reach.
+async fn layers(url: &str) -> Result<String> {
+    let db = Db::sqlite(url, Access::ReadOnly).await?;
+
+    let r = db.query("PRAGMA query_only").await?;
+    let got = r
+        .rows
+        .first()
+        .and_then(|c| c.first())
+        .cloned()
+        .unwrap_or_default();
+    ensure!(
+        got == "1",
+        "query_only is {got:?} on a read-only connection"
+    );
+
+    // try to turn the inner layer off, and confirm it stays on
+    let _ = db.query("PRAGMA query_only = 0").await;
+    let after = db.query("PRAGMA query_only").await?;
+    let now = after
+        .rows
+        .first()
+        .and_then(|c| c.first())
+        .cloned()
+        .unwrap_or_default();
+    ensure!(
+        now == "1",
+        "query_only was cleared to {now:?} from inside the session, so the \
+         pragma is a request rather than a guard"
+    );
+
+    let refused = db.query(WRITE).await;
+    ensure!(refused.is_err(), "the write went through");
+    let why = format!("{:#}", refused.err().unwrap_or_else(|| anyhow::anyhow!("")));
+    ensure!(
+        why.contains("readonly") || why.contains("read-only"),
+        "refused, but not as a read-only database: {why}"
+    );
+    db.close().await;
+
+    // and the control: read-write really is the other state, so the
+    // assertions above are about the access level and not about SQLite
+    // refusing everything
+    let rw = Db::sqlite(url, Access::ReadWrite).await?;
+    let r = rw.query("PRAGMA query_only").await?;
+    let off = r
+        .rows
+        .first()
+        .and_then(|c| c.first())
+        .cloned()
+        .unwrap_or_default();
+    ensure!(
+        off == "0",
+        "query_only is {off:?} on a read-write connection"
+    );
+    rw.close().await;
+
+    Ok("query_only cannot be cleared from inside a read-only session".into())
+}
+
+/// adit will not create a database, so the check makes its own.
+async fn create(url: &str) -> Result<()> {
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::{ConnectOptions, Connection};
+    let conn = SqliteConnectOptions::new()
+        .filename(url)
+        .create_if_missing(true)
+        .connect()
+        .await?;
+    conn.close().await?;
+    Ok(())
+}

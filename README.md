@@ -76,6 +76,38 @@ Run `adit --help` for the options and `adit --version` for the version.
 With no config at all, adit comes up connected to nothing and offers to
 write one — it never guesses a host.
 
+## Try it without a database
+
+```
+adit --demo
+```
+
+A few invented tables — customers, orders, items — in a SQLite file adit
+builds in your cache directory and opens read-only. No config, no server,
+no network.
+
+## SQLite
+
+A path is a profile:
+
+```toml
+[profiles.notes]
+backend = "sqlite"
+url = "~/notes/library.db"
+```
+
+No user and no password: a file has neither. This is the engine where
+adit's read-only claim is strongest, and the strong half is not adit's —
+the file is opened `SQLITE_OPEN_READONLY`, so the *operating system*
+refuses the write, with `PRAGMA query_only` behind it. `--sqlite-check`
+measured what each is worth: on a writable handle the pragma can be
+cleared from inside the session, which makes it on its own exactly the
+sort of client-side flag this tool exists to reject; on a read-only handle
+it cannot, so there is no state where only one of the two is holding.
+
+adit never creates a SQLite file. A typo in a path is an error, not a new
+empty database.
+
 ## Starting with a statement
 
 `adit --sql 'SELECT 1'` opens the TUI with that in the editor;

@@ -93,11 +93,22 @@ impl Default for Draft {
     }
 }
 
-fn backend_name(b: Backend) -> &'static str {
+/// Every engine, in the order the form offers them. One list, so a fifth
+/// is one line rather than four match arms in three places.
+pub const BACKENDS: [Backend; 4] = [
+    Backend::ClickHouse,
+    Backend::MySql,
+    Backend::Postgres,
+    Backend::Sqlite,
+];
+
+/// The spelling the config uses, which is also what the form shows.
+pub fn backend_name(b: Backend) -> &'static str {
     match b {
         Backend::ClickHouse => "clickhouse",
         Backend::Postgres => "postgres",
         Backend::MySql => "mysql",
+        Backend::Sqlite => "sqlite",
     }
 }
 

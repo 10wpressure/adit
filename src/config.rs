@@ -54,6 +54,7 @@ pub enum Backend {
     ClickHouse,
     Postgres,
     MySql,
+    Sqlite,
 }
 
 #[derive(Debug, Clone, Deserialize)]

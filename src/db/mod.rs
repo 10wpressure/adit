@@ -8,6 +8,7 @@ pub mod clickhouse;
 pub mod dsn;
 pub mod mysql;
 pub mod postgres;
+pub mod sqlite;
 
 use anyhow::Result;
 use std::time::Duration;
@@ -17,6 +18,7 @@ pub use access::Access;
 pub use clickhouse::ClickHouseDb;
 pub use mysql::MySqlDb;
 pub use postgres::PgDb;
+pub use sqlite::SqliteDb;
 
 /// How many rows we are willing to hold. An unbounded `SELECT *` against a
 /// large remote table is the main way this client can hang itself.
@@ -140,6 +142,7 @@ pub enum Db {
     ClickHouse(Box<ClickHouseDb>),
     Postgres(PgDb),
     MySql(MySqlDb),
+    Sqlite(SqliteDb),
 }
 
 /// The parts of a connection the config supplies separately from the URL.
@@ -196,6 +199,16 @@ impl Db {
         Ok(Db::MySql(db))
     }
 
+    /// A file, not a server. `creds` is not taken: there is nowhere for a
+    /// user or a password to go, and accepting them would imply otherwise.
+    pub async fn sqlite(url: &str, access: Access) -> Result<Self> {
+        let db = SqliteDb::connect(url, QUERY_TIMEOUT, access).await?;
+        if access.is_read_only() {
+            db.verify_read_only().await?;
+        }
+        Ok(Db::Sqlite(db))
+    }
+
     /// Give the sockets back. A laptop that sleeps with several pools open
     /// wakes with several dead ones, so idle connections are closed rather
     /// than left to fail on next use.
@@ -205,6 +218,7 @@ impl Db {
             Db::ClickHouse(_) => {}
             Db::Postgres(p) => p.close().await,
             Db::MySql(m) => m.close().await,
+            Db::Sqlite(s) => s.close().await,
         }
     }
 
@@ -213,6 +227,7 @@ impl Db {
             Db::ClickHouse(c) => c.access(),
             Db::Postgres(p) => p.access(),
             Db::MySql(m) => m.access(),
+            Db::Sqlite(s) => s.access(),
         }
     }
 
@@ -233,6 +248,13 @@ impl Db {
                 has_schemas: false,
                 can_cancel: true,
             },
+            // SQLite runs in this process and sqlx offers no way to
+            // interrupt a statement in flight. Saying so is better than a
+            // cancel key that silently waits.
+            Db::Sqlite(_) => Capabilities {
+                has_schemas: false,
+                can_cancel: false,
+            },
         }
     }
 
@@ -252,6 +274,7 @@ impl Db {
             Db::ClickHouse(c) => c.query_cancellable(sql, query_id, cancel, deadline).await,
             Db::Postgres(p) => p.query_cancellable(sql, query_id, cancel, deadline).await,
             Db::MySql(m) => m.query_cancellable(sql, query_id, cancel, deadline).await,
+            Db::Sqlite(s) => s.query_cancellable(sql, query_id, cancel, deadline).await,
         }
     }
 
@@ -260,6 +283,7 @@ impl Db {
             Db::ClickHouse(c) => c.kill(query_id).await,
             Db::Postgres(p) => p.kill(query_id).await,
             Db::MySql(m) => m.kill(query_id).await,
+            Db::Sqlite(s) => s.kill(query_id).await,
         }
     }
 
@@ -268,6 +292,7 @@ impl Db {
             Db::ClickHouse(c) => c.databases().await,
             Db::Postgres(p) => p.databases().await,
             Db::MySql(m) => m.databases().await,
+            Db::Sqlite(s) => s.databases().await,
         }
     }
 
@@ -283,6 +308,7 @@ impl Db {
             Db::ClickHouse(c) => c.structure(database, table).await,
             Db::Postgres(p) => p.structure(database, table).await,
             Db::MySql(m) => m.structure(database, table).await,
+            Db::Sqlite(s) => s.structure(database, table).await,
         }
     }
 
@@ -294,7 +320,7 @@ impl Db {
     pub fn connected_database(&self) -> Option<&str> {
         match self {
             Db::Postgres(p) => Some(p.database()),
-            Db::ClickHouse(_) | Db::MySql(_) => None,
+            Db::ClickHouse(_) | Db::MySql(_) | Db::Sqlite(_) => None,
         }
     }
 
@@ -302,7 +328,7 @@ impl Db {
     pub async fn schemas(&self) -> Result<Vec<String>> {
         match self {
             Db::Postgres(p) => p.schemas().await,
-            Db::ClickHouse(_) | Db::MySql(_) => Ok(Vec::new()),
+            Db::ClickHouse(_) | Db::MySql(_) | Db::Sqlite(_) => Ok(Vec::new()),
         }
     }
 
@@ -311,6 +337,7 @@ impl Db {
             Db::ClickHouse(c) => c.tables(database).await,
             Db::Postgres(p) => p.tables(database).await,
             Db::MySql(m) => m.tables(database).await,
+            Db::Sqlite(s) => s.tables(database).await,
         }
     }
 
@@ -327,6 +354,7 @@ impl Db {
             Db::ClickHouse(c) => c.all_tables().await?,
             Db::Postgres(p) => p.all_tables().await?,
             Db::MySql(m) => m.all_tables().await?,
+            Db::Sqlite(s) => s.all_tables().await?,
         };
         let bound = self.connected_database().map(ToOwned::to_owned);
         let rows = pairs
@@ -350,6 +378,12 @@ impl Db {
                 .collect::<Vec<_>>()
                 .join("."),
             Db::Postgres(_) => parts
+                .iter()
+                .map(|p| format!("\"{}\"", p.replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join("."),
+            // SQLite quotes like Postgres
+            Db::Sqlite(_) => parts
                 .iter()
                 .map(|p| format!("\"{}\"", p.replace('"', "\"\"")))
                 .collect::<Vec<_>>()

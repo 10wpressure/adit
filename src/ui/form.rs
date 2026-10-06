@@ -16,7 +16,6 @@
 //! cursor is clamped into it whenever it changes — which is the bug this
 //! shape prevents rather than a thing it merely tolerates.
 
-use crate::config::Backend;
 use crate::config_edit::{Draft, Source};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,11 +127,9 @@ impl Form {
     pub fn value(&self, f: Field) -> String {
         match f {
             Field::Name => self.draft.name.clone(),
-            Field::Backend => match self.draft.backend {
-                Backend::ClickHouse => "clickhouse".into(),
-                Backend::Postgres => "postgres".into(),
-                Backend::MySql => "mysql".into(),
-            },
+            // the config's own spelling, from the one place that knows
+            // it, so the form cannot drift from what it writes
+            Field::Backend => crate::config_edit::backend_name(self.draft.backend).into(),
             Field::Url => self.draft.url.clone(),
             Field::User => self.draft.user.clone(),
             Field::Database => self.draft.database.clone(),
@@ -190,11 +187,13 @@ impl Form {
         self.error = None;
         match self.current() {
             Field::Backend => {
-                self.draft.backend = match (self.draft.backend, forward) {
-                    (Backend::ClickHouse, true) | (Backend::MySql, false) => Backend::Postgres,
-                    (Backend::Postgres, true) | (Backend::ClickHouse, false) => Backend::MySql,
-                    (Backend::MySql, true) | (Backend::Postgres, false) => Backend::ClickHouse,
-                };
+                let all = crate::config_edit::BACKENDS;
+                let at = all
+                    .iter()
+                    .position(|b| *b == self.draft.backend)
+                    .unwrap_or(0);
+                let step = if forward { 1 } else { all.len() - 1 };
+                self.draft.backend = all[(at + step) % all.len()];
             }
             Field::Secret => {
                 let carried = match &self.draft.secret {
@@ -315,33 +314,47 @@ mod tests {
         assert_eq!(f.draft.name, "ab", "it took from another row");
     }
 
+    /// Derived from the engine list rather than naming three, so a fifth
+    /// engine is covered without editing this.
     #[test]
     fn every_engine_is_reachable_both_ways() {
+        let all = crate::config_edit::BACKENDS;
         let mut f = Form::adding();
         f.next();
         assert_eq!(f.current(), Field::Backend);
+
         let mut seen = vec![f.value(Field::Backend)];
-        for _ in 0..2 {
+        for _ in 1..all.len() {
             f.cycle(true);
             seen.push(f.value(Field::Backend));
         }
         seen.sort();
-        assert_eq!(seen, ["clickhouse", "mysql", "postgres"]);
+        let mut expected: Vec<String> = all
+            .iter()
+            .map(|b| crate::config_edit::backend_name(*b).to_string())
+            .collect();
+        expected.sort();
+        assert_eq!(seen, expected, "an engine cannot be reached by cycling");
 
-        // and back round to where it started. Forward is
-        // postgres → mysql → clickhouse, so one step back from postgres is
-        // clickhouse, not mysql — which is what this caught when it was
-        // written the other way round.
+        // the loop above moved len-1 times; one more completes the turn
         f.cycle(true);
-        assert_eq!(f.value(Field::Backend), "postgres");
+        // and comes back where it started — which is the
+        // *default* engine, not the list's first entry. Asserting the
+        // latter is how this failed when it was first written.
+        assert_eq!(f.value(Field::Backend), seen_first(&mut Form::adding()));
+
+        // and the two directions are inverses, which is the part that was
+        // written backwards the first time
+        let here = f.value(Field::Backend);
         f.cycle(false);
-        assert_eq!(f.value(Field::Backend), "clickhouse");
+        assert_ne!(f.value(Field::Backend), here);
         f.cycle(true);
-        assert_eq!(
-            f.value(Field::Backend),
-            "postgres",
-            "the two must be inverses"
-        );
+        assert_eq!(f.value(Field::Backend), here);
+    }
+
+    fn seen_first(f: &mut Form) -> String {
+        f.next();
+        f.value(Field::Backend)
     }
 
     #[test]

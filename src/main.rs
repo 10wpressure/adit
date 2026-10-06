@@ -3,6 +3,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 mod checks;
+mod demo;
 mod query;
 
 use adit::config::Config;
@@ -14,10 +15,11 @@ use anyhow::{Context, Result};
 use std::sync::Arc;
 
 const HELP: &str = "\
-adit — a terminal SQL client for MySQL, PostgreSQL and ClickHouse
+adit — a terminal SQL client for MySQL, PostgreSQL, ClickHouse and SQLite
 
     adit [-p PROFILE] [--read-only] [--sql TEXT | --sql-file PATH]
     adit query ...        run one statement and print it (adit query --help)
+    adit --demo           a small sample database, no config, no server
     adit --dump           print the catalog and a sample query
     adit --key-probe      report what your terminal sends, for a bug report
 
@@ -41,6 +43,19 @@ async fn main() -> Result<()> {
     // Before everything: `adit --help` used to try to open the TUI, which
     // is the first thing anyone types and the first thing that would have
     // looked broken.
+    // before the config is looked at: the whole point is that there is
+    // none
+    if args.iter().any(|a| a == "--demo") {
+        let (path, db) = demo::open().await?;
+        eprintln!("adit: demo database at {}, read-only", path.display());
+        let settings = Settings {
+            read_only_lock: true,
+            ..Settings::default()
+        };
+        let db = Arc::new(db);
+        let reg = Registry::with_connection("demo", db.clone()).read_only();
+        return adit::ui::run(reg, "demo", settings, Some(db), None, started).await;
+    }
     if wants_global_help(&args) {
         println!("{HELP}");
         return Ok(());
@@ -134,6 +149,9 @@ async fn main() -> Result<()> {
     }
     if std::env::args().any(|a| a == "--query-check") {
         return checks::query_cli::query_check().await;
+    }
+    if std::env::args().any(|a| a == "--sqlite-check") {
+        return checks::sqlite_file::sqlite_check().await;
     }
     if std::env::args().any(|a| a == "--index-check") {
         return checks::index::index_check().await;
