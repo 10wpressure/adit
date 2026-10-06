@@ -936,6 +936,19 @@ pub async fn run(
     opening_failed: Option<String>,
     started: std::time::Instant,
 ) -> Result<()> {
+    // Before the restore guard, not after: its `Drop` emits the
+    // leave-alternate-screen escape, so bailing underneath it printed a
+    // stray control sequence to stdout ahead of the error.
+    //
+    // `ratatui::init` panics when there is no terminal, naming a file
+    // inside ratatui. Someone piping adit, or running it from cron,
+    // deserves a sentence rather than a backtrace.
+    if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        anyhow::bail!(
+            "adit needs a terminal. For a script or an agent use `adit query`, \
+             which prints to stdout; `adit query --help` has the options."
+        );
+    }
     let profiles = reg.rows();
     let reg = Arc::new(Mutex::new(reg));
     // installed before init, so a panic between here and the first frame is

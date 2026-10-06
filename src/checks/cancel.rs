@@ -7,7 +7,7 @@
 //! second statement simply ran to completion, which looks exactly like a
 //! successful cancel if you only check that the statement is gone afterwards.
 
-use crate::URL;
+use super::CH_URL as URL;
 use adit::db::{Access, Creds, Db};
 
 use super::dev_creds;

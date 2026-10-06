@@ -72,6 +72,10 @@ a GPG key until you actually open that profile.
 reference: production marking, per-profile access, DSN formats, keyboard
 layouts.
 
+Run `adit --help` for the options and `adit --version` for the version.
+With no config at all, adit comes up connected to nothing and offers to
+write one — it never guesses a host.
+
 ## Starting with a statement
 
 `adit --sql 'SELECT 1'` opens the TUI with that in the editor;

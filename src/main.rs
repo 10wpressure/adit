@@ -7,21 +7,48 @@ mod query;
 
 use adit::config::Config;
 use adit::conn::Registry;
-use adit::db::{Access, Creds, Db};
+use adit::db::{Access, Db};
 use adit::ui::Settings;
 use adit::ui::langmap::LangMap;
 use anyhow::{Context, Result};
 use std::sync::Arc;
 
-// fallback so a fresh checkout plus `mise run up` works with no setup
-const URL: &str = "http://127.0.0.1:18123";
-const USER: &str = "adit";
-const PASS: &str = "adit";
+const HELP: &str = "\
+adit — a terminal SQL client for MySQL, PostgreSQL and ClickHouse
+
+    adit [-p PROFILE] [--read-only] [--sql TEXT | --sql-file PATH]
+    adit query ...        run one statement and print it (adit query --help)
+    adit --dump           print the catalog and a sample query
+    adit --key-probe      report what your terminal sends, for a bug report
+
+Options:
+    -p, --profile NAME    which profile to open; default_profile otherwise
+        --read-only       refuse writes for this run, whatever the config says
+        --sql TEXT        start with this statement in the editor
+        --sql-file PATH   ...read it from a file instead
+    -V, --version
+    -h, --help
+
+Config lives in ~/.config/adit/config.toml, and adit offers to write one
+when there is none. It holds references to credentials — a command to run
+or an environment variable — never the credentials themselves.";
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let started = std::time::Instant::now();
     let args: Vec<String> = std::env::args().collect();
+
+    // Before everything: `adit --help` used to try to open the TUI, which
+    // is the first thing anyone types and the first thing that would have
+    // looked broken.
+    if wants_global_help(&args) {
+        println!("{HELP}");
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("adit {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
 
     // Before anything opens a connection: `query` builds its own registry,
     // because the TUI's survivable-failure handling and its no-config dev
@@ -85,16 +112,7 @@ async fn main() -> Result<()> {
     if std::env::args().any(|a| a == "--cancel-check") {
         // starts from ClickHouse because the first phases read
         // system.processes; the Postgres and MySQL phases connect themselves
-        let ch = Db::clickhouse(
-            URL,
-            Creds {
-                user: USER,
-                password: PASS,
-                database: "",
-            },
-            Access::ReadWrite,
-        )
-        .await?;
+        let ch = Db::clickhouse(checks::CH_URL, checks::dev_creds(), Access::ReadWrite).await?;
         return checks::cancel::cancel_check(&ch).await;
     }
     if std::env::args().any(|a| a == "--key-probe") {
@@ -144,6 +162,14 @@ type Opened = (Registry, String, Result<Arc<Db>>, Settings);
 /// The registry of profiles, plus an attempt at the first connection. The
 /// attempt's failure comes back rather than propagating: only a broken
 /// *config* should stop adit starting at all.
+/// `-h` meant for adit itself, rather than for `adit query`.
+///
+/// The subcommand has its own help and its own options; answering with
+/// the global one would hide them.
+fn wants_global_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-h" || a == "--help") && query::parse(args).is_none()
+}
+
 /// `--sql TEXT` or `--sql-file PATH`, for a caller that has a statement
 /// already — `adit.nvim` handing over the visual selection, in practice.
 fn starting_sql(args: &[String]) -> Result<Option<String>> {
@@ -169,36 +195,23 @@ async fn open(profile: Option<&str>, read_only: bool) -> Result<Opened> {
     };
     let path = Config::path();
     if !path.exists() {
-        if profile.is_some() {
-            anyhow::bail!("no config at {}; cannot select a profile", path.display());
+        // No hardcoded fallback. It used to open ClickHouse on loopback
+        // with a guessed password so a fresh checkout worked with no
+        // setup; `dev/xdg/adit/config.toml` serves that now, and a
+        // published binary that quietly connects somewhere nobody named
+        // is both confusing and a small security smell.
+        if let Some(p) = profile {
+            anyhow::bail!("no config at {}; cannot select {p}", path.display());
         }
-        eprintln!(
-            "adit: no config at {}, using the local dev stack",
-            path.display()
-        );
-        let db = Arc::new(
-            Db::clickhouse(
-                URL,
-                Creds {
-                    user: USER,
-                    password: PASS,
-                    database: "",
-                },
-                // the fallback opens writable, which `--read-only` has to
-                // reach as well — it is the one connection on this path
-                if read_only {
-                    Access::ReadOnly
-                } else {
-                    Access::ReadWrite
-                },
-            )
-            .await?,
-        );
-        let mut reg = Registry::with_connection("dev", db.clone());
-        if read_only {
-            reg = reg.read_only();
-        }
-        return Ok((reg, "dev".to_string(), Ok(db), Settings::default()));
+        return Ok((
+            registry(Config::default()),
+            String::new(),
+            Err(anyhow::anyhow!(
+                "no config at {} — press ␣p to write one",
+                path.display()
+            )),
+            Settings::default(),
+        ));
     }
 
     // A file adit cannot read must not stop adit starting. The error is
@@ -337,4 +350,54 @@ async fn dump(db: &Db) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(rest: &[&str]) -> Vec<String> {
+        std::iter::once("adit".to_string())
+            .chain(rest.iter().map(|s| (*s).to_string()))
+            .collect()
+    }
+
+    /// `adit --help` used to try to open the TUI, which is the first thing
+    /// anyone types and the first thing that would have looked broken.
+    #[test]
+    fn help_is_answered_rather_than_opening_the_interface() {
+        assert!(wants_global_help(&argv(&["--help"])));
+        assert!(wants_global_help(&argv(&["-h"])));
+        assert!(!wants_global_help(&argv(&[])));
+        assert!(!wants_global_help(&argv(&["-p", "pg-dev"])));
+    }
+
+    /// But the subcommand has its own options, and answering with the
+    /// global help would hide them.
+    #[test]
+    fn query_keeps_its_own_help() {
+        assert!(!wants_global_help(&argv(&["query", "--help"])));
+        assert!(!wants_global_help(&argv(&["query", "-h"])));
+    }
+
+    #[test]
+    fn the_help_points_at_the_things_someone_needs_first() {
+        for want in ["--profile", "query", "--read-only", "config.toml"] {
+            assert!(HELP.contains(want), "the help never mentions {want}");
+        }
+        // and it says what the config holds, since that is the surprising
+        // part of adit's design
+        assert!(HELP.contains("never the credentials"), "{HELP}");
+    }
+
+    #[test]
+    fn sql_and_sql_file_are_alternatives() {
+        let both = argv(&["--sql", "x", "--sql-file", "y"]);
+        assert!(starting_sql(&both).is_err());
+        assert_eq!(
+            starting_sql(&argv(&["--sql", "SELECT 1"])).ok().flatten(),
+            Some("SELECT 1".to_string())
+        );
+        assert_eq!(starting_sql(&argv(&[])).ok().flatten(), None);
+    }
 }
