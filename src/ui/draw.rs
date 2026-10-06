@@ -431,17 +431,32 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-/// ` query 2/3 · NORMAL `, or ` query · NORMAL ` with only one tab.
+/// ` query  1 [2] 3 · NORMAL `, or ` query · NORMAL ` with one tab.
 ///
-/// The count goes in the title rather than in a tab bar of its own: a bar
-/// costs a row of the editor permanently to say what two characters say,
-/// and the panes are already three deep on a laptop screen.
-fn tab_title(app: &App, mode: &str) -> String {
+/// Every tab is drawn, with the current one marked, rather than a bare
+/// `2/3`: the count told you where you were and not what else existed, so
+/// a query parked in another tab was invisible and `␣w` felt like it had
+/// eaten it. Reported that way, and this is half the answer — the other
+/// half is that closing a tab with a query in it now asks.
+///
+/// In the title row, so it costs no height. A tab bar would spend a line
+/// of the editor permanently, and the panes are already three deep on a
+/// laptop.
+fn tab_title(app: &App, mode: &str) -> Line<'static> {
     let (at, of) = app.tab_position();
     if of <= 1 {
-        return format!(" query · {mode} ");
+        return Line::from(format!(" query · {mode} "));
     }
-    format!(" query {at}/{of} · {mode} ")
+    let mut spans = vec![Span::raw(" query ")];
+    for n in app.tab_numbers() {
+        if n == at {
+            spans.push(Span::styled(format!(" {n} "), app.theme.selection(true)));
+        } else {
+            spans.push(Span::styled(format!(" {n} "), app.theme.hint()));
+        }
+    }
+    spans.push(Span::raw(format!(" · {mode} ")));
+    Line::from(spans)
 }
 
 fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {

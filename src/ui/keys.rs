@@ -345,7 +345,7 @@ fn run_leader(
         Cmd::HistoryForward => step_history(app, false),
         Cmd::Find => app.open_picker(tx),
         Cmd::NewTab => app.tab(crate::ui::TabAction::New),
-        Cmd::CloseTab => app.tab(crate::ui::TabAction::Close),
+        Cmd::CloseTab => app.ask_close_tab(),
         Cmd::GoTab(n) => app.tab(crate::ui::TabAction::Go(n)),
         Cmd::Quit => app.quit = true,
     }

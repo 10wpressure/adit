@@ -247,3 +247,27 @@ fn a_supplied_statement_seeds_the_editor_as_the_users_own_text() {
     assert_eq!(plain.sql(), "SELECT 1");
     assert!(plain.autofilled, "the placeholder is adit's to replace");
 }
+
+/// `␣p` used to print the config path and a profile count — a fact nobody
+/// pressed a key to learn. It hands the terminal to the editor now.
+#[test]
+fn space_p_asks_for_the_editor_rather_than_printing_a_path() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    // the real config path exists on this machine or it does not; the
+    // branch under test is the one where it does, so point at a file we
+    // know is there
+    assert!(!a.edit_config);
+    press(&mut a, " p");
+
+    if crate::config::Config::path().exists() {
+        assert!(a.edit_config, "it did not ask for the editor");
+        assert!(
+            !a.status.contains("profiles ·"),
+            "it still prints the old fact: {}",
+            a.status
+        );
+    } else {
+        // no config: the offer to write one, which is the other branch
+        assert!(a.confirm.is_some(), "it should offer to create one");
+    }
+}

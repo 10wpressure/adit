@@ -25,7 +25,7 @@ pub mod tabs;
 pub mod theme;
 pub mod workspace;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use edtui::{EditorEventHandler, EditorState, Lines};
 use futures::StreamExt;
@@ -194,6 +194,10 @@ struct App {
     form: Option<form::Form>,
     /// a save is out: the connection is being tested, or the file written
     saving: bool,
+    /// `␣p`: hand the terminal to `$EDITOR` at the next frame. Set here
+    /// and acted on by the event loop, which is the only place that owns
+    /// the terminal and can give it back.
+    edit_config: bool,
     /// every table per connection, fetched once. The tree's lazy fetch is
     /// right for browsing and wrong for searching, so the picker keeps its
     /// own and they do not share a cache.
@@ -292,6 +296,8 @@ pub(crate) enum Pending {
     Disconnect(String),
     /// remove this profile from the config file
     DeleteProfile(String),
+    /// close the current tab, discarding the query in it
+    CloseTab,
     /// write the reference config at this path, where there is none.
     /// The path is carried rather than recomputed so the question and
     /// the action cannot disagree about which file they mean.
@@ -371,6 +377,28 @@ impl App {
     /// The live buffer is handed to `tabs` and comes back either way: a
     /// refused move returns it untouched, which is why these methods
     /// return a `Result` rather than an `Option`.
+    /// `␣w`. Asks first when there is a query in the tab: closing
+    /// discards that buffer, and nothing else in adit destroys text
+    /// without a question. Reported as "I pressed ␣t, ␣w, and the query
+    /// is gone", which is exactly what it did.
+    fn ask_close_tab(&mut self) {
+        let (at, of) = self.tab_position();
+        // nothing to ask about when nothing will happen, and nothing to
+        // discard when the buffer is blank
+        if of <= 1 || self.sql().trim().is_empty() {
+            self.tab(TabAction::Close);
+            return;
+        }
+        self.confirm = Some(Confirm {
+            question: format!("close tab {at}? the query in it is not saved  y / n"),
+            action: Pending::CloseTab,
+        });
+    }
+
+    fn close_tab(&mut self) {
+        self.tab(TabAction::Close);
+    }
+
     fn tab(&mut self, what: TabAction) {
         let live = self.take_live();
         let slot = self.tabs.entry(self.active.clone()).or_default();
@@ -555,6 +583,13 @@ impl App {
             qualifier: qualifier.clone(),
             name: name.clone(),
         })
+    }
+
+    /// Which tabs exist, in order, for the title.
+    pub(crate) fn tab_numbers(&self) -> Vec<usize> {
+        self.tabs
+            .get(&self.active)
+            .map_or_else(|| vec![1], |t| t.open().to_vec())
     }
 
     /// Where the tabs are, for the pane title.
@@ -890,6 +925,7 @@ fn build_app(
         picker: None,
         form: None,
         saving: false,
+        edit_config: false,
         index: HashMap::new(),
         failed_index: HashSet::new(),
         index_notes: HashMap::new(),
@@ -973,6 +1009,26 @@ pub async fn run(
     let mut sweep = tokio::time::interval(SWEEP_EVERY);
     let mut first_frame = None;
     loop {
+        if std::mem::take(&mut app.edit_config) {
+            // the terminal goes back to the shell for as long as the
+            // editor has it, and comes back afterwards
+            restore.now();
+            let outcome = edit_config_file();
+            terminal = ratatui::init();
+            terminal.clear()?;
+            match outcome {
+                Ok(()) => {
+                    app.status = "reloading the config…".into();
+                    reload_profiles(
+                        &reg,
+                        &tx,
+                        app.origin(&app.active),
+                        crate::config::Config::path(),
+                    );
+                }
+                Err(e) => app.status = format!("{e:#}"),
+            }
+        }
         terminal.draw(|f| draw::draw(f, &mut app))?;
         // the frame the user actually waits for; the catalog fills in later
         if first_frame.is_none() {
@@ -1757,6 +1813,8 @@ fn answer(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, yes
             app.status = format!("left {profile} alone");
         }
         (true, Pending::CreateConfig(path)) => create_config(app, reg, tx, path),
+        (true, Pending::CloseTab) => app.close_tab(),
+        (false, Pending::CloseTab) => app.status = "kept it".into(),
         (true, Pending::DeleteProfile(name)) => delete_profile(app, reg, tx, &name),
         (false, Pending::DeleteProfile(name)) => app.status = format!("kept {name}"),
         (false, Pending::Reopen(_)) => app.status = format!("left {}", verbose(app.access)),
@@ -1812,13 +1870,48 @@ fn reload_profiles(
 /// the question and the write cannot name different files.
 fn offer_config(app: &mut App, path: &std::path::Path) {
     if path.exists() {
-        app.status = format!("{} profiles · {}", app.profiles.len(), path.display());
+        // It used to print the path and the profile count, which is a
+        // fact nobody pressed a key to learn. `a` and `e` in the tree
+        // cover one profile each; this is the whole file, in the editor
+        // the user already has opinions about.
+        app.edit_config = true;
         return;
     }
     app.confirm = Some(Confirm {
         question: format!("no config at {} — create one?  y / n", path.display()),
         action: Pending::CreateConfig(path.to_path_buf()),
     });
+}
+
+/// Hand the terminal to the user's editor, on the config file.
+///
+/// `$VISUAL` then `$EDITOR`, which is the order every other terminal
+/// program uses, and `vi` only as a last resort — picking something
+/// fancier as a fallback would be choosing for somebody who has not
+/// chosen.
+///
+/// Blocking on purpose: adit has given the terminal away and has nothing
+/// to draw until it comes back.
+fn edit_config_file() -> Result<()> {
+    let path = crate::config::Config::path();
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".to_string());
+
+    // split, so `EDITOR="code -w"` works — it is a command line, not a
+    // program name, and treating it as one is a common way to be unusable
+    // for half the people who set it
+    let mut parts = editor.split_whitespace();
+    let program = parts
+        .next()
+        .context("$EDITOR is set but empty; unset it or name an editor")?;
+    let status = std::process::Command::new(program)
+        .args(parts)
+        .arg(&path)
+        .status()
+        .with_context(|| format!("running {editor}"))?;
+    anyhow::ensure!(status.success(), "{editor} exited with {status}");
+    Ok(())
 }
 
 /// Step through the queries you have had.

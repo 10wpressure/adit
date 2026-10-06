@@ -191,9 +191,10 @@ This is a different verb from `/`, not a better one. `/` narrows the tree
 you are standing in; `␣f` jumps you to a thing you named.
 
 **Tabs** — up to nine query buffers per connection, so a half-written
-join can wait while you go and look something up. The count sits in the
-editor's title (`query 2/3`) rather than in a tab bar, which would cost a
-row of the editor permanently to say the same thing. Buffers are per
+join can wait while you go and look something up. Every tab is drawn in
+the editor's title with the current one marked, rather than in a tab bar
+of its own: a bar would cost a row of the editor permanently. Closing a
+tab that has a query in it asks first. Buffers are per
 connection and live in memory only, like the history: a query can hold an
 inlined credential, and keeping credentials out of files is the point of
 the config design.

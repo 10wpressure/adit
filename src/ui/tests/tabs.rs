@@ -45,11 +45,18 @@ fn the_title_counts_the_tabs_only_once_there_are_two() {
 
     press(&mut a, " t");
     let two = render(&mut a, 100, 30);
-    assert!(two.contains("query 2/2 · NORMAL"), "{two}");
+    assert!(two.contains("query  1  2  · NORMAL"), "{two}");
+
+    // and every tab is drawn, not just where you are: a query parked in
+    // another tab was invisible, which is what made `␣w` feel like it had
+    // eaten one
+    press(&mut a, " t");
+    let three = render(&mut a, 100, 30);
+    assert!(three.contains("query  1  2  3  · NORMAL"), "{three}");
 
     press(&mut a, " 1");
     let back = render(&mut a, 100, 30);
-    assert!(back.contains("query 1/2 · NORMAL"), "{back}");
+    assert!(back.contains("query  1  2  3  · NORMAL"), "{back}");
 }
 
 /// A grid belongs to the query that produced it, and that query is on
@@ -88,6 +95,7 @@ fn closing_a_tab_lands_on_its_neighbour() {
     set_buffer(&mut a, "SELECT 2");
 
     press(&mut a, " w");
+    press(&mut a, "y"); // tab 2 has a query in it, so it asks
     assert_eq!(a.sql(), "SELECT 1", "closing tab 2 should land on tab 1");
     assert!(render(&mut a, 100, 30).contains("query · NORMAL"));
 }
@@ -333,4 +341,56 @@ fn a_history_walk_does_not_leak_a_draft_into_another_connection() {
     a.swap_buffer("ch-dev");
     a.active = "ch-dev".into();
     assert_eq!(a.sql(), "draft on ch-dev", "ch-dev's own draft was lost");
+}
+
+/// Reported from use: type a query, `␣t`, `␣w`, and the query is gone.
+///
+/// Written to mimic the real sequence rather than the unit one: the
+/// editor focused, a query typed in insert mode, escape back to normal,
+/// then the two leader commands.
+#[test]
+fn the_reported_sequence_brings_the_query_back() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    set_buffer(&mut a, "");
+    press(&mut a, "i");
+    assert_eq!(a.editor.mode, EditorMode::Insert);
+    press(&mut a, "SELECT mine");
+    press_keys(&mut a, &[KeyEvent::from(KeyCode::Esc)]);
+    assert_eq!(a.sql(), "SELECT mine");
+
+    press(&mut a, " t");
+    assert_eq!(a.tab_position(), (2, 2), "the new tab did not open");
+    assert_eq!(a.sql(), "");
+
+    press(&mut a, " w");
+    assert_eq!(a.tab_position(), (1, 1), "the tab did not close");
+    assert_eq!(a.sql(), "SELECT mine", "the query was lost");
+}
+
+/// The other reading of the report, and the one that is a real fault:
+/// the query was typed *after* `␣t`, and `␣w` threw it away without
+/// asking. vim will not close a modified buffer silently either.
+#[test]
+fn closing_a_tab_with_a_query_in_it_asks_first() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    press(&mut a, " t");
+    set_buffer(&mut a, "SELECT the one I just wrote");
+
+    press(&mut a, " w");
+    assert!(
+        a.confirm.is_some(),
+        "it closed the tab and dropped the query without asking"
+    );
+    assert_eq!(a.tab_position(), (2, 2), "it closed before the answer");
+    assert_eq!(a.sql(), "SELECT the one I just wrote");
+}
+
+/// An empty tab is not worth a question.
+#[test]
+fn closing_an_empty_tab_does_not_ask() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    press(&mut a, " t");
+    press(&mut a, " w");
+    assert!(a.confirm.is_none(), "it asked about a blank tab");
+    assert_eq!(a.tab_position(), (1, 1));
 }

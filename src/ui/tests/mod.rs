@@ -52,6 +52,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         picker: None,
         form: None,
         saving: false,
+        edit_config: false,
         index: HashMap::new(),
         failed_index: std::collections::HashSet::new(),
         index_notes: HashMap::new(),
