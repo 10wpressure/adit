@@ -200,6 +200,15 @@ pub fn draft_from(path: &Path, name: &str) -> Result<Draft> {
         used.join(" and ")
     );
 
+    // The form would draw this url on screen, and a screen is shared,
+    // recorded and screenshotted. Saving one is already refused; showing
+    // one is the same decision a step earlier.
+    ensure!(
+        inline_password(&p.url).is_none(),
+        "`{name}`'s url carries a password, which this form would print on \
+         screen. Edit the file directly, or move it to password_command."
+    );
+
     Ok(Draft {
         name: name.to_owned(),
         backend: p.backend,
@@ -555,6 +564,36 @@ user = "me"
     /// `/` is how adit spells "this database on that profile", so a
     /// profile containing one would be indistinguishable from a secondary
     /// connection.
+    /// The form draws the url, and a screen is shared, recorded and
+    /// screenshotted. Refusing to *open* such a profile is the same
+    /// decision as refusing to save one, a step earlier.
+    #[test]
+    fn a_profile_whose_url_hides_a_password_will_not_open_in_the_form() {
+        let path = scratch("no-show");
+        std::fs::write(
+            &path,
+            "[profiles.leaky]\nbackend = \"postgres\"\n\
+             url = \"postgres://me:hunter2@db.example/app\"\n",
+        )
+        .expect("write");
+
+        let why = draft_from(&path, "leaky")
+            .expect_err("it should refuse")
+            .to_string();
+        assert!(why.contains("on screen"), "{why}");
+        assert!(!why.contains("hunter2"), "the refusal echoed it");
+
+        // the dev-stack spelling is still editable: it is loopback, and
+        // the config design says so explicitly
+        std::fs::write(
+            &path,
+            "[profiles.local]\nbackend = \"postgres\"\n\
+             url = \"postgres://adit:adit@127.0.0.1:15432/adit_dev\"\n",
+        )
+        .expect("write");
+        draft_from(&path, "local").expect("loopback is fine");
+    }
+
     #[test]
     fn a_name_that_would_break_a_connection_key_is_refused() {
         for bad in ["pg/other", "with.dot", "with\"quote", "with[bracket"] {

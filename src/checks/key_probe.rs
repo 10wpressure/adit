@@ -31,16 +31,52 @@ use std::time::Duration;
 /// mode is exactly those keys.
 pub const DEFAULT_FLAGS: u8 = 0b1101;
 
+/// Terminals whose name is worth printing, because which one it is
+/// decides the answer. Anything else is reported as present rather than
+/// quoted.
+///
+/// `TERM_PROGRAM` is not always a terminal: it is an ordinary environment
+/// variable and on a work machine it is quite often set to the name of the
+/// company, a product or an internal tool. This output exists to be pasted
+/// into a public bug report, so it prints the names it recognises and
+/// declines to repeat anything else.
+const KNOWN_TERMINALS: [&str; 10] = [
+    "Apple_Terminal",
+    "ghostty",
+    "iTerm.app",
+    "kitty",
+    "rio",
+    "tmux",
+    "vscode",
+    "WarpTerminal",
+    "WezTerm",
+    "alacritty",
+];
+
+fn terminal_name() -> String {
+    known_terminal(std::env::var("TERM_PROGRAM").ok().as_deref())
+}
+
+/// Split from the environment so it can be tested: `unsafe_code` is
+/// forbidden here, and setting a variable in a test needs it.
+fn known_terminal(raw: Option<&str>) -> String {
+    let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
+        return "(unset)".into();
+    };
+    match KNOWN_TERMINALS.iter().find(|k| k.eq_ignore_ascii_case(raw)) {
+        Some(known) => (*known).to_string(),
+        // deliberately not the value: see KNOWN_TERMINALS
+        None => "(set, but not a terminal this knows — name it yourself if it matters)".into(),
+    }
+}
+
 const KEYS_TO_READ: usize = 8;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn key_probe(flags: u8) -> Result<()> {
     println!("adit key probe");
     println!("  TERM={}", std::env::var("TERM").unwrap_or_default());
-    println!(
-        "  TERM_PROGRAM={}",
-        std::env::var("TERM_PROGRAM").unwrap_or_default()
-    );
+    println!("  TERM_PROGRAM={}", terminal_name());
     if std::env::var("TMUX").is_ok() {
         println!("  TMUX is set — tmux needs `set -g extended-keys on` to pass this through");
     }
@@ -191,4 +227,38 @@ fn decode(field: &str) -> Option<String> {
     let n: u32 = field.parse().ok()?;
     let c = char::from_u32(n)?;
     Some(format!("{n} ({c})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The probe's output is meant to be pasted into a public bug report,
+    /// and `TERM_PROGRAM` is an ordinary environment variable that is often
+    /// set to a company or product name on a work machine.
+    #[test]
+    fn an_unrecognised_terminal_name_is_not_repeated() {
+        let said = known_terminal(Some("AcmeCorpInternalShell"));
+        assert!(
+            !said.contains("AcmeCorp"),
+            "the probe would paste it into a bug report: {said}"
+        );
+        assert!(said.contains("not a terminal"), "{said}");
+    }
+
+    /// But a terminal it recognises is the single most useful fact in the
+    /// output — which one it is decides the answer — so it is printed.
+    #[test]
+    fn a_known_terminal_is_named() {
+        assert_eq!(known_terminal(Some("WezTerm")), "WezTerm");
+        assert_eq!(known_terminal(Some("kitty")), "kitty");
+        // and the spelling is normalised to ours rather than echoed
+        assert_eq!(known_terminal(Some("  KITTY  ")), "kitty");
+    }
+
+    #[test]
+    fn an_absent_variable_says_so_rather_than_printing_nothing() {
+        assert_eq!(known_terminal(None), "(unset)");
+        assert_eq!(known_terminal(Some("   ")), "(unset)");
+    }
 }
