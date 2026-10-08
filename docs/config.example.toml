@@ -160,6 +160,37 @@ password_command = "printf adit"
 
 
 # ---------------------------------------------------------------------------
+# Colours
+# ---------------------------------------------------------------------------
+
+# [theme]
+# name = "catppuccin-mocha"
+#
+# Built in: catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox-dark,
+# nord.
+#
+# Leave this out and adit uses your terminal's own sixteen colours, which
+# is the default on purpose rather than for want of a theme: if you have
+# spent an evening on your colour scheme, a tool that paints fixed RGB over
+# it is a tool you fight. Naming a theme is how you ask for that.
+#
+# [theme.colors]
+# accent = "#89b4fa"
+# danger  = "red"
+#
+# Overrides, applied on top of `name` or of the default. Keyed by role,
+# because a widget asks the palette for meaning rather than for a colour,
+# so each one is decided in a single place:
+#
+#   fg bg muted accent resting success warning danger on_danger
+#   keyword string number comment
+#
+# A value is either #rrggbb or a terminal colour name (cyan, dark-gray,
+# reset). A name adit does not know, or a colour it cannot read, is a line
+# on the status bar and the default — never a refusal to start.
+
+
+# ---------------------------------------------------------------------------
 # The connections tree
 # ---------------------------------------------------------------------------
 #

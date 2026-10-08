@@ -690,6 +690,11 @@ pub enum TabAction {
 
 pub struct Settings {
     pub langmap: langmap::LangMap,
+    /// what `[theme]` asked for, already resolved
+    pub theme: theme::Palette,
+    /// what it could not honour, for the status line. Not an error: a
+    /// misspelled colour must not stand between someone and a database.
+    pub theme_notes: Vec<String>,
     /// `--read-only` was given, so `␣r` has nothing to offer
     pub read_only_lock: bool,
     /// `--sql` or `--sql-file`: what the editor starts with, instead of
@@ -705,6 +710,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             langmap: langmap::LangMap::default(),
+            theme: theme::Palette::default(),
+            theme_notes: Vec::new(),
             read_only_lock: false,
             initial_sql: None,
             fold_others: false,
@@ -918,6 +925,10 @@ fn build_app(
 ) -> App {
     let Settings {
         langmap,
+        theme,
+        // taken by `run` before this, so the warning reaches the status
+        // bar rather than the frame that has not been drawn yet
+        theme_notes: _,
         read_only_lock,
         initial_sql,
         fold_others,
@@ -939,7 +950,7 @@ fn build_app(
         profiles,
         epochs: HashMap::new(),
         access: db.as_ref().map_or(Access::ReadOnly, |d| d.access()),
-        theme: theme::Palette::default(),
+        theme,
         langmap,
         read_only_lock,
         fold_others,
@@ -990,7 +1001,7 @@ fn build_app(
 pub async fn run(
     reg: Registry,
     active: &str,
-    settings: Settings,
+    mut settings: Settings,
     db: Option<Arc<Db>>,
     opening_failed: Option<String>,
     started: std::time::Instant,
@@ -1016,6 +1027,7 @@ pub async fn run(
     let mut terminal = ratatui::init();
     let (tx, mut rx) = mpsc::channel::<Msg>(32);
 
+    let notes = std::mem::take(&mut settings.theme_notes);
     let mut app = build_app(
         active,
         settings,
@@ -1024,6 +1036,11 @@ pub async fn run(
         opening_failed.as_deref(),
     );
     start_showing(&mut app, opening_failed.as_deref());
+    if !notes.is_empty() {
+        // a theme that could not be honoured is worth one line, not a
+        // refusal to start
+        app.status = notes.join(" · ");
+    }
     if let Some(db) = app.db() {
         spawn_databases(&db, &tx, app.origin(&app.active));
     }

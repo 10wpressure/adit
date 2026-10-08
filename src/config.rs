@@ -171,6 +171,20 @@ impl Default for Tree {
     }
 }
 
+/// `[theme]`. Absent means the terminal's own colours, which is the
+/// default and not a placeholder — see `ui::theme`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Theme {
+    /// one of `ui::theme::BUILT_IN`
+    #[serde(default)]
+    pub name: Option<String>,
+    /// per-role overrides, applied on top of `name` or of the default.
+    /// Keyed by role rather than by widget: a widget asks the palette for
+    /// meaning, so there is one place each colour is decided.
+    #[serde(default)]
+    pub colors: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Keys {
     /// Added to the built-in Cyrillic table rather than replacing it. An
@@ -193,6 +207,8 @@ pub struct Config {
     pub profiles: BTreeMap<String, Profile>,
     #[serde(default)]
     pub keys: Keys,
+    #[serde(default)]
+    pub theme: Theme,
     #[serde(default)]
     pub tree: Tree,
     #[serde(default)]

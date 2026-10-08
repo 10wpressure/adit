@@ -264,8 +264,11 @@ async fn open(profile: Option<&str>, read_only: bool) -> Result<Opened> {
             return Ok((registry(cfg), String::new(), Err(e), Settings::default()));
         }
     };
+    let (theme, theme_notes) = adit::ui::theme::Palette::from_config(&cfg.theme);
     let settings = Settings {
         langmap,
+        theme,
+        theme_notes,
         fold_others: cfg.tree.fold_others,
         focus_query: cfg.tree.focus_query,
         history_limit: cfg.history.limit,

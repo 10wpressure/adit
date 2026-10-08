@@ -181,3 +181,63 @@ fn the_leader_takes_arrows_as_well_as_hjkl() {
         );
     }
 }
+
+/// Styles, not just symbols: the usual `render` helper reads the glyphs
+/// and would not notice a theme at all.
+fn painted(app: &mut App, w: u16, h: u16) -> Vec<(String, ratatui::style::Style)> {
+    let mut t = Terminal::new(TestBackend::new(w, h)).expect("test backend");
+    t.draw(|f| draw::draw(f, app)).expect("draw");
+    let buf = t.backend().buffer().clone();
+    (0..buf.area.height)
+        .flat_map(|y| {
+            let buf = buf.clone();
+            (0..buf.area.width)
+                .map(|x| {
+                    let c = &buf[(x, y)];
+                    (c.symbol().to_string(), c.style())
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The criterion the theme work turns on, checked where it matters: on a
+/// drawn frame, not on the struct behind it. Someone with no `[theme]`
+/// keeps the terminal they configured, down to the byte.
+#[test]
+fn a_config_with_no_theme_paints_exactly_what_it_painted_before() {
+    let (palette, notes) = crate::ui::theme::Palette::from_config(&crate::config::Theme::default());
+    assert_eq!(notes, Vec::<String>::new());
+
+    let mut plain = app(Focus::Catalog, EditorMode::Normal);
+    let before = painted(&mut plain, 100, 30);
+
+    let mut configured = app(Focus::Catalog, EditorMode::Normal);
+    configured.theme = palette;
+    let after = painted(&mut configured, 100, 30);
+
+    assert_eq!(before, after, "an empty [theme] repainted the screen");
+}
+
+/// And a named one really does reach the screen — otherwise the test
+/// above passes because nothing is themed at all.
+#[test]
+fn a_named_theme_changes_what_is_painted() {
+    let mut plain = app(Focus::Catalog, EditorMode::Normal);
+    let before = painted(&mut plain, 100, 30);
+
+    let mut themed = app(Focus::Catalog, EditorMode::Normal);
+    let (palette, notes) = crate::ui::theme::Palette::from_config(
+        &toml::from_str("name = \"gruvbox-dark\"").expect("valid"),
+    );
+    assert_eq!(notes, Vec::<String>::new());
+    themed.theme = palette;
+    let after = painted(&mut themed, 100, 30);
+
+    assert_ne!(before, after, "the theme never reached the frame");
+    // the glyphs are the same; only the paint changed
+    let glyphs = |v: &[(String, ratatui::style::Style)]| {
+        v.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(glyphs(&before), glyphs(&after), "a theme moved the layout");
+}

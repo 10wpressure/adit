@@ -76,6 +76,28 @@ Run `adit --help` for the options and `adit --version` for the version.
 With no config at all, adit comes up connected to nothing and offers to
 write one — it never guesses a host.
 
+## Colours
+
+```toml
+[theme]
+name = "catppuccin-mocha"      # or catppuccin-latte, tokyo-night,
+                               # gruvbox-dark, nord
+[theme.colors]
+accent = "#89b4fa"             # or a terminal name: cyan, dark-gray
+```
+
+With no `[theme]` adit uses your terminal's own sixteen colours, and that
+is the default on purpose. If you have spent an evening on your scheme, a
+tool that paints fixed RGB over it is a tool you fight — which is why
+edtui's own theme and syntect were both turned down here. Naming a theme
+is how you ask for one.
+
+Overrides are keyed by role — `fg bg muted accent resting success warning
+danger on_danger keyword string number comment` — because a widget asks
+the palette for meaning rather than a colour, so each one is decided in a
+single place. A name adit does not know is a line on the status bar and
+the default, never a refusal to start.
+
 ## Try it without a database
 
 ```
