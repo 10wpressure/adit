@@ -92,11 +92,17 @@ tool that paints fixed RGB over it is a tool you fight — which is why
 edtui's own theme and syntect were both turned down here. Naming a theme
 is how you ask for one.
 
-Overrides are keyed by role — `fg bg muted accent resting success warning
-danger on_danger keyword string number comment` — because a widget asks
-the palette for meaning rather than a colour, so each one is decided in a
-single place. A name adit does not know is a line on the status bar and
-the default, never a refusal to start.
+`[theme.colors]` is how adit does custom themes. There are thirteen
+roles — `fg bg muted accent resting success warning danger on_danger
+keyword string number comment` — and setting all thirteen is a whole
+theme, so a palette adit has never heard of needs no pull request. Set a
+few beside `name` and they correct it instead.
+
+Keyed by role rather than by widget, because every widget asks the
+palette for a meaning rather than a colour: each one is decided in one
+place, and there is no pane whose border you have to find separately. A
+name adit does not know is a line on the status bar and the default,
+never a refusal to start.
 
 ## Try it without a database
 

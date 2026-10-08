@@ -14,6 +14,10 @@
 # under the state directory, because the rule here is that this file is
 # yours and adit does not edit it behind you.
 #
+# Colours live in `[theme]`, near the bottom. They are left commented out
+# on purpose: with no theme adit uses the colours your terminal already
+# has, and a file adit wrote should not quietly repaint your screen.
+#
 # This file holds references to credentials, never credential values.
 # Passwords come from `password_command` (stdout) or `password_env`.
 #
@@ -176,18 +180,31 @@ password_command = "printf adit"
 #
 # [theme.colors]
 # accent = "#89b4fa"
-# danger  = "red"
+# danger = "red"
 #
-# Overrides, applied on top of `name` or of the default. Keyed by role,
-# because a widget asks the palette for meaning rather than for a colour,
-# so each one is decided in a single place:
+# Your own theme, or a correction to one of the five above. This is how
+# adit does custom themes: there are thirteen colours and setting all
+# thirteen is a complete one, so a palette adit has never heard of needs
+# no pull request. Set beside `name` and these win; set alone and they
+# apply to the terminal default.
 #
-#   fg bg muted accent resting success warning danger on_danger
-#   keyword string number comment
+#   fg         ordinary text              bg         the background
+#   muted      type names, hints          accent     the focused pane
+#   resting    an unfocused cursor        success    ok, and `rw`
+#   warning    caution                    danger     errors, and PROD
+#   on_danger  text drawn on danger
+#   keyword    SQL keywords               string     SQL strings
+#   number     SQL numbers                comment    SQL comments
+#
+# Keyed by role rather than by widget, because every widget asks the
+# palette for a meaning rather than for a colour — so each one is decided
+# in exactly one place, and there is no pane whose border you have to find
+# separately.
 #
 # A value is either #rrggbb or a terminal colour name (cyan, dark-gray,
-# reset). A name adit does not know, or a colour it cannot read, is a line
-# on the status bar and the default — never a refusal to start.
+# reset). A name adit does not know, a colour it cannot read, or a role
+# that does not exist is a line on the status bar and the default — never
+# a refusal to start.
 
 
 # ---------------------------------------------------------------------------

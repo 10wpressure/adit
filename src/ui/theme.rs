@@ -571,6 +571,54 @@ mod theme_config_tests {
         assert!(notes.iter().any(|n| n.contains("on_danger")), "{notes:?}");
     }
 
+    /// The claim the documentation makes: thirteen colours and no `name`
+    /// is a complete theme, so a palette adit has never heard of needs no
+    /// pull request. Without this, `[theme.colors]` is only a patch on
+    /// somebody else's taste.
+    #[test]
+    fn colours_alone_are_a_whole_theme() {
+        let body: String = std::iter::once("[colors]".to_string())
+            .chain(
+                Palette::ROLES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, role)| format!("{role} = \"#0000{:02x}\"", i + 1)),
+            )
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let (p, notes) = Palette::from_config(&theme(&body));
+        assert_eq!(notes, Vec::<String>::new(), "a role was not understood");
+        for (i, c) in [
+            p.fg,
+            p.bg,
+            p.muted,
+            p.accent,
+            p.resting,
+            p.success,
+            p.warning,
+            p.danger,
+            p.on_danger,
+            p.keyword,
+            p.string,
+            p.number,
+            p.comment,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // each role got its own distinct colour, so none was dropped
+            // and none was written into a neighbour
+            assert_eq!(
+                c,
+                Color::Rgb(0, 0, u8::try_from(i + 1).expect("thirteen")),
+                "{} did not take its colour",
+                Palette::ROLES[i]
+            );
+        }
+        assert_ne!(p, Palette::default());
+    }
+
     /// `ROLES` is what the warning offers, so it has to be the set `set`
     /// actually accepts — a list that drifts is worse than none.
     #[test]
