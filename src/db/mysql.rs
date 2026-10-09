@@ -276,6 +276,28 @@ impl MySqlDb {
         Ok(r.rows.into_iter().filter_map(|mut c| c.pop()).collect())
     }
 
+    /// Indexes on one table.
+    ///
+    /// `information_schema.statistics` rather than `SHOW INDEX`, because
+    /// it is one row per column and that needs grouping, which `SHOW` is
+    /// not a subquery for.
+    pub async fn indexes(&self, database: &str, table: &str) -> Result<QueryResult> {
+        let sql = format!(
+            "SELECT index_name AS `name`, \
+             GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR ', ') AS `columns`, \
+             IF(MAX(non_unique) = 0, 'yes', '') AS `unique`, \
+             IF(index_name = 'PRIMARY', 'primary key', LOWER(MAX(index_type))) AS `kind` \
+             FROM information_schema.statistics \
+             WHERE table_schema = '{}' AND table_name = '{}' \
+             GROUP BY index_name \
+             ORDER BY index_name = 'PRIMARY' DESC, index_name",
+            database.replace('\'', "''"),
+            table.replace('\'', "''")
+        );
+        self.query_cancellable(&sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
+            .await
+    }
+
     /// Every table on the server, for the picker.
     pub async fn all_tables(&self) -> Result<(Vec<(String, String)>, bool)> {
         let sql = "SELECT table_schema, table_name FROM information_schema.tables \

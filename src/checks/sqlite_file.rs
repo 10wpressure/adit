@@ -14,7 +14,7 @@
 //! stack.
 
 use adit::db::{Access, Db};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 const MAKE: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL)";
 const SEED: &str = "INSERT INTO t VALUES (1, 'one'), (2, 'two')";
@@ -38,6 +38,7 @@ pub async fn sqlite_check() -> Result<()> {
         ("read-write", writable(&url).await),
         ("read-only", read_only(&url).await),
         ("layers", layers(&url).await),
+        ("indexes", indexes(&url).await),
     ] {
         match result {
             Ok(note) => println!("  {name:<12} PASS ({note})"),
@@ -116,6 +117,44 @@ async fn read_only(url: &str) -> Result<String> {
     );
     db.close().await;
     Ok("reads and lists, refuses to write".into())
+}
+
+/// SQLite names where an index came from, and the view reports that
+/// rather than flattening it into what the other engines would say.
+async fn indexes(url: &str) -> Result<String> {
+    let db = Db::sqlite(url, Access::ReadWrite).await?;
+    db.query("CREATE TABLE idx_probe (id INTEGER PRIMARY KEY, a TEXT UNIQUE, b TEXT, c TEXT)")
+        .await?;
+    db.query("CREATE INDEX idx_probe_b ON idx_probe (b)")
+        .await?;
+
+    let r = db.indexes("main", "idx_probe").await?;
+    let got: Vec<&str> = r.columns.iter().map(|(n, _)| n.as_str()).collect();
+    ensure!(
+        got == ["name", "columns", "unique", "kind"],
+        "columns are {got:?}"
+    );
+
+    let find = |kind: &str| r.rows.iter().find(|row| row[3] == kind).cloned();
+    let made = find("index").context("the CREATE INDEX is missing")?;
+    ensure!(made[0] == "idx_probe_b", "got {:?}", made[0]);
+    ensure!(made[1] == "b", "it covers {:?}", made[1]);
+    ensure!(made[2].is_empty(), "a plain index claims to be unique");
+
+    let uniq = find("unique constraint").context("the UNIQUE column is missing")?;
+    ensure!(uniq[1] == "a", "the unique index covers {:?}", uniq[1]);
+    ensure!(uniq[2] == "yes", "it is not marked unique");
+
+    // the control: `c` is indexed by nothing, so a view listing every
+    // column would be caught here
+    ensure!(
+        !r.rows.iter().any(|row| row[1] == "c"),
+        "an unindexed column is reported as an index"
+    );
+
+    db.query("DROP TABLE idx_probe").await?;
+    db.close().await;
+    Ok("a created index, a unique constraint, and nothing for an unindexed column".into())
 }
 
 /// What the two layers actually buy, stated as what can be proved.

@@ -226,6 +226,31 @@ impl SqliteDb {
         Ok((out, truncated))
     }
 
+    /// Indexes on one table.
+    ///
+    /// `origin` says where an index came from: `pk` for the implicit one
+    /// behind a primary key, `u` for a UNIQUE constraint, `c` for a
+    /// `CREATE INDEX`. Reporting that rather than flattening it is the
+    /// same discipline as the structure view — what SQLite says, not what
+    /// the other engines would have said.
+    pub async fn indexes(&self, database: &str, table: &str) -> Result<QueryResult> {
+        let sql = format!(
+            "SELECT l.name AS \"name\", \
+             (SELECT group_concat(i.name, ', ') \
+              FROM pragma_index_info(l.name) AS i) AS \"columns\", \
+             CASE l.\"unique\" WHEN 1 THEN 'yes' ELSE '' END AS \"unique\", \
+             CASE l.origin WHEN 'pk' THEN 'primary key' \
+                           WHEN 'u' THEN 'unique constraint' \
+                           ELSE 'index' END AS \"kind\" \
+             FROM pragma_index_list({}, {}) AS l \
+             ORDER BY l.origin = 'pk' DESC, l.name",
+            literal(table),
+            literal(database)
+        );
+        self.query_cancellable(&sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
+            .await
+    }
+
     /// The same five columns every other engine answers with, from
     /// `PRAGMA table_info`: cid, name, type, notnull, `dflt_value`, pk.
     pub async fn structure(&self, database: &str, table: &str) -> Result<QueryResult> {

@@ -240,8 +240,16 @@ closed, and the reason when one will not open. `⏎` or `o` connects,
 expands a database or loads a table; `x` lets go of a connection and
 asks first only if that would cancel a query it is running. `j`/`k`
 move, `/` filters across every connection at once, `s` shows a table's
-columns, types, nullability and keys, `y` copies the name, `r`
-refetches. `a` adds a profile, `e` edits the selected one, and `E` —
+columns, types, nullability and keys, `S` shows its indexes, `y` copies
+the name, `r` refetches.
+
+`S` is a second view rather than more columns on the first — index rows
+are not shaped like column rows. Each engine answers with its own truth:
+a btree on Postgres, an index origin on SQLite, and on ClickHouse the
+sorting key, partition key and any data-skipping indexes, named as what
+they are. ClickHouse has no secondary index in the sense the others mean,
+and an empty pane there would read as "no indexes", which is false and
+the opposite of useful. `a` adds a profile, `e` edits the selected one, and `E` —
 capital, and it asks — removes it from the config.
 
 **Profiles** — the form writes one profile back into your config and

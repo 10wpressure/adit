@@ -300,6 +300,35 @@ impl PgDb {
         Ok(res.rows.into_iter().filter_map(|mut c| c.pop()).collect())
     }
 
+    /// Indexes on one table.
+    ///
+    /// `pg_index` rather than `pg_indexes`, because the view gives the
+    /// `CREATE INDEX` text and what the pane wants is the parts: a name,
+    /// the columns, whether it is unique, and what kind. Reconstructing
+    /// those from DDL is parsing SQL to avoid asking a question.
+    pub async fn indexes(&self, schema: &str, table: &str) -> Result<QueryResult> {
+        let sql = format!(
+            "SELECT c.relname AS \"name\", \
+             (SELECT string_agg(a.attname, ', ' ORDER BY k.ord) \
+              FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
+              JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum) \
+               AS \"columns\", \
+             CASE WHEN i.indisunique THEN 'yes' ELSE '' END AS \"unique\", \
+             CASE WHEN i.indisprimary THEN 'primary key' ELSE am.amname END AS \"kind\" \
+             FROM pg_index i \
+             JOIN pg_class c ON c.oid = i.indexrelid \
+             JOIN pg_class t ON t.oid = i.indrelid \
+             JOIN pg_namespace n ON n.oid = t.relnamespace \
+             JOIN pg_am am ON am.oid = c.relam \
+             WHERE n.nspname = '{}' AND t.relname = '{}' \
+             ORDER BY i.indisprimary DESC, c.relname",
+            schema.replace('\'', "''"),
+            table.replace('\'', "''")
+        );
+        self.query_cancellable(&sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
+            .await
+    }
+
     /// Every table this connection can see, for the picker.
     ///
     /// Only this database: Postgres cannot query across them, so the

@@ -1763,20 +1763,39 @@ fn spawn_columns(
     });
 }
 
-fn spawn_structure(
+/// Which of a table's two views to fetch. Both land in the result grid,
+/// and neither goes through `start_query`, so neither can cancel the
+/// query the user is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Catalogue {
+    Columns,
+    Indexes,
+}
+
+impl Catalogue {
+    pub(crate) fn noun(self) -> &'static str {
+        match self {
+            Catalogue::Columns => "structure",
+            Catalogue::Indexes => "indexes",
+        }
+    }
+}
+
+fn spawn_catalog_view(
     db: &Arc<Db>,
     tx: &mpsc::Sender<Msg>,
     database: String,
     table: String,
     origin: Origin,
+    what: Catalogue,
 ) {
     let (db, tx) = (db.clone(), tx.clone());
     tokio::spawn(async move {
-        let work = Work::Query(Box::new(
-            db.structure(&database, &table)
-                .await
-                .map_err(|e| format!("{e:#}")),
-        ));
+        let got = match what {
+            Catalogue::Columns => db.structure(&database, &table).await,
+            Catalogue::Indexes => db.indexes(&database, &table).await,
+        };
+        let work = Work::Query(Box::new(got.map_err(|e| format!("{e:#}"))));
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
 }

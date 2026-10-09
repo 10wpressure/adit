@@ -4,8 +4,8 @@
 use super::{
     App, Msg, accept_completion, after_typing, answer, copy_to_clipboard, disconnect,
     export_clipboard, export_file, offer_config, open_menu, request_access, request_switch,
-    selected_cell, selected_row, spawn_databases, spawn_schemas, spawn_structure, spawn_tables,
-    start_query, step_history, which_connection,
+    selected_cell, selected_row, spawn_databases, spawn_schemas, spawn_tables, start_query,
+    step_history, which_connection,
 };
 use crate::conn::Registry;
 use crate::ui::catalog::Node;
@@ -411,9 +411,9 @@ fn complete_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) -> bool {
 /// wider than the terminal — a second renderer for five columns would be
 /// one more thing to keep in step for no gain. The query buffer is left
 /// alone, so `^E` still re-runs whatever was written there.
-fn structure(app: &mut App, tx: &mpsc::Sender<Msg>) {
+fn table_view(app: &mut App, tx: &mpsc::Sender<Msg>, what: crate::ui::Catalogue) {
     let Some((profile, Some(idx))) = cursor(app) else {
-        app.status = "structure is for a table; ⏎ opens a connection".into();
+        app.status = format!("{} is for a table; ⏎ opens a connection", what.noun());
         return;
     };
     let node = app
@@ -425,7 +425,7 @@ fn structure(app: &mut App, tx: &mpsc::Sender<Msg>) {
         qualifier, name, ..
     }) = node
     else {
-        app.status = "structure is for a table; ⏎ opens a database".into();
+        app.status = format!("{} is for a table; ⏎ opens a database", what.noun());
         return;
     };
     // that row's connection, not the editor's: reading a table's shape
@@ -435,9 +435,9 @@ fn structure(app: &mut App, tx: &mpsc::Sender<Msg>) {
         return;
     };
     app.busy = true;
-    app.status = format!("structure of {qualifier}.{name}");
+    app.status = format!("{} of {qualifier}.{name}", what.noun());
     let origin = app.origin(&profile);
-    spawn_structure(&db, tx, qualifier, name, origin);
+    crate::ui::spawn_catalog_view(&db, tx, qualifier, name, origin, what);
 }
 
 /// `e` on a connection row: open the form on that profile.
@@ -550,7 +550,11 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
                 None => app.status = "nothing selected".into(),
             }
         }
-        KeyCode::Char('s') => structure(app, tx),
+        KeyCode::Char('s') => table_view(app, tx, crate::ui::Catalogue::Columns),
+        // `S`, a second view rather than more columns on the first: index
+        // rows do not have the shape column rows do, and widening one
+        // table to fit both would make neither readable
+        KeyCode::Char('S') => table_view(app, tx, crate::ui::Catalogue::Indexes),
         KeyCode::Char('a') => app.form = Some(crate::ui::form::Form::adding()),
         KeyCode::Char('e') => edit_profile(app),
         // capital, and it asks: this is the one key here that deletes

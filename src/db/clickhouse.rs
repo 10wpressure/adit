@@ -271,6 +271,47 @@ impl ClickHouseDb {
         Ok(r.rows.into_iter().filter_map(|mut c| c.pop()).collect())
     }
 
+    /// What `ClickHouse` has instead of indexes.
+    ///
+    /// It has no secondary index in the sense the other engines mean. It
+    /// has a sorting key, usually a partition key, and optionally
+    /// data-skipping indexes — none of which is "an index on a column",
+    /// and all of which decide whether a query is fast. Reporting them
+    /// under their own names is the same discipline the structure view
+    /// already follows: say what this engine says, rather than normalise
+    /// it into a shape that would be a lie.
+    ///
+    /// An empty pane here would read as "no indexes", which is both false
+    /// and the opposite of useful.
+    pub async fn indexes(&self, database: &str, table: &str) -> Result<QueryResult> {
+        let (d, t) = (database.replace('\'', "''"), table.replace('\'', "''"));
+        // The filter is in a WITH rather than beside the projection: alias
+        // `name` to a literal in the same SELECT and ClickHouse resolves
+        // `WHERE name = 'orders'` against the *alias*, so the condition is
+        // always false and the pane is silently empty. Filtering first
+        // leaves nothing to shadow.
+        let sql = format!(
+            "WITH t AS ( \
+               SELECT sorting_key, partition_key FROM system.tables \
+               WHERE database = '{d}' AND name = '{t}' \
+             ) \
+             SELECT name, columns, unique, kind FROM ( \
+               SELECT 1 AS ord, '(sorting key)' AS name, sorting_key AS columns, \
+                      '' AS unique, 'how rows are ordered on disk' AS kind \
+               FROM t WHERE sorting_key != '' \
+               UNION ALL \
+               SELECT 2, '(partition key)', partition_key, '', \
+                      'which parts a query can skip whole' \
+               FROM t WHERE partition_key != '' \
+               UNION ALL \
+               SELECT 3, name, expr, '', concat(type, ' skip index') \
+               FROM system.data_skipping_indices \
+               WHERE database = '{d}' AND table = '{t}' \
+             ) ORDER BY ord"
+        );
+        self.query(&sql).await
+    }
+
     /// Every table on the server, for the picker.
     ///
     /// One query instead of one per database, because a picker that only

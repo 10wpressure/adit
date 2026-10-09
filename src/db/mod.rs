@@ -341,6 +341,22 @@ impl Db {
         }
     }
 
+    /// Indexes on one table, as `(name, columns, unique, kind)`.
+    ///
+    /// Four columns on every engine, each answering with its own truth —
+    /// `kind` is a btree on Postgres, a sorting key on `ClickHouse`, a
+    /// primary-key origin on SQLite. The view reports what the engine
+    /// says rather than a normalised fiction, which is the rule
+    /// `structure` already follows.
+    pub async fn indexes(&self, database: &str, table: &str) -> Result<QueryResult> {
+        match self {
+            Db::ClickHouse(c) => c.indexes(database, table).await,
+            Db::Postgres(p) => p.indexes(database, table).await,
+            Db::MySql(m) => m.indexes(database, table).await,
+            Db::Sqlite(s) => s.indexes(database, table).await,
+        }
+    }
+
     /// Every table the connection can see, as `(database, qualifier,
     /// name)` — the three parts `catalog::Node::Table` is keyed by.
     ///

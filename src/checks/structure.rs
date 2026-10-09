@@ -26,6 +26,12 @@ use anyhow::{Result, bail, ensure};
 /// the check has to be written against the same truth.
 struct Engine {
     profile: &'static str,
+    /// the index on `orders(user_id)` as this engine names it, or `None`
+    /// where the engine has no such thing
+    index: Option<&'static str>,
+    /// what `kind` should say for it. They genuinely differ, and the
+    /// difference is the reason the column exists.
+    index_kind: &'static str,
     /// what `structure()` takes as its first argument — Postgres names a
     /// schema here, the others a database
     database: &'static str,
@@ -44,18 +50,27 @@ const ENGINES: [Engine; 3] = [
         database: "adit_dev",
         id_type: "UInt32",
         id_key: "PK",
+        // ClickHouse has no secondary index here; what it has is the
+        // sorting key, and reporting that rather than an empty pane is
+        // the point of the view
+        index: None,
+        index_kind: "how rows are ordered on disk",
     },
     Engine {
         profile: "pg-dev",
         database: "public",
         id_type: "integer",
         id_key: "PK",
+        index: Some("orders_user_id_idx"),
+        index_kind: "btree",
     },
     Engine {
         profile: "my-dev",
         database: "adit_dev",
         id_type: "int unsigned",
         id_key: "PRI",
+        index: Some("orders_user_id_idx"),
+        index_kind: "btree",
     },
 ];
 
@@ -74,11 +89,79 @@ pub async fn structure_check() -> Result<()> {
                 failures += 1;
             }
         }
+        match indexes(&mut reg, e).await {
+            Ok(note) => println!("  {:<12} PASS indexes ({note})", e.profile),
+            Err(why) => {
+                println!("  {:<12} FAIL indexes ({why:#})", e.profile);
+                failures += 1;
+            }
+        }
     }
 
     ensure!(failures == 0, "{failures} engine(s) failed");
     println!("\n  structure-check: PASS");
     Ok(())
+}
+
+const INDEX_HEADERS: [&str; 4] = ["name", "columns", "unique", "kind"];
+
+/// The index view, which is a different question from the structure one:
+/// "why is this query slow" rather than "what is in this table".
+async fn indexes(reg: &mut Registry, e: &Engine) -> Result<String> {
+    let db = reg.acquire(e.profile).await?;
+    let r = db.indexes(e.database, "orders").await?;
+
+    let got: Vec<&str> = r.columns.iter().map(|(n, _)| n.as_str()).collect();
+    ensure!(
+        got == INDEX_HEADERS,
+        "columns are {got:?}, expected {INDEX_HEADERS:?}"
+    );
+    ensure!(!r.rows.is_empty(), "no rows at all for orders");
+
+    let find = |want: &str| r.rows.iter().find(|row| row[0] == want).cloned();
+
+    let Some(name) = e.index else {
+        return no_secondary_indexes(&r, e);
+    };
+
+    let Some(row) = find(name) else {
+        bail!(
+            "{name} is missing; got {:?}",
+            r.rows.iter().map(|row| &row[0]).collect::<Vec<_>>()
+        );
+    };
+    ensure!(row[1] == "user_id", "{name} covers {:?}", row[1]);
+    ensure!(row[2].is_empty(), "{name} claims to be unique");
+    ensure!(row[3] == e.index_kind, "{name} is a {:?}", row[3]);
+
+    // The control. Without it this passes against a view that lists every
+    // column of the table as an index of its own.
+    ensure!(
+        find("amount").is_none() && find("status").is_none(),
+        "an unindexed column is being reported as an index"
+    );
+    // and the pair that makes `unique` mean anything
+    let Some(pk) = find("orders_pkey").or_else(|| find("PRIMARY")) else {
+        bail!("the primary key is not reported");
+    };
+    ensure!(pk[2] == "yes", "the primary key is not marked unique");
+    ensure!(pk[3] == "primary key", "the primary key is a {:?}", pk[3]);
+
+    Ok(format!("{name} on {}, and a unique primary key", row[1]))
+}
+
+/// `ClickHouse`: an empty pane would read as "no indexes", which is false
+/// and the opposite of useful.
+fn no_secondary_indexes(r: &adit::db::QueryResult, e: &Engine) -> Result<String> {
+    let Some(row) = r.rows.iter().find(|row| row[0] == "(sorting key)") else {
+        bail!(
+            "no sorting key reported; got {:?}",
+            r.rows.iter().map(|row| &row[0]).collect::<Vec<_>>()
+        );
+    };
+    ensure!(row[1] == "id", "the sorting key is {:?}", row[1]);
+    ensure!(row[3] == e.index_kind, "named as {:?}", row[3]);
+    Ok(format!("sorting key {}, named as what it is", row[1]))
 }
 
 async fn one(reg: &mut Registry, e: &Engine) -> Result<String> {
