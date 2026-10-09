@@ -33,8 +33,42 @@ use std::collections::BTreeMap;
 /// bounded so a stuck key cannot allocate forever.
 pub const MAX: usize = 9;
 
-/// A parked buffer: the text, and whether it is still adit's to replace.
-type Parked = (EditorState, bool);
+/// Everything a tab holds while you are not looking at it.
+///
+/// The grid travels with the buffer now. Before that it was
+/// shared and switching tabs cleared it, which made the second tab
+/// useless for the thing people open one for: comparing two results.
+pub struct Parked {
+    pub editor: EditorState,
+    /// whether the text is still adit's to replace
+    pub autofilled: bool,
+    pub grid: Grid,
+}
+
+/// The result pane's whole state.
+///
+/// Bundled rather than six fields parked one at a time, so adding a
+/// seventh cannot be half-done — and `clear_grid` is `Grid::default()`
+/// rather than six assignments that could drift apart.
+///
+/// **Memory.** Each grid is bounded by `db::TOTAL_BYTES_CAP`, so nine
+/// tabs bound the lot at nine times that. Deliberate: the caps exist so a
+/// wide table cannot take the process out, and that still holds — the
+/// bound is bounded, it just got bigger. Reaching it takes nine separately
+/// enormous queries, and the tab that is costing you memory is one `␣x`
+/// away. `the_worst_case_is_bounded_and_known` pins the arithmetic so the
+/// number in this comment cannot drift.
+#[derive(Default)]
+pub struct Grid {
+    pub result: crate::db::QueryResult,
+    pub widths: Vec<u16>,
+    pub col_offset: usize,
+    pub row: usize,
+    pub row_offset: usize,
+    /// which connection produced it, so one is never passed off as
+    /// another's
+    pub from: String,
+}
 
 /// One connection's buffers. The current one is live in `App.editor`
 /// rather than here, so there is one place a buffer can be being edited.
@@ -43,6 +77,15 @@ pub struct Tabs {
     current: usize,
     /// every tab that exists, including the live one
     open: Vec<usize>,
+}
+
+/// A tab nobody has visited: no text, no grid.
+fn blank() -> Parked {
+    Parked {
+        editor: EditorState::new(Lines::from("")),
+        autofilled: true,
+        grid: Grid::default(),
+    }
 }
 
 impl Default for Tabs {
@@ -80,6 +123,21 @@ impl Tabs {
         self.parked.insert(self.current, live);
     }
 
+    /// Put a grid into a tab that is not the current one.
+    ///
+    /// A late result belongs to the tab that started the query.
+    /// `Err` hands the grid back — the tab was closed while its query
+    /// ran, or it is the one you are looking at. Same shape as the rest of
+    /// this module, for the same reason: a refusal that swallows what it
+    /// was given is how rows somebody waited for get dropped.
+    pub fn put_grid(&mut self, tab: usize, grid: Grid) -> Result<(), Grid> {
+        if !self.open.contains(&tab) || tab == self.current {
+            return Err(grid);
+        }
+        self.parked.entry(tab).or_insert_with(blank).grid = grid;
+        Ok(())
+    }
+
     /// Take back this connection's current tab, if it has ever had one.
     ///
     /// `None` for a connection never visited, which the caller answers
@@ -108,10 +166,7 @@ impl Tabs {
         }
         self.parked.insert(self.current, live);
         self.current = to;
-        Ok(self
-            .parked
-            .remove(&to)
-            .unwrap_or_else(|| (EditorState::new(Lines::from("")), true)))
+        Ok(self.parked.remove(&to).unwrap_or_else(blank))
     }
 
     /// Open the lowest free number and move to it.
@@ -127,7 +182,7 @@ impl Tabs {
         self.open.sort_unstable();
         self.parked.insert(self.current, live);
         self.current = next;
-        Ok((EditorState::new(Lines::from("")), true))
+        Ok(blank())
     }
 
     /// Close the live tab and move to its neighbour.
@@ -146,10 +201,7 @@ impl Tabs {
         // the one to its left, or the first if it was leftmost
         let next = self.open[at.saturating_sub(1)];
         self.current = next;
-        Ok(self
-            .parked
-            .remove(&next)
-            .unwrap_or_else(|| (EditorState::new(Lines::from("")), true)))
+        Ok(self.parked.remove(&next).unwrap_or_else(blank))
     }
 }
 
@@ -158,14 +210,34 @@ mod tests {
     use super::*;
 
     fn buffer(text: &str) -> Parked {
-        (EditorState::new(Lines::from(text)), false)
+        Parked {
+            editor: EditorState::new(Lines::from(text)),
+            autofilled: false,
+            grid: Grid::default(),
+        }
+    }
+
+    /// A parked buffer carrying a result, for the tests that check the
+    /// grid travels with it.
+    fn with_rows(text: &str, rows: usize) -> Parked {
+        Parked {
+            grid: Grid {
+                result: crate::db::QueryResult {
+                    columns: vec![("c".into(), "String".into())],
+                    rows: vec![vec!["x".into()]; rows],
+                    ..Default::default()
+                },
+                ..Grid::default()
+            },
+            ..buffer(text)
+        }
     }
 
     /// `Result::expect` wants the other side to be `Debug`, and
     /// `EditorState` is not. `.ok()`/`.err()` first, then `Option::expect`,
     /// which wants nothing.
     fn text(p: &Parked) -> String {
-        p.0.lines.flatten(&Some('\n')).into_iter().collect()
+        p.editor.lines.flatten(&Some('\n')).into_iter().collect()
     }
 
     #[test]
@@ -267,6 +339,69 @@ mod tests {
         let _ = t.open_new(buffer("d"));
         assert_eq!(t.current(), 2, "it should reuse the gap");
         assert_eq!(t.open(), [1, 2, 3]);
+    }
+
+    /// The grid travels with the buffer.
+    #[test]
+    fn a_parked_tab_keeps_its_rows() {
+        let mut t = Tabs::default();
+        let fresh = t.open_new(with_rows("one", 3)).ok().expect("a second tab");
+        assert_eq!(fresh.grid.result.rows.len(), 0, "a new tab starts empty");
+
+        let back = t.switch_to(1, with_rows("two", 9)).ok().expect("back to 1");
+        assert_eq!(back.grid.result.rows.len(), 3, "tab 1's rows were lost");
+
+        let forward = t.switch_to(2, with_rows("one", 3)).ok().expect("to 2");
+        assert_eq!(forward.grid.result.rows.len(), 9, "tab 2's rows were lost");
+    }
+
+    /// A result that outlives the tab switch that started it belongs to
+    /// the tab that asked, and is there when you come back.
+    #[test]
+    fn a_grid_can_be_put_into_a_tab_you_are_not_on() {
+        let mut t = Tabs::default();
+        let _ = t.open_new(buffer("one"));
+        // on tab 2; the result is tab 1's
+        let grid = with_rows("", 5).grid;
+        assert!(t.put_grid(1, grid).is_ok());
+
+        let back = t.switch_to(1, buffer("two")).ok().expect("back to 1");
+        assert_eq!(back.grid.result.rows.len(), 5);
+    }
+
+    /// The refusals hand the grid back rather than swallowing rows
+    /// somebody waited for.
+    #[test]
+    fn a_grid_for_a_missing_or_current_tab_comes_back() {
+        let mut t = Tabs::default();
+        let _ = t.open_new(buffer("one"));
+
+        let returned = t.put_grid(7, with_rows("", 2).grid);
+        assert_eq!(
+            returned.err().map(|g| g.result.rows.len()),
+            Some(2),
+            "a grid for a tab that is not open was swallowed"
+        );
+        let returned = t.put_grid(2, with_rows("", 4).grid);
+        assert_eq!(
+            returned.err().map(|g| g.result.rows.len()),
+            Some(4),
+            "a grid for the current tab was swallowed"
+        );
+    }
+
+    /// Nine tabs each holding a capped result is nine times the budget.
+    /// That is deliberate and bounded — the caps exist so a wide table
+    /// cannot take the process out, and it still cannot — but the number
+    /// is written down in `Grid`'s doc comment, so it is pinned here.
+    #[test]
+    fn the_worst_case_is_bounded_and_known() {
+        let worst = crate::db::TOTAL_BYTES_CAP * MAX;
+        assert_eq!(
+            worst,
+            144 * 1024 * 1024,
+            "the bound moved: say so in `Grid`"
+        );
     }
 
     /// Bounded, so a stuck key cannot allocate for ever.

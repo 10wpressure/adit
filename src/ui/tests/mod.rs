@@ -68,7 +68,6 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         result,
         result_from: "ch-dev".into(),
         query_tab: 1,
-        result_tab: 1,
         widths,
         col_offset: 0,
         row: 0,

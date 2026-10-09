@@ -222,7 +222,12 @@ you are standing in; `␣f` jumps you to a thing you named.
 **Tabs** — up to nine query buffers per connection, so a half-written
 join can wait while you go and look something up. Every tab is drawn in
 the editor's title with the current one marked, rather than in a tab bar
-of its own: a bar would cost a row of the editor permanently. Closing a tab that has a query in it asks first, and the query it closes
+of its own: a bar would cost a row of the editor permanently. Each tab keeps its own result, its own scroll position and the connection
+it came from, so a second tab is somewhere to compare two answers rather
+than somewhere to lose one. A query that finishes after you have moved on
+waits in the tab that asked for it.
+
+Closing a tab that has a query in it asks first, and the query it closes
 joins the history ring — `␣[` brings it back for the rest of the session.
 `␣w` writes the query to a `.sql` file if you want it after that. Buffers are per
 connection and live in memory only, like the history: a query can hold an

@@ -240,13 +240,12 @@ struct App {
     /// which profile produced `result`, so a stale grid is labelled rather
     /// than silently attributed to the connection now selected
     result_from: String,
-    /// the tab the running query was started on, and the tab the grid on
-    /// screen belongs to. One query runs at a time, so one of each is
-    /// enough; a result that outlives a tab switch is labelled rather than
-    /// thrown away, by the rule `result_from` already follows for
-    /// connections.
+    /// the tab the running query was started on. One query runs at a
+    /// time, so one is enough. A result that outlives a tab switch is
+    /// parked in the tab that asked for it — `result_tab` existed to
+    /// label that case while the grid was shared, and per-tab grids removed
+    /// the sharing and the label with it.
     query_tab: usize,
-    result_tab: usize,
     widths: Vec<u16>,
     col_offset: usize,
     /// The selected row and the first one drawn. Owned here rather than left
@@ -354,7 +353,7 @@ impl App {
         let live = self.take_live();
         // read after `take_live`, which may have restored an abandoned draft
         let carried = live
-            .0
+            .editor
             .lines
             .flatten(&Some('\n'))
             .into_iter()
@@ -365,14 +364,20 @@ impl App {
         // than blanking: running the same query against another server
         // is a thing people do deliberately. A new *tab* does not —
         // asking for one means asking for a blank one.
-        let (next, autofilled) = self
+        let next = self
             .tabs
             .entry(to.to_owned())
             .or_default()
             .take_current()
-            .unwrap_or_else(|| (EditorState::new(Lines::from(carried.as_str())), true));
-        self.editor = next;
-        self.autofilled = autofilled;
+            .unwrap_or_else(|| tabs::Parked {
+                editor: EditorState::new(Lines::from(carried.as_str())),
+                autofilled: true,
+                // the text carries over; the grid does not. It belongs to
+                // the connection that produced it, which is the one being
+                // left.
+                grid: tabs::Grid::default(),
+            });
+        self.put_live(next);
     }
 
     /// Move within this connection's tabs. `what` decides which.
@@ -427,21 +432,18 @@ impl App {
         let (at, of) = (slot.current(), slot.count());
 
         match moved {
-            Ok((editor, autofilled)) => {
-                self.editor = editor;
-                self.autofilled = autofilled;
+            Ok(parked) => {
+                // the grid comes with it: a tab holds its own result now,
+                // which is what a second tab is for
+                self.put_live(parked);
                 // asking for a tab is asking to be in it; from the results
                 // pane the only visible effect would otherwise be the
                 // title changing. A refused move does not steal focus.
                 self.focus = Focus::Editor;
-                // the grid belongs to the query that produced it, and that
-                // query is on another tab now
-                self.clear_grid();
                 self.status = format!("tab {at} of {of}");
             }
-            Err((editor, autofilled)) => {
-                self.editor = editor;
-                self.autofilled = autofilled;
+            Err(parked) => {
+                self.put_live(parked);
                 self.status = match what {
                     TabAction::New => format!("{} tabs is the limit", tabs::MAX),
                     TabAction::Close => "the last tab stays open".into(),
@@ -456,16 +458,78 @@ impl App {
     /// Every switch away from a buffer goes through here, so that ending a
     /// history walk is not something each caller has to remember: see
     /// `History::end_walk` for what a walk left open would do.
-    fn take_live(&mut self) -> (EditorState, bool) {
+    fn take_live(&mut self) -> tabs::Parked {
         if let Some(draft) = self.history.end_walk(&self.sql()) {
             self.editor = EditorState::new(Lines::from(draft.as_str()));
             // the draft is the user's own text, not something adit wrote
             self.autofilled = false;
         }
-        (
-            std::mem::replace(&mut self.editor, EditorState::new(Lines::from(""))),
-            self.autofilled,
-        )
+        tabs::Parked {
+            editor: std::mem::replace(&mut self.editor, EditorState::new(Lines::from(""))),
+            autofilled: self.autofilled,
+            grid: self.take_grid(),
+        }
+    }
+
+    /// The result pane's state, out of `App` and into something parkable.
+    fn take_grid(&mut self) -> tabs::Grid {
+        tabs::Grid {
+            result: std::mem::take(&mut self.result),
+            widths: std::mem::take(&mut self.widths),
+            col_offset: std::mem::take(&mut self.col_offset),
+            row: std::mem::take(&mut self.row),
+            row_offset: std::mem::take(&mut self.row_offset),
+            from: std::mem::take(&mut self.result_from),
+        }
+    }
+
+    fn put_live(&mut self, parked: tabs::Parked) {
+        self.editor = parked.editor;
+        self.autofilled = parked.autofilled;
+        self.put_grid(parked.grid);
+    }
+
+    fn put_grid(&mut self, grid: tabs::Grid) {
+        self.result = grid.result;
+        self.widths = grid.widths;
+        self.col_offset = grid.col_offset;
+        self.row = grid.row;
+        self.row_offset = grid.row_offset;
+        self.result_from = grid.from;
+        // the pane is a different thing now, even if it is now empty
+        self.result_epoch += 1;
+    }
+
+    /// A query finished. The grid goes to the tab that asked for it.
+    ///
+    /// A result can arrive after a tab switch. Park it on the original
+    /// tab so the rows are there when the user returns.
+    fn result_arrived(&mut self, r: QueryResult) {
+        let note = describe(&r);
+        let grid = tabs::Grid {
+            widths: draw::column_widths(&r),
+            result: r,
+            col_offset: 0,
+            row: 0,
+            row_offset: 0,
+            from: self.active.clone(),
+        };
+
+        let wanted = self.query_tab;
+        let grid = match self.tabs.get_mut(&self.active) {
+            Some(tabs) => match tabs.put_grid(wanted, grid) {
+                Ok(()) => {
+                    self.status = format!("{note} · in tab {wanted}");
+                    return;
+                }
+                // it is this tab, or that tab is gone: show it here rather
+                // than dropping rows somebody waited for
+                Err(grid) => grid,
+            },
+            None => grid,
+        };
+        self.put_grid(grid);
+        self.status = note;
     }
 
     /// Drop the result grid, for a move that leaves the query behind.
@@ -976,7 +1040,6 @@ fn build_app(
         result: QueryResult::default(),
         result_from: active.to_owned(),
         query_tab: 1,
-        result_tab: 1,
         widths: Vec::new(),
         col_offset: 0,
         row: 0,
@@ -1169,17 +1232,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             app.busy = false;
             app.running = None;
             match *r {
-                Ok(r) => {
-                    app.status = describe(&r);
-                    app.widths = draw::column_widths(&r);
-                    app.col_offset = 0;
-                    app.result = r;
-                    app.result_epoch += 1;
-                    app.result_from = app.active.clone();
-                    app.result_tab = app.query_tab;
-                    app.row = 0;
-                    app.row_offset = 0;
-                }
+                Ok(r) => app.result_arrived(r),
                 Err(e) => app.status = e,
             }
         }

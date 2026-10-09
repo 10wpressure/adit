@@ -59,22 +59,75 @@ fn the_title_counts_the_tabs_only_once_there_are_two() {
     assert!(back.contains("query  1  2  3  · NORMAL"), "{back}");
 }
 
-/// A grid belongs to the query that produced it, and that query is on
-/// another tab now — the same rule as switching connections.
+/// The point of a second tab: two queries, two results, both kept.
+///
+/// Switching used to clear the grid — correct by the rule that a grid
+/// belongs to the query that produced it, and useless for the thing
+/// people open a second tab to do.
 #[test]
-fn switching_tabs_clears_the_result_grid() {
-    let result = QueryResult {
+fn each_tab_keeps_its_own_result() {
+    let first = QueryResult {
         columns: vec![("c".into(), "String".into())],
         rows: vec![vec!["from-tab-one".into()]],
         ..Default::default()
     };
-    let mut a = app_with(Focus::Editor, EditorMode::Normal, result);
-    a.row = 0;
+    let mut a = app_with(Focus::Editor, EditorMode::Normal, first);
     assert!(render(&mut a, 100, 30).contains("from-tab-one"));
 
     press(&mut a, " t");
-    assert!(a.result.rows.is_empty(), "the grid outlived its query");
-    assert!(!render(&mut a, 100, 30).contains("from-tab-one"));
+    assert!(
+        !render(&mut a, 100, 30).contains("from-tab-one"),
+        "tab one's rows followed us to tab two"
+    );
+
+    // a result of tab two's own
+    let origin = a.invalidate(&a.active.clone());
+    a.query_tab = a.tab_position().0;
+    let second = QueryResult {
+        columns: vec![("c".into(), "String".into())],
+        rows: vec![vec!["from-tab-two".into()]],
+        ..Default::default()
+    };
+    apply_t(&mut a, Msg::Work(origin, Work::Query(Box::new(Ok(second)))));
+    assert!(render(&mut a, 100, 30).contains("from-tab-two"));
+
+    press(&mut a, " 1");
+    let back = render(&mut a, 100, 30);
+    assert!(
+        back.contains("from-tab-one"),
+        "tab one's result was cleared:\n{back}"
+    );
+    assert!(
+        !back.contains("from-tab-two"),
+        "tab two's result leaked:\n{back}"
+    );
+
+    press(&mut a, " 2");
+    assert!(
+        render(&mut a, 100, 30).contains("from-tab-two"),
+        "tab two's result was lost"
+    );
+}
+
+/// The scroll position is part of the result, not of the pane: coming
+/// back to a tab should find it where you left it.
+#[test]
+fn a_tab_keeps_where_it_was_scrolled_to() {
+    let wide = QueryResult {
+        columns: vec![("c".into(), "String".into())],
+        rows: (0..50).map(|i| vec![format!("row-{i}")]).collect(),
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, wide);
+    a.row = 30;
+    a.row_offset = 25;
+
+    press(&mut a, " t");
+    assert_eq!(a.row, 0, "a new tab starts at the top");
+
+    press(&mut a, " 1");
+    assert_eq!(a.row, 30, "the selection moved while the tab was parked");
+    assert_eq!(a.row_offset, 25, "the scroll moved");
 }
 
 /// Closing the only tab would leave the connection with nowhere to type.
@@ -256,19 +309,18 @@ fn an_edited_entry_wins_over_the_draft_it_replaced() {
     assert_eq!(a.sql(), "SELECT older WHERE id = 1", "the edit was lost");
 }
 
-/// A query started on tab one finishes after `␣t`. The grid is shared in
-/// this stage, so the result does land — but it must say where it came
-/// from, by the rule the connection case already follows: never let one
-/// tab's grid pass for another's.
+/// A query started on tab two finishes after you have moved to tab one.
+///
+/// It used to land on whatever tab you were looking at, labelled
+/// `results · from tab 2`. Now it is parked in the tab that asked, and is
+/// there when you go back — which is what the label was apologising for.
 #[test]
-fn a_result_from_another_tab_says_so() {
+fn a_late_result_waits_in_the_tab_that_asked_for_it() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
-    // started on tab two, not tab one: `result_tab` starts at 1, so a test
-    // that ran its query from tab one would pass without the assignment
-    // that carries the starting tab to the result
     press(&mut a, " t");
     let origin = a.invalidate(&a.active.clone());
     a.query_tab = a.tab_position().0;
+    assert_eq!(a.query_tab, 2);
 
     press(&mut a, " 1");
     let r = QueryResult {
@@ -278,11 +330,39 @@ fn a_result_from_another_tab_says_so() {
     };
     apply_t(&mut a, Msg::Work(origin, Work::Query(Box::new(Ok(r)))));
 
-    let screen = render(&mut a, 100, 30);
-    assert!(screen.contains("late"), "the result was thrown away");
+    let here = render(&mut a, 100, 30);
     assert!(
-        screen.contains("from tab 2"),
-        "the grid passes for tab one's own: {screen}"
+        !here.contains("late"),
+        "tab two's result landed on tab one:\n{here}"
+    );
+    assert!(
+        a.status.contains("tab 2"),
+        "it did not say where: {}",
+        a.status
+    );
+
+    press(&mut a, " 2");
+    let there = render(&mut a, 100, 30);
+    assert!(there.contains("late"), "the result was lost:\n{there}");
+}
+
+/// A tab closed while its query was running has nowhere to put the rows,
+/// and somebody waited for them — so they land here rather than nowhere.
+#[test]
+fn a_result_for_a_tab_that_is_gone_lands_where_you_are() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    let origin = a.invalidate(&a.active.clone());
+    a.query_tab = 7; // never opened
+
+    let r = QueryResult {
+        columns: vec![("c".into(), "String".into())],
+        rows: vec![vec!["orphan".into()]],
+        ..Default::default()
+    };
+    apply_t(&mut a, Msg::Work(origin, Work::Query(Box::new(Ok(r)))));
+    assert!(
+        render(&mut a, 100, 30).contains("orphan"),
+        "the rows were dropped"
     );
 }
 
