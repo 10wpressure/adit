@@ -102,9 +102,9 @@ impl Registry {
 
     /// `--read-only`: refuse writes for this run whatever the config says.
     ///
-    /// A *flag* rather than a remembered choice, which is the whole
-    /// argument of the access design: a persisted permission outlives the reason
-    /// for it, and the convenience it buys is already available by writing
+    /// A *flag* rather than a remembered choice, deliberately: a
+    /// persisted permission outlives the reason for it, and the
+    /// convenience it would buy is already available by writing
     /// `read_only = true` in the profile. This is explicit, it lasts
     /// exactly one run, and there is deliberately no `--read-write` to
     /// match it — loosening stays a deliberate keystroke on the connection

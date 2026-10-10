@@ -3,8 +3,8 @@
 //!
 //! The easy failure is the one that arrives before any rows: the server
 //! says no and adit says so. The one worth checking is the other shape —
-//! rows arrive, look fine, and then the query fails. the execution contract's hardened
-//! contract puts it plainly: rows followed by an error remain partial or
+//! rows arrive, look fine, and then the query fails. adit's contract is
+//! explicit about that one: rows followed by an error remain partial or
 //! error, never Done.
 //!
 //! Measured 2026-10-03, and it was not true. `ClickHouse` writes the

@@ -1,7 +1,9 @@
 # Architecture
 
-Design phase; `src/main.rs` is still the generated scaffold. Updated by the
-2026-09-26 CTO review. No runtime or database guarantees have been validated.
+Why adit is shaped the way it is, and what was measured rather than
+assumed. Every claim here about a database's behaviour was checked against
+a real server — the `--*-check` subcommands are those checks, and they run
+in `mise run smoke` and in CI.
 
 ## First implementation
 
@@ -75,8 +77,9 @@ worth more here than extensibility nobody is asking for. A trait becomes the
 right answer only if out-of-tree backends ever do.
 
 Engine differences live in `Capabilities` so no UI code branches on engine:
-Postgres has schemas, the others do not; ClickHouse can cancel server-side,
-Postgres and MySQL cannot yet.
+Postgres has schemas, the others do not; all three servers can cancel a
+statement, and SQLite cannot, because it runs in this process and there is
+no handle to interrupt it.
 
 The enum earned itself on the third backend: adding `MySql` failed to
 compile until every match arm handled it, and one had been missed.
@@ -245,7 +248,7 @@ Release build, this Mac, against `dev/compose.yaml`, five runs per engine
 | PostgreSQL | 4.1–9.2 ms | 5.6–10.8 ms | 1.5–1.7 ms |
 | MySQL | 2.8–4.7 ms | 4.1–6.0 ms | 1.3–1.4 ms |
 
-Against the 100 ms target in the MVP, with about thirteen times the
+Against a 100 ms target, with about thirteen times the
 budget spare. These are localhost connections; the `connected` column is the
 one that will grow on a real endpoint, which is why it is reported apart.
 Measured rather than inherited — no comparison against another tool's
@@ -297,16 +300,17 @@ Switching cancels the in-flight query server-side first, through the same
 `cancel_in_flight` used on quit. The editor buffer survives a switch: the
 query you were writing is yours, not the connection's.
 
-The picker is **scaffolding, not the design.** The intended shape is a tree
-of every connection in the left pane: move the cursor to one, press `⏎`, it
-opens; move to another, press `⏎`, that one opens too, and both stay open.
-There is no *switch* verb — navigating is the interface, and connecting is a
-side effect of opening a node. `^P`, `^B` and the `switched to X` status all
-exist because there is one active connection and a way to change which;
-under a tree there is only a cursor, and they should be removed rather than
-kept alongside it. The registry already holds several
-connections at once, so the code is not in the way — the global `Generation`
-counter is, and becomes per-profile when the tree lands.
+**Navigating is the interface.** Every configured connection is a row in
+the left pane: move the cursor to one, press `⏎`, it opens; move to
+another, press `⏎`, that one opens too, and both stay open. There is no
+*switch* verb, and connecting is a side effect of opening a node rather
+than a thing you ask for separately.
+
+That shape replaced a modal picker and a pair of chords, and removed them
+rather than keeping both: under a tree there is only a cursor, so `^P`,
+`^B` and a `switched to X` status had nothing left to mean. `Generation`
+is per-profile for the same reason — several connections are live at once,
+so one global counter could not say which reply was stale.
 
 `--switch-check` proves the registry end to end against the dev stack: each
 profile answers with a catalog only its own engine could produce, a second
@@ -372,8 +376,7 @@ Verification used to be a separate `Db::verify_access` that `main::open` was
 trusted to call. That held for exactly as long as there was one call site. The
 status bar draws its badge from `access()`, so a `Db` built anywhere else would
 have claimed a protection nobody established — and the connection registry
-is a second construction path, inside the UI, far from
-`main::open`. The invariant now lives in the constructor, where it cannot be
+is a second construction path, inside the UI, far from `main::open`. The invariant now lives in the constructor, where it cannot be
 forgotten. The per-engine `connect` functions stay public and unverified
 because `--readonly-check` builds that connection deliberately.
 

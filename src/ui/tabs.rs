@@ -35,9 +35,9 @@ pub const MAX: usize = 9;
 
 /// Everything a tab holds while you are not looking at it.
 ///
-/// The grid travels with the buffer now. Before that it was
-/// shared and switching tabs cleared it, which made the second tab
-/// useless for the thing people open one for: comparing two results.
+/// The grid travels with the buffer. It used to be shared, and switching
+/// tabs cleared it — which made the second tab useless for the thing
+/// people open one for: comparing two results.
 pub struct Parked {
     pub editor: EditorState,
     /// whether the text is still adit's to replace
@@ -341,7 +341,7 @@ mod tests {
         assert_eq!(t.open(), [1, 2, 3]);
     }
 
-    /// The grid travels with the buffer.
+    /// The grid travels with the buffer, which is the whole point.
     #[test]
     fn a_parked_tab_keeps_its_rows() {
         let mut t = Tabs::default();

@@ -209,8 +209,8 @@ impl Palette {
     /// honoured.
     ///
     /// Warnings rather than errors throughout: a misspelled colour must
-    /// not stand between someone and their database, and `[keys]` set
-    /// that precedent in the keymap.
+    /// not stand between someone and their database, and `[keys]` already
+    /// set that precedent.
     pub fn from_config(theme: &crate::config::Theme) -> (Self, Vec<String>) {
         let mut notes = Vec::new();
         let mut palette = match theme.name.as_deref() {

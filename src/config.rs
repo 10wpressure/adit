@@ -716,6 +716,40 @@ password_env = "ADIT_TEST_PW"
         );
     }
 
+    #[test]
+    fn the_crate_mentions_no_private_tracker() {
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut found = Vec::new();
+        let mut stack = vec![here.join("src"), here.join("docs")];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(text) = std::fs::read_to_string(&path) {
+                    let lower = text.to_lowercase();
+                    let legacy_id = lower.as_bytes().windows(5).any(|w| {
+                        matches!(
+                            w,
+                            [b'a'..=b'z', b'0'..=b'9', b'a'..=b'z', b'.', b'0'..=b'9']
+                        )
+                    });
+                    if legacy_id || lower.contains(concat!("://open?", "path=")) {
+                        found.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "these ship in the crate and point at a tracker nobody else \
+             can read: {found:?}"
+        );
+    }
+
     /// adit writes this file for anyone who has none, so a typo in it is a
     /// first run that cannot load its own config. Nothing checked that
     /// until 2026-10-05, which is a long time to ship a template on the

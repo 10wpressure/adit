@@ -21,7 +21,7 @@ use std::time::Duration;
 /// schemas, so its second level is `public`, not the database. Getting that
 /// wrong returns an empty list rather than an error, which is how the first
 /// version of this check read nothing at all and still reported a pass —
-/// and how it caught `databases()` changing meaning under it during catalog work.
+/// and how it later caught `databases()` changing meaning under it.
 ///
 /// `marker` is a top-level name that engine must report. Table names are no
 /// use for telling the engines apart — the fixtures deliberately give

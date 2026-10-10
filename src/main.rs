@@ -80,10 +80,10 @@ async fn main() -> Result<()> {
     }
 
     let profile = flag(&args, "--profile").or_else(|| flag(&args, "-p"));
-    // A floor for this run, not a remembered preference: see the access design for
-    // why the state file it replaces was not worth building. There is no
-    // `--read-write` to match it on purpose — loosening stays a deliberate
-    // keystroke on the connection itself.
+    // A floor for this run, not a remembered preference: a persisted
+    // permission outlives the reason for it. There is no `--read-write` to
+    // match it on purpose — loosening stays a deliberate keystroke on the
+    // connection itself.
     let read_only = args.iter().any(|a| a == "--read-only");
     // What the editor starts with. For `adit.nvim`, which hands over the
     // visual selection — a file rather than an argument, because a long
@@ -248,10 +248,9 @@ async fn open(profile: Option<&str>, read_only: bool) -> Result<Opened> {
             ));
         }
     };
-    // Same for the keymap. Keymap validation made a bad `[keys]` section an error
-    // rather than something silently skipped, and it still is — but
-    // reporting it on the status bar is not silent, and refusing to open
-    // is not a fix anyone can act on.
+    // Same for the keymap. A bad `[keys]` section is an error rather than
+    // something silently skipped — but reporting it on the status bar is
+    // not silent, and refusing to open is not a fix anyone can act on.
     let langmap = match LangMap::from_config(&cfg.keys) {
         Ok(m) => m,
         Err(e) => {

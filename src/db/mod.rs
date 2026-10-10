@@ -147,8 +147,8 @@ pub enum Db {
 
 /// The parts of a connection the config supplies separately from the URL.
 ///
-/// A password belongs here and never in the URL: the config design is explicit that
-/// the config holds references, not credential values, and a URL is a
+/// A password belongs here and never in the URL: the config holds
+/// references to credentials, never credential values, and a URL is a
 /// value. Empty fields mean "whatever the URL already said", so a throwaway
 /// `postgres://u:p@host/db` still works for the dev stack.
 #[derive(Debug, Default, Clone, Copy)]

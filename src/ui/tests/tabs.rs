@@ -386,8 +386,8 @@ fn a_result_on_its_own_tab_is_not_labelled() {
 }
 
 /// The walk leak is not only a tabs bug: `swap_buffer` parks a buffer the
-/// same way, so it shipped with query history and went to the other connection's
-/// editor instead of the other tab's. Both paths go through
+/// same way, so it shipped with the history ring and went to the other
+/// connection's editor instead of the other tab's. Both paths go through
 /// `App::take_live`, so one fix covers both — and this is the test that
 /// says so.
 #[test]

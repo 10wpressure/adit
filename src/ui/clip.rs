@@ -1,7 +1,7 @@
 //! Getting a value out of adit and into something else.
 //!
 //! Copying is always a deliberate keystroke. Nothing returned by a server is
-//! ever put on the clipboard on its own — the MVP rules that out, and
+//! ever put on the clipboard on its own — the scope rules that out, and
 //! a tool that quietly replaces your clipboard with a query result is a tool
 //! you stop trusting with a terminal.
 //!

@@ -84,7 +84,7 @@ fn an_unfocused_cursor_is_drawn_more_quietly() {
 /// What the query editor's vim keymap actually does, measured by feeding
 /// keys to edtui 0.11.7 rather than reading its bindings.
 ///
-/// The missing half is recorded in the editor roadmap: none of it can be added
+/// The missing half is recorded upstream: none of it can be added
 /// from out here, because edtui exports the `Action` enum but not the
 /// structs its variants hold, so `KeyEventHandler::insert` has nothing to
 /// be handed. This test exists so an upgrade that fixes that gets noticed.

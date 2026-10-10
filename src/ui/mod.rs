@@ -242,9 +242,9 @@ struct App {
     result_from: String,
     /// the tab the running query was started on. One query runs at a
     /// time, so one is enough. A result that outlives a tab switch is
-    /// parked in the tab that asked for it — `result_tab` existed to
-    /// label that case while the grid was shared, and per-tab grids removed
-    /// the sharing and the label with it.
+    /// parked in the tab that asked for it. A `result_tab` field existed
+    /// to label that case while the grid was shared; giving each tab its
+    /// own grid removed the sharing and the label with it.
     query_tab: usize,
     widths: Vec<u16>,
     col_offset: usize,
