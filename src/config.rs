@@ -737,7 +737,10 @@ password_env = "ADIT_TEST_PW"
                             [b'a'..=b'z', b'0'..=b'9', b'a'..=b'z', b'.', b'0'..=b'9']
                         )
                     });
-                    if legacy_id || lower.contains(concat!("://open?", "path=")) {
+                    let renamed_id = lower.match_indices("adit-").any(|(i, m)| {
+                        lower[i + m.len()..].starts_with(|c: char| c.is_ascii_digit())
+                    });
+                    if legacy_id || lower.contains(concat!("://open?", "path=")) || renamed_id {
                         found.push(path.display().to_string());
                     }
                 }
