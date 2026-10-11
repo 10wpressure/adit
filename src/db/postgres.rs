@@ -4,7 +4,7 @@
 //! values are converted to text here rather than parsed out of a stream.
 
 use super::access::{Access, PG_BEGIN_READ_ONLY};
-use super::{QueryResult, ROW_CAP};
+use super::{QueryResult, ROW_CAP, Relation};
 use anyhow::{Context, Result};
 use sqlx::{
     AssertSqlSafe, Column, Connection, PgConnection, Row, TypeInfo, postgres::PgConnectOptions,
@@ -289,15 +289,23 @@ impl PgDb {
             .await
     }
 
-    pub async fn tables(&self, schema: &str) -> Result<Vec<String>> {
+    /// Relations in one schema, with their kind.
+    ///
+    /// `pg_class` rather than `pg_tables`, which has two faults: it leaves
+    /// out views, materialized views and foreign tables — which the other
+    /// engines list — and it lists every partition as a table of its own,
+    /// so a table partitioned by month buried the schema in
+    /// `events_2026_01`… rows. Partitions are left out here and counted on
+    /// their parent instead.
+    pub async fn tables(&self, schema: &str) -> Result<Vec<Relation>> {
         let sql = format!(
-            "SELECT tablename FROM pg_tables WHERE schemaname = '{}' ORDER BY tablename",
+            "SELECT {RELATION} {FROM_RELATIONS} AND n.nspname = '{}' ORDER BY c.relname",
             schema.replace('\'', "''")
         );
         let res = self
             .query_cancellable(&sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
             .await?;
-        Ok(res.rows.into_iter().filter_map(|mut c| c.pop()).collect())
+        Ok(super::relations(res))
     }
 
     /// Indexes on one table.
@@ -334,16 +342,36 @@ impl PgDb {
     /// Only this database: Postgres cannot query across them, so the
     /// others are a different connection's index and belong to that
     /// connection's entry.
-    pub async fn all_tables(&self) -> Result<(Vec<(String, String)>, bool)> {
-        let sql = "SELECT schemaname, tablename FROM pg_tables \
-                   WHERE schemaname NOT IN ('pg_catalog', 'information_schema') \
-                   ORDER BY schemaname, tablename";
+    ///
+    /// The same relations as [`Self::tables`] and the same schemas as
+    /// [`Self::schemas`], so the picker never offers what the tree does not
+    /// list.
+    pub async fn all_tables(&self) -> Result<(Vec<(String, Relation)>, bool)> {
+        let sql = format!(
+            "SELECT n.nspname, {RELATION} {FROM_RELATIONS} \
+               AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
+             ORDER BY n.nspname, c.relname"
+        );
         let res = self
-            .query_cancellable(sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
+            .query_cancellable(&sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
             .await?;
-        Ok(super::pairs(res))
+        Ok(super::qualified(res))
     }
 }
+
+/// `(name, kind, parts)` for one relation, in the spelling
+/// `db::Kind::parse` reads. `parts` counts direct partitions and means
+/// nothing for anything but a partitioned table.
+const RELATION: &str = "c.relname, \
+     CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'mview' \
+       WHEN 'f' THEN 'foreign' WHEN 'p' THEN 'partitioned' ELSE 'table' END, \
+     (SELECT count(*) FROM pg_inherits i WHERE i.inhparent = c.oid)::text";
+
+/// Tables, views, materialized views and foreign tables — not indexes,
+/// sequences or toast — and not partitions, which their parent counts.
+const FROM_RELATIONS: &str = "FROM pg_class c \
+     JOIN pg_namespace n ON n.oid = c.relnamespace \
+     WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition";
 
 /// Values become text without passing through `f64`; numerics keep their
 /// exact decimal representation.

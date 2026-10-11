@@ -248,6 +248,12 @@ move, `/` filters across every connection at once, `s` shows a table's
 columns, types, nullability and keys, `S` shows its indexes, `y` copies
 the name, `r` refetches.
 
+Views carry a dim `view` tag, materialized views `mview`, foreign tables
+`foreign`, on every engine that has them. A Postgres partitioned table is
+listed once with its count — `events  12 parts` — and its partitions are
+not listed at all: on a table partitioned by month they were most of the
+tree. The picker carries the same tags, so `ord view` finds views.
+
 `S` is a second view rather than more columns on the first — index rows
 are not shaped like column rows. Each engine answers with its own truth:
 a btree on Postgres, an index origin on SQLite, and on ClickHouse the

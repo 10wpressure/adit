@@ -107,7 +107,7 @@ async fn read_only(url: &str) -> Result<String> {
     // the catalog still works, which is the whole point of read-only
     let tables = db.tables("main").await?;
     ensure!(
-        tables.iter().any(|t| t == "t"),
+        tables.iter().any(|t| t.name == "t"),
         "the catalog is empty on a read-only connection: {tables:?}"
     );
     let s = db.structure("main", "t").await?;

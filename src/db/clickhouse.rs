@@ -2,7 +2,7 @@
 //! rows, so every value is rendered to `String` here.
 
 use super::access::{Access, CLICKHOUSE_READONLY};
-use super::{QUERY_TIMEOUT, QueryResult, ROW_CAP, render_cell};
+use super::{QUERY_TIMEOUT, QueryResult, ROW_CAP, Relation, render_cell};
 use anyhow::{Context, Result, bail};
 use clickhouse::{Client, Compression};
 use std::time::Duration;
@@ -262,13 +262,14 @@ impl ClickHouseDb {
         self.query(&sql).await
     }
 
-    pub async fn tables(&self, database: &str) -> Result<Vec<String>> {
+    pub async fn tables(&self, database: &str) -> Result<Vec<Relation>> {
         let sql = format!(
-            "SELECT name FROM system.tables WHERE database = '{}' ORDER BY name",
+            "SELECT name, {KIND} FROM system.tables \
+             WHERE database = '{}' AND {NOT_INNER} ORDER BY name",
             database.replace('\'', "''")
         );
         let r = self.query(&sql).await?;
-        Ok(r.rows.into_iter().filter_map(|mut c| c.pop()).collect())
+        Ok(super::relations(r))
     }
 
     /// What `ClickHouse` has instead of indexes.
@@ -317,14 +318,26 @@ impl ClickHouseDb {
     /// One query instead of one per database, because a picker that only
     /// knows the databases you already expanded is a picker over what you
     /// already found.
-    pub async fn all_tables(&self) -> Result<(Vec<(String, String)>, bool)> {
-        let sql = "SELECT database, name FROM system.tables \
-                   WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') \
-                   ORDER BY database, name";
-        let r = self.query(sql).await?;
-        Ok(super::pairs(r))
+    pub async fn all_tables(&self) -> Result<(Vec<(String, Relation)>, bool)> {
+        let sql = format!(
+            "SELECT database, name, {KIND} FROM system.tables \
+             WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') \
+               AND {NOT_INNER} \
+             ORDER BY database, name"
+        );
+        let r = self.query(&sql).await?;
+        Ok(super::qualified(r))
     }
 }
+
+/// A relation's kind in the spelling `db::Kind::parse` reads.
+const KIND: &str =
+    "multiIf(engine = 'View', 'view', engine = 'MaterializedView', 'mview', 'table')";
+
+/// A materialized view without `TO` stores its rows in a hidden
+/// `.inner_id.<uuid>` table, which `system.tables` lists beside it. It is
+/// the view's storage, not something anyone named, so it is not offered.
+const NOT_INNER: &str = "NOT startsWith(name, '.inner')";
 
 /// Is this trailing row `ClickHouse`'s exception rather than data?
 ///

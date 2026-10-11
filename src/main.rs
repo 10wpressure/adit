@@ -330,10 +330,13 @@ async fn dump(db: &Db) -> Result<()> {
     );
     println!("\ntables in {target} ({}):", tables.len());
     for t in &tables {
-        println!("  {t}");
+        match t.kind.tag() {
+            Some(tag) => println!("  {}  ({tag})", t.name),
+            None => println!("  {}", t.name),
+        }
     }
 
-    if let Some(t) = tables.first() {
+    if let Some(t) = tables.first().map(|t| &t.name) {
         let sql = format!("SELECT * FROM {target}.{t} LIMIT 5");
         println!("\n{sql}");
         // the same renderer `adit query` uses: two headless paths that can
@@ -347,7 +350,7 @@ async fn dump(db: &Db) -> Result<()> {
     // Standing regression check: Decimal(38,18) must survive exactly. If
     // this ever prints a rounded value, something started routing decimals
     // through f64. See docs/ARCHITECTURE.md.
-    if tables.iter().any(|t| t == "types_precision") {
+    if tables.iter().any(|t| t.name == "types_precision") {
         const EXPECT: &str = "123456789.123456789012345678";
         let r = db
             .query(&format!("SELECT money FROM {target}.types_precision"))

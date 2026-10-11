@@ -75,7 +75,7 @@ enum Msg {
 
 /// `(database, qualifier, name)` per table, and whether the row cap cut
 /// the list short.
-type Index = (Vec<(String, String, String)>, bool);
+type Index = (Vec<(String, String, crate::db::Relation)>, bool);
 
 /// Which table a preview is of. The connection is the profile, not the
 /// conn key, for the same reason candidates carry the profile.
@@ -99,9 +99,9 @@ const PREVIEW_AFTER: std::time::Duration = std::time::Duration::from_millis(120)
 
 enum Work {
     Databases(Vec<String>),
-    /// `(database, qualifier, names)`. The database is carried
+    /// `(database, qualifier, relations)`. The database is carried
     /// because `public` names a schema in every Postgres database.
-    Tables(String, String, Vec<String>),
+    Tables(String, String, Vec<crate::db::Relation>),
     /// a database's schemas, where the engine has them
     Schemas(String, Vec<String>),
     /// columns of one table, fetched because completion asked
@@ -204,7 +204,7 @@ struct App {
     /// every table per connection, fetched once. The tree's lazy fetch is
     /// right for browsing and wrong for searching, so the picker keeps its
     /// own and they do not share a cache.
-    index: HashMap<String, Vec<(String, String, String)>>,
+    index: HashMap<String, Vec<(String, String, crate::db::Relation)>>,
     /// connections whose index failed, so asking again is a retry rather
     /// than a cache hit on nothing
     failed_index: HashSet<String>,
@@ -989,12 +989,15 @@ fn preview_due(app: &mut App, generation: u64, what: &Preview, tx: &mpsc::Sender
 /// `go_to_table` takes the *profile* — the tree passes `pg-dev` and
 /// `analytics` separately, and a picker passing `pg-dev/analytics` as the
 /// profile would swap to a different buffer for the same table.
-fn candidates_of(connection: &str, tables: &[(String, String, String)]) -> Vec<picker::Candidate> {
+fn candidates_of(
+    connection: &str,
+    tables: &[(String, String, crate::db::Relation)],
+) -> Vec<picker::Candidate> {
     let (profile, _) = crate::conn::split_conn(connection);
     tables
         .iter()
-        .map(|(database, qualifier, name)| {
-            picker::Candidate::table(profile, database, qualifier, name)
+        .map(|(database, qualifier, r)| {
+            picker::Candidate::table(profile, database, qualifier, &r.name).with_kind(r.kind)
         })
         .collect()
 }

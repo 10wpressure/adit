@@ -152,7 +152,10 @@ impl Dataset {
     /// have one.
     pub fn postgres_sql(&self) -> String {
         let mut out = String::from(
-            "DROP TABLE IF EXISTS events CASCADE;\n\
+            "DROP VIEW IF EXISTS recent_orders;\n\
+             DROP MATERIALIZED VIEW IF EXISTS order_counts;\n\
+             DROP TABLE IF EXISTS events_by_month CASCADE;\n\
+             DROP TABLE IF EXISTS events CASCADE;\n\
              DROP TABLE IF EXISTS orders CASCADE;\n\
              DROP TABLE IF EXISTS users CASCADE;\n\
              DROP TABLE IF EXISTS torture CASCADE;\n\
@@ -222,6 +225,17 @@ impl Dataset {
             .collect();
         out.push_str(&vals.join(","));
         out.push_str(";\n");
+        out.push_str(
+            "CREATE VIEW recent_orders AS SELECT id, user_id, amount FROM orders;\n\
+             CREATE MATERIALIZED VIEW order_counts AS \
+             SELECT user_id, count(*) AS orders FROM orders GROUP BY user_id;\n\
+             CREATE TABLE events_by_month (id integer NOT NULL, ts timestamp NOT NULL) \
+             PARTITION BY RANGE (ts);\n\
+             CREATE TABLE events_by_month_2026_01 PARTITION OF events_by_month \
+             FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');\n\
+             CREATE TABLE events_by_month_2026_02 PARTITION OF events_by_month \
+             FOR VALUES FROM ('2026-02-01') TO ('2026-03-01');\n",
+        );
         out
     }
 
@@ -230,7 +244,8 @@ impl Dataset {
     /// charges four bytes each against the row limit.
     pub fn mysql_sql(&self) -> String {
         let mut out = String::from(
-            "DROP TABLE IF EXISTS events;\n\
+            "DROP VIEW IF EXISTS recent_orders;\n\
+             DROP TABLE IF EXISTS events;\n\
              DROP TABLE IF EXISTS orders;\n\
              DROP TABLE IF EXISTS users;\n\
              DROP TABLE IF EXISTS torture;\n\
@@ -301,12 +316,15 @@ impl Dataset {
             .collect();
         out.push_str(&vals.join(","));
         out.push_str(";\n");
+        out.push_str("CREATE VIEW recent_orders AS SELECT id, user_id, amount FROM orders;\n");
         out
     }
 
     pub fn clickhouse_sql(&self) -> String {
         let mut out = String::from(
             "CREATE DATABASE IF NOT EXISTS adit_dev;\n\
+             DROP VIEW IF EXISTS adit_dev.recent_orders;\n\
+             DROP TABLE IF EXISTS adit_dev.order_counts;\n\
              DROP TABLE IF EXISTS adit_dev.users;\n\
              DROP TABLE IF EXISTS adit_dev.orders;\n\
              DROP TABLE IF EXISTS adit_dev.events;\n\
@@ -374,6 +392,13 @@ impl Dataset {
             .collect();
         out.push_str(&vals.join(","));
         out.push_str(";\n");
+        out.push_str(
+            "CREATE VIEW adit_dev.recent_orders AS \
+             SELECT id, user_id, amount FROM adit_dev.orders;\n\
+             CREATE MATERIALIZED VIEW adit_dev.order_counts \
+             ENGINE = SummingMergeTree ORDER BY user_id POPULATE AS \
+             SELECT user_id, count() AS orders FROM adit_dev.orders GROUP BY user_id;\n",
+        );
         out
     }
 }

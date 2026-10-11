@@ -221,6 +221,15 @@ async fn one(reg: &mut Registry, e: &Engine) -> Result<String> {
         precision.rows.len()
     );
 
+    // Views are listed beside tables now, so `s` on one has to work too.
+    // `recent_orders` comes from the seed, which smoke runs first.
+    let view = db.structure(e.database, "recent_orders").await?;
+    let cols: Vec<&str> = view.rows.iter().map(|row| row[0].as_str()).collect();
+    ensure!(
+        cols == ["id", "user_id", "amount"],
+        "the view recent_orders shows {cols:?} (has the seed run?)"
+    );
+
     // a table that does not exist must come back empty, not error and not
     // silently return another table's columns
     let missing = db.structure(e.database, "no_such_table_here").await?;

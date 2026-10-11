@@ -66,6 +66,16 @@ impl Candidate {
             },
         }
     }
+
+    /// The same tag the tree draws, at the end of the label — so `view`
+    /// narrows to views, and a hit says what it is before you open it.
+    #[must_use]
+    pub fn with_kind(mut self, kind: crate::db::Kind) -> Self {
+        if let Some(tag) = kind.tag() {
+            self.label = format!("{}  {tag}", self.label);
+        }
+        self
+    }
 }
 
 pub struct Picker {
@@ -174,6 +184,17 @@ impl Picker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tree's tag, in the matched label, so `view` narrows to views.
+    #[test]
+    fn a_view_says_so_and_a_table_does_not() {
+        let view = Candidate::table("pg-dev", "adit_dev", "public", "recent_orders")
+            .with_kind(crate::db::Kind::View);
+        assert_eq!(view.label, "pg-dev  adit_dev.public.recent_orders  view");
+        let table = Candidate::table("pg-dev", "adit_dev", "public", "orders")
+            .with_kind(crate::db::Kind::Table);
+        assert_eq!(table.label, "pg-dev  adit_dev.public.orders");
+    }
 
     fn tables(names: &[(&str, &str, &str, &str)]) -> Vec<Candidate> {
         names

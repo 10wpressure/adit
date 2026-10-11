@@ -402,17 +402,26 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
                     ),
                     // indented by its own depth, so a schema's tables do
                     // not line up with a database's
-                    Node::Table { name, .. } => highlight(
-                        &format!(
-                            "{:width$}{}",
-                            "",
-                            display(name),
-                            width = 5 + node.depth() * 2
-                        ),
-                        &row.matched,
-                        5 + node.depth() * 2,
-                        theme,
-                    ),
+                    Node::Table { name, kind, .. } => {
+                        let mut spans = highlight(
+                            &format!(
+                                "{:width$}{}",
+                                "",
+                                display(name),
+                                width = 5 + node.depth() * 2
+                            ),
+                            &row.matched,
+                            5 + node.depth() * 2,
+                            theme,
+                        );
+                        // after the name, dim, the way `ro` sits after a
+                        // connection: what it is, without crowding what
+                        // it is called
+                        if let Some(tag) = kind.tag() {
+                            spans.push(Span::styled(format!("  {tag}"), theme.hint()));
+                        }
+                        spans
+                    }
                 })));
             }
         }

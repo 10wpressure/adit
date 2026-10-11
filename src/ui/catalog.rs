@@ -13,6 +13,8 @@
 
 use std::collections::HashMap;
 
+use crate::db::{Kind, Relation};
+
 #[derive(Clone, Debug)]
 pub enum Node {
     Database {
@@ -37,6 +39,8 @@ pub enum Node {
         /// `structure` and completion lookup uses this and only this.
         qualifier: String,
         name: String,
+        /// table, view, materialized view…, drawn as a tag beside the name
+        kind: Kind,
     },
 }
 
@@ -86,7 +90,7 @@ pub struct Catalog {
     /// Postgres database has a `public` schema: keyed by qualifier
     /// alone, the second database's tables landed under the first one's
     /// `public` and piled up there.
-    pub tables: HashMap<(String, String), Vec<String>>,
+    pub tables: HashMap<(String, String), Vec<Relation>>,
     /// columns per (database, table), filled only when completion asks.
     /// Per connection like everything else here, and cleared by `r` with
     /// the rest of the tree.
@@ -141,18 +145,20 @@ impl Catalog {
         self.tables
             .iter()
             .filter(|((d, _), _)| bound.is_none_or(|b| d == b))
-            .map(|((_, q), t)| (q.clone(), t.clone()))
+            // completion wants names; a view completes like a table
+            .map(|((_, q), t)| (q.clone(), t.iter().map(|r| r.name.clone()).collect()))
             .collect()
     }
 
     /// Table rows under `database`.`qualifier`.
-    pub fn table_nodes(database: &str, qualifier: &str, tables: &[String]) -> Vec<Node> {
+    pub fn table_nodes(database: &str, qualifier: &str, tables: &[Relation]) -> Vec<Node> {
         tables
             .iter()
-            .map(|name| Node::Table {
+            .map(|r| Node::Table {
                 database: database.to_string(),
                 qualifier: qualifier.to_string(),
-                name: name.clone(),
+                name: r.name.clone(),
+                kind: r.kind,
             })
             .collect()
     }
@@ -389,17 +395,20 @@ mod tests {
         let mut per_profile: HashMap<String, Catalog> = HashMap::new();
         per_profile.entry("ch".into()).or_default().tables.insert(
             ("adit_dev".into(), "adit_dev".into()),
-            vec!["events".into()],
+            vec![Relation::table("events")],
         );
         per_profile.entry("pg".into()).or_default().tables.insert(
             ("adit_dev".into(), "adit_dev".into()),
-            vec!["types_mixed".into()],
+            vec![Relation::table("types_mixed")],
         );
         // same database name on both, different tables: a single shared map
         // would have returned whichever was written last
         let key = ("adit_dev".to_string(), "adit_dev".to_string());
-        assert_eq!(per_profile["ch"].tables[&key], ["events"]);
-        assert_eq!(per_profile["pg"].tables[&key], ["types_mixed"]);
+        assert_eq!(per_profile["ch"].tables[&key], [Relation::table("events")]);
+        assert_eq!(
+            per_profile["pg"].tables[&key],
+            [Relation::table("types_mixed")]
+        );
     }
 }
 

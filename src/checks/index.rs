@@ -15,6 +15,7 @@
 
 use super::dev_config;
 use adit::conn::Registry;
+use adit::db::Relation;
 use anyhow::{Result, ensure};
 
 struct Engine {
@@ -85,7 +86,7 @@ async fn one(reg: &mut Registry, e: &Engine) -> Result<String> {
         ensure!(
             index
                 .iter()
-                .any(|(d, q, n)| d == e.database && q == e.qualifier && n == want),
+                .any(|(d, q, r)| d == e.database && q == e.qualifier && r.name == want),
             "{want} is missing from an index of {} tables; the picker would \
              not offer it",
             index.len()
@@ -102,29 +103,30 @@ async fn one(reg: &mut Registry, e: &Engine) -> Result<String> {
     // and the claim that makes the index worth having: it agrees with the
     // lazy per-schema path the tree uses, rather than being a second
     // answer to the same question
-    let lazy = db.tables(e.qualifier).await?;
-    let mut from_index: Vec<&str> = index
+    // Names *and* kinds: the tag beside a name is part of the answer, and
+    // a view the tree marks and the picker does not is the same drift.
+    let mut from_tree = db.tables(e.qualifier).await?;
+    let mut from_index: Vec<Relation> = index
         .iter()
         .filter(|(_, q, _)| q == e.qualifier)
-        .map(|(_, _, n)| n.as_str())
+        .map(|(_, _, r)| r.clone())
         .collect();
-    from_index.sort_unstable();
-    let mut from_tree: Vec<&str> = lazy.iter().map(String::as_str).collect();
-    from_tree.sort_unstable();
+    from_index.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    from_tree.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     ensure!(
         from_index == from_tree,
-        "the index and the tree disagree about {}: index has {} tables, \
-         the tree has {}",
+        "the index and the tree disagree about {}: index has {:?}, \
+         the tree has {:?}",
         e.qualifier,
-        from_index.len(),
-        from_tree.len()
+        from_index,
+        from_tree
     );
 
     // every row is fully qualified, or the picker cannot open what it ranks
     ensure!(
         index
             .iter()
-            .all(|(d, q, n)| !d.is_empty() && !q.is_empty() && !n.is_empty()),
+            .all(|(d, q, r)| !d.is_empty() && !q.is_empty() && !r.name.is_empty()),
         "some rows have an empty part"
     );
 

@@ -590,6 +590,7 @@ fn a_table_under_a_schema_is_qualified_by_the_schema() {
             database,
             qualifier,
             name,
+            ..
         } => {
             assert_eq!(qualifier, "public", "the SQL qualifier must be the schema");
             assert_eq!(database, "adit_dev", "but it still knows its database");
@@ -619,7 +620,11 @@ fn folding_works_for_an_already_cached_database() {
             &mut a,
             Msg::Work(
                 g,
-                Work::Tables(db.into(), db.into(), vec![format!("{db}_t")]),
+                Work::Tables(
+                    db.into(),
+                    db.into(),
+                    vec![format!("{db}_t").as_str().into()],
+                ),
             ),
         );
     }

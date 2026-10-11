@@ -4,7 +4,7 @@
 //! identifier quoting and TLS handling.
 
 use super::access::{Access, MYSQL_SESSION_READ_ONLY};
-use super::{QueryResult, ROW_CAP};
+use super::{QueryResult, ROW_CAP, Relation};
 use anyhow::{Context, Result};
 use sqlx::{
     AssertSqlSafe, Column, Connection, MySqlConnection, Row, TypeInfo, mysql::MySqlConnectOptions,
@@ -264,16 +264,16 @@ impl MySqlDb {
             .await
     }
 
-    pub async fn tables(&self, database: &str) -> Result<Vec<String>> {
+    pub async fn tables(&self, database: &str) -> Result<Vec<Relation>> {
         let sql = format!(
-            "SELECT table_name FROM information_schema.tables \
+            "SELECT table_name, {KIND} FROM information_schema.tables \
              WHERE table_schema = '{}' ORDER BY table_name",
             database.replace('\'', "''")
         );
         let r = self
             .query_cancellable(&sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
             .await?;
-        Ok(r.rows.into_iter().filter_map(|mut c| c.pop()).collect())
+        Ok(super::relations(r))
     }
 
     /// Indexes on one table.
@@ -299,17 +299,24 @@ impl MySqlDb {
     }
 
     /// Every table on the server, for the picker.
-    pub async fn all_tables(&self) -> Result<(Vec<(String, String)>, bool)> {
-        let sql = "SELECT table_schema, table_name FROM information_schema.tables \
-                   WHERE table_schema NOT IN \
-                     ('mysql', 'information_schema', 'performance_schema', 'sys') \
-                   ORDER BY table_schema, table_name";
+    pub async fn all_tables(&self) -> Result<(Vec<(String, Relation)>, bool)> {
+        let sql = format!(
+            "SELECT table_schema, table_name, {KIND} FROM information_schema.tables \
+             WHERE table_schema NOT IN \
+               ('mysql', 'information_schema', 'performance_schema', 'sys') \
+             ORDER BY table_schema, table_name"
+        );
         let r = self
-            .query_cancellable(sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
+            .query_cancellable(&sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
             .await?;
-        Ok(super::pairs(r))
+        Ok(super::qualified(r))
     }
 }
+
+/// A relation's kind in the spelling `db::Kind::parse` reads. MySQL has
+/// no materialized views; `SYSTEM VIEW` is a view as far as a reader is
+/// concerned.
+const KIND: &str = "IF(table_type IN ('VIEW', 'SYSTEM VIEW'), 'view', 'table')";
 
 fn cell_to_string(row: &MySqlRow, i: usize, declared: &str) -> String {
     use sqlx::ValueRef;

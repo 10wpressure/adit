@@ -108,22 +108,105 @@ pub struct Capabilities {
     pub can_cancel: bool,
 }
 
-/// The first two cells of every row, for the two-column catalog queries,
-/// and whether the row cap cut the answer short. Rows with fewer cells are
+/// What a listed name is. The tree marks anything that is not a plain
+/// table, because a view and a table read the same until one of them is
+/// slow, empty, or refuses an `UPDATE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Kind {
+    #[default]
+    Table,
+    View,
+    MaterializedView,
+    /// a foreign table: the rows live on another server
+    Foreign,
+    /// a Postgres partitioned table. Its partitions are not listed — on a
+    /// table partitioned by month they were most of the tree — so the
+    /// count is all that says they exist.
+    Partitioned {
+        parts: u32,
+    },
+}
+
+impl Kind {
+    /// From the normalised spelling every engine's listing query emits.
+    /// Anything unrecognised is a table, which is the claim that promises
+    /// least.
+    fn parse(kind: &str, parts: Option<&str>) -> Self {
+        match kind {
+            "view" => Kind::View,
+            "mview" => Kind::MaterializedView,
+            "foreign" => Kind::Foreign,
+            "partitioned" => Kind::Partitioned {
+                parts: parts.and_then(|p| p.parse().ok()).unwrap_or(0),
+            },
+            _ => Kind::Table,
+        }
+    }
+
+    /// The short tag drawn beside the name, or `None` for a plain table.
+    /// Short because the tree pane is narrow and names already fill it.
+    pub fn tag(self) -> Option<String> {
+        match self {
+            Kind::Table => None,
+            Kind::View => Some("view".into()),
+            Kind::MaterializedView => Some("mview".into()),
+            Kind::Foreign => Some("foreign".into()),
+            Kind::Partitioned { parts: 1 } => Some("1 part".into()),
+            Kind::Partitioned { parts } => Some(format!("{parts} parts")),
+        }
+    }
+}
+
+/// A name the catalog lists, and what kind of thing it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relation {
+    pub name: String,
+    pub kind: Kind,
+}
+
+impl Relation {
+    pub fn table(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind: Kind::Table,
+        }
+    }
+}
+
+/// A bare name is a plain table, the claim that promises least.
+impl From<&str> for Relation {
+    fn from(name: &str) -> Self {
+        Self::table(name)
+    }
+}
+
+/// Rows of `(name, kind[, parts])` from a listing query.
+pub(crate) fn relations(r: QueryResult) -> Vec<Relation> {
+    r.rows
+        .into_iter()
+        .filter_map(|row| relation(&row))
+        .collect()
+}
+
+fn relation(cells: &[String]) -> Option<Relation> {
+    let name = cells.first()?.clone();
+    let kind = Kind::parse(cells.get(1)?, cells.get(2).map(String::as_str));
+    Some(Relation { name, kind })
+}
+
+/// Rows of `(qualifier, name, kind[, parts])`, for the index queries, and
+/// whether the row cap cut the answer short. Rows with fewer cells are
 /// dropped rather than guessed at.
 ///
 /// The truncation flag is not optional here: a short index looks exactly
 /// like a server with fewer tables, and a picker that quietly does not
 /// offer what you are looking for is worse than one that says it ran out.
-pub(crate) fn pairs(r: QueryResult) -> (Vec<(String, String)>, bool) {
+pub(crate) fn qualified(r: QueryResult) -> (Vec<(String, Relation)>, bool) {
     let truncated = r.truncated;
     let rows = r
         .rows
         .into_iter()
-        .filter_map(|row| {
-            let mut it = row.into_iter();
-            Some((it.next()?, it.next()?))
-        })
+        .filter_map(|row| Some((row.first()?.clone(), relation(row.get(1..)?)?)))
         .collect();
     (rows, truncated)
 }
@@ -334,7 +417,7 @@ impl Db {
         }
     }
 
-    pub async fn tables(&self, database: &str) -> Result<Vec<String>> {
+    pub async fn tables(&self, database: &str) -> Result<Vec<Relation>> {
         match self {
             Db::ClickHouse(c) => c.tables(database).await,
             Db::Postgres(p) => p.tables(database).await,
@@ -367,7 +450,7 @@ impl Db {
     /// database *is* the qualifier; on Postgres the qualifier is the
     /// schema and the database is whichever one this connection is bound
     /// to, since it cannot see the others.
-    pub async fn all_tables(&self) -> Result<(Vec<(String, String, String)>, bool)> {
+    pub async fn all_tables(&self) -> Result<(Vec<(String, String, Relation)>, bool)> {
         let (pairs, truncated) = match self {
             Db::ClickHouse(c) => c.all_tables().await?,
             Db::Postgres(p) => p.all_tables().await?,
@@ -427,6 +510,83 @@ mod tests {
             .expect("a read-write ClickHouse client does no IO to build");
         assert_eq!(ch.quote(&["db", "tbl"]), "`db`.`tbl`");
         assert_eq!(ch.quote(&["we`ird"]), "`we``ird`");
+    }
+
+    fn rows(cells: &[&[&str]]) -> QueryResult {
+        QueryResult {
+            rows: cells
+                .iter()
+                .map(|r| r.iter().map(|c| (*c).to_string()).collect())
+                .collect(),
+            ..QueryResult::default()
+        }
+    }
+
+    #[test]
+    fn every_engine_spelling_becomes_a_kind() {
+        let got = relations(rows(&[
+            &["orders", "table", "0"],
+            &["recent", "view"],
+            &["counts", "mview"],
+            &["remote", "foreign"],
+            &["events", "partitioned", "12"],
+            &["odd", "something new"],
+            &["short"],
+        ]));
+        let kinds: Vec<(&str, Kind)> = got.iter().map(|r| (r.name.as_str(), r.kind)).collect();
+        assert_eq!(
+            kinds,
+            [
+                ("orders", Kind::Table),
+                ("recent", Kind::View),
+                ("counts", Kind::MaterializedView),
+                ("remote", Kind::Foreign),
+                ("events", Kind::Partitioned { parts: 12 }),
+                // unknown is a table: the claim that promises least
+                ("odd", Kind::Table),
+            ],
+            "a row with no kind is dropped rather than guessed at"
+        );
+    }
+
+    #[test]
+    fn a_plain_table_has_no_tag_and_the_rest_are_short() {
+        assert_eq!(Kind::Table.tag(), None);
+        assert_eq!(Kind::View.tag().as_deref(), Some("view"));
+        assert_eq!(Kind::MaterializedView.tag().as_deref(), Some("mview"));
+        assert_eq!(
+            Kind::Partitioned { parts: 1 }.tag().as_deref(),
+            Some("1 part")
+        );
+        assert_eq!(
+            Kind::Partitioned { parts: 3 }.tag().as_deref(),
+            Some("3 parts")
+        );
+    }
+
+    #[test]
+    fn the_index_rows_keep_their_qualifier_and_their_cap() {
+        let mut r = rows(&[
+            &["public", "orders", "table"],
+            &["public", "recent", "view"],
+            &["x"],
+        ]);
+        r.truncated = true;
+        let (got, truncated) = qualified(r);
+        assert!(truncated, "a capped index must say so");
+        assert_eq!(
+            got,
+            [
+                ("public".to_string(), Relation::table("orders")),
+                (
+                    "public".to_string(),
+                    Relation {
+                        name: "recent".into(),
+                        kind: Kind::View
+                    }
+                ),
+            ]
+        );
     }
 
     #[tokio::test]

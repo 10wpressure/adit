@@ -881,6 +881,7 @@ fn open_row(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
             database,
             qualifier,
             name,
+            ..
         }) => go_to_table(app, tx, &profile, &database, &qualifier, &name),
         None => {}
     }

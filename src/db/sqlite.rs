@@ -31,7 +31,7 @@
 //! "schema" is what the other engines call a database.
 
 use super::access::Access;
-use super::{QueryResult, ROW_CAP};
+use super::{QueryResult, ROW_CAP, Relation};
 use anyhow::{Context, Result};
 use sqlx::{
     AssertSqlSafe, Column, Row, TypeInfo, sqlite::SqliteConnectOptions, sqlite::SqlitePoolOptions,
@@ -202,9 +202,9 @@ impl SqliteDb {
             .collect())
     }
 
-    pub async fn tables(&self, database: &str) -> Result<Vec<String>> {
+    pub async fn tables(&self, database: &str) -> Result<Vec<Relation>> {
         let sql = format!(
-            "SELECT name FROM {}.sqlite_master \
+            "SELECT name, type FROM {}.sqlite_master \
              WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
              ORDER BY name",
             quote(database)
@@ -212,10 +212,11 @@ impl SqliteDb {
         let r = self
             .query_cancellable(&sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
             .await?;
-        Ok(r.rows.into_iter().filter_map(|mut c| c.pop()).collect())
+        // `type` is already `table` or `view`, the spelling Kind reads
+        Ok(super::relations(r))
     }
 
-    pub async fn all_tables(&self) -> Result<(Vec<(String, String)>, bool)> {
+    pub async fn all_tables(&self) -> Result<(Vec<(String, Relation)>, bool)> {
         let mut out = Vec::new();
         let mut truncated = false;
         for db in self.databases().await? {

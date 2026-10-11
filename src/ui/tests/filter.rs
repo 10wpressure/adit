@@ -306,3 +306,56 @@ async fn expanding_a_node_never_moves_focus() {
     press_keys(&mut a, &[KeyEvent::from(KeyCode::Enter)]);
     assert_eq!(a.focus, Focus::Catalog, "a database row moved focus");
 }
+
+/// What a row is, drawn beside its name: a view and a table read the
+/// same until one of them refuses an `UPDATE`.
+#[test]
+fn the_tree_marks_views_and_partitioned_tables() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let g = a.origin("ch-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(g.clone(), Work::Databases(vec!["adit_dev".into()])),
+    );
+    apply_t(
+        &mut a,
+        Msg::Work(
+            g,
+            Work::Tables(
+                "adit_dev".into(),
+                "adit_dev".into(),
+                vec![
+                    "orders".into(),
+                    crate::db::Relation {
+                        name: "recent_orders".into(),
+                        kind: crate::db::Kind::View,
+                    },
+                    crate::db::Relation {
+                        name: "events".into(),
+                        kind: crate::db::Kind::Partitioned { parts: 12 },
+                    },
+                ],
+            ),
+        ),
+    );
+    a.workspace.expand("ch-dev");
+    a.rebuild_workspace();
+
+    let screen = render(&mut a, 100, 20);
+    assert!(screen.contains("recent_orders  view"), "{screen}");
+    assert!(screen.contains("events  12 parts"), "{screen}");
+    // a plain table carries nothing
+    let orders = screen
+        .lines()
+        .find(|l| l.contains("orders") && !l.contains("recent"))
+        .unwrap_or("");
+    assert!(
+        !orders.contains("view") && !orders.contains("parts"),
+        "{orders}"
+    );
+
+    // and narrow terminals still draw rather than panic
+    for (w, h) in [(40, 12), (20, 8), (12, 5)] {
+        render(&mut a, w, h);
+    }
+}
