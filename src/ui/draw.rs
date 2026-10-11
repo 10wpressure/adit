@@ -261,10 +261,18 @@ fn draw_confirm(f: &mut Frame, question: &str, theme: Palette) {
 /// What `m` and `-` left on a row: a star for a favourite, and for a
 /// hidden row that `H` is showing, the whole row dimmed with a tag — so it
 /// is plainly there to be put back, not part of the tree.
-fn marked(spans: Vec<Span<'static>>, row: &workspace::Row, theme: Palette) -> Vec<Span<'static>> {
+fn marked(
+    spans: Vec<Span<'static>>,
+    row: &workspace::Row,
+    cached: bool,
+    theme: Palette,
+) -> Vec<Span<'static>> {
     let mut tags = Vec::new();
     if row.hidden {
         tags.push("hidden".to_string());
+    }
+    if cached {
+        tags.push("cached".to_string());
     }
     let mut spans = tagged(spans, &tags, !row.hidden, theme);
     if row.favourite {
@@ -402,6 +410,15 @@ fn connection_row(app: &App, profile: &str, theme: Palette, active: &str) -> Lis
         // an unopened one has yet to be asked to do
         spans.push(Span::styled("  idle", theme.hint()));
     }
+    // its databases came from the disk cache and the server has not
+    // answered yet
+    if app
+        .catalogs
+        .get(profile)
+        .is_some_and(|c| c.stale.contains(&Vec::new()))
+    {
+        spans.push(Span::styled("  cached", theme.hint()));
+    }
     if production {
         spans.push(Span::styled("  prod", theme.production_mark()));
     }
@@ -485,7 +502,10 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
                         tagged(spans, &tags, *readable, theme)
                     }
                 };
-                items.push(ListItem::new(Line::from(marked(spans, row, theme))));
+                // children drawn from the disk cache, not yet listed afresh
+                let cached =
+                    node.is_expanded() && app.catalogs[&row.profile].stale.contains(&node.key());
+                items.push(ListItem::new(Line::from(marked(spans, row, cached, theme))));
             }
         }
     }

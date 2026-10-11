@@ -331,6 +331,36 @@ impl Config {
 }
 
 impl Profile {
+    /// What this profile points at, as a short stable hash: the catalog
+    /// cache is thrown away when it changes, so editing a profile's host or
+    /// database never shows the old server's tables under the new one.
+    ///
+    /// Built from what the config *says*, never from running anything — a
+    /// `url_command` is hashed as its text, not its output — and with any
+    /// password cut from a literal url first. A hash rather than the fields
+    /// themselves, so the cache file holds nothing a `url_command` might
+    /// have put on its command line. FNV-1a by hand because `DefaultHasher`
+    /// promises nothing across Rust releases, and a toolchain update should
+    /// not empty everyone's cache.
+    pub fn fingerprint(&self) -> String {
+        let parts = [
+            format!("{:?}", self.backend),
+            without_password(&self.url),
+            self.url_command.clone().unwrap_or_default(),
+            self.url_env.clone().unwrap_or_default(),
+            self.user.clone(),
+            self.user_command.clone().unwrap_or_default(),
+            self.user_env.clone().unwrap_or_default(),
+            self.database.clone(),
+        ];
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in parts.join("\u{1f}").bytes() {
+            h ^= u64::from(byte);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        format!("{h:016x}")
+    }
+
     /// Whether to shout about this profile. The name heuristic is deliberately
     /// broad: a false positive costs a red label, a false negative costs a
     /// write to production.
@@ -517,6 +547,22 @@ fn warn_if_world_readable(path: &Path) {
 #[cfg(not(unix))]
 fn warn_if_world_readable(_: &Path) {}
 
+/// `scheme://user:secret@host` as `scheme://user@host`; anything else as
+/// given. The user stays, since two profiles on one host as different
+/// users are different catalogs.
+fn without_password(url: &str) -> String {
+    let (Some(s), Some(at)) = (url.find("://"), url.rfind('@')) else {
+        return url.to_string();
+    };
+    if at < s {
+        return url.to_string();
+    }
+    let userinfo = &url[s + 3..at];
+    match userinfo.split_once(':') {
+        Some((user, _)) => format!("{}{user}{}", &url[..s + 3], &url[at..]),
+        None => url.to_string(),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,6 +797,34 @@ password_env = "ADIT_TEST_PW"
             "these ship in the crate and point at a tracker nobody else \
              can read: {found:?}"
         );
+    }
+
+    /// The cache is thrown away when the target changes, and only then: a
+    /// new password is the same server, a new host is not.
+    #[test]
+    fn a_fingerprint_follows_the_target_and_not_the_password() {
+        let at = |url: &str| Profile {
+            backend: Backend::Postgres,
+            url: url.into(),
+            ..Profile::default()
+        };
+        let a = at("postgres://u:first@db.internal/app").fingerprint();
+        assert_eq!(a, at("postgres://u:second@db.internal/app").fingerprint());
+        assert_ne!(a, at("postgres://u:first@other.internal/app").fingerprint());
+        assert_ne!(
+            a,
+            at("postgres://v:first@db.internal/app").fingerprint(),
+            "another user"
+        );
+        assert!(
+            !a.contains("first"),
+            "a password reached the fingerprint: {a}"
+        );
+        let cmd = Profile {
+            url_command: Some("gopass show -o db/app".into()),
+            ..Profile::default()
+        };
+        assert_ne!(cmd.fingerprint(), Profile::default().fingerprint());
     }
 
     /// adit writes this file for anyone who has none, so a typo in it is a

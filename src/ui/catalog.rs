@@ -11,7 +11,7 @@
 //! another engine's tree. Keying by profile makes that unrepresentable
 //! instead of something to remember.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::db::{Kind, Relation, Schema};
 
@@ -122,25 +122,110 @@ pub struct Catalog {
     pub columns: HashMap<(String, String), Vec<String>>,
     /// tables whose columns have been asked for, so completion firing on
     /// every keystroke does not fire a query on every keystroke
-    pub requested: std::collections::HashSet<(String, String)>,
+    pub requested: HashSet<(String, String)>,
     /// whether the database list has been fetched, so switching back to a
     /// connection does not re-query what is already on screen
     pub loaded: bool,
     /// bumped by every change to the shape of the tree. Lives next to the
     /// mutations so a new one cannot forget to announce itself.
     pub epoch: u64,
+    /// the database list as last fetched, and schemas per database — kept
+    /// beside `tables` so the whole catalog can be saved to disk
+    pub databases: Vec<String>,
+    pub schemas: HashMap<String, Vec<Schema>>,
+    /// levels whose contents came from the disk cache and have not been
+    /// listed afresh yet, by the key of the row they hang from: `[]` for
+    /// the database list, `[db]`, or `[db, schema]`. Drawn as `cached`.
+    pub stale: HashSet<Vec<String>>,
+}
+
+/// The key of the row a `(database, qualifier)` level hangs from: the
+/// database itself where it is the qualifier, the schema where it is not.
+pub fn level_key(database: &str, qualifier: &str) -> Vec<String> {
+    if database == qualifier {
+        vec![database.to_owned()]
+    } else {
+        vec![database.to_owned(), qualifier.to_owned()]
+    }
 }
 
 impl Catalog {
+    /// Draw what the disk cache had, before anything is fetched.
+    ///
+    /// Only into a catalog that has nothing yet: a cache must never paper
+    /// over a live listing. Every level it supplies is marked stale, so the
+    /// tree says `cached` on it until the server has answered, and `loaded`
+    /// stays false, so the database list is still fetched.
+    pub fn seed(&mut self, entry: crate::ui::cache::Entry) -> bool {
+        if self.loaded || !self.nodes.is_empty() || entry.databases.is_empty() {
+            return false;
+        }
+        self.epoch += 1;
+        self.nodes = entry
+            .databases
+            .iter()
+            .map(|name| Node::Database {
+                name: name.clone(),
+                expanded: false,
+            })
+            .collect();
+        self.stale.insert(Vec::new());
+        for (db, list) in entry.schemas {
+            self.stale.insert(vec![db.clone()]);
+            self.schemas.insert(db, list);
+        }
+        for l in entry.tables {
+            self.stale.insert(level_key(&l.database, &l.qualifier));
+            self.tables.insert((l.database, l.qualifier), l.relations);
+        }
+        self.databases = entry.databases;
+        true
+    }
+
+    /// What to save: everything listed, stale or fresh — a stale level was
+    /// still a real answer, only an older one.
+    pub fn entry(&self, fingerprint: &str) -> crate::ui::cache::Entry {
+        let mut tables: Vec<crate::ui::cache::Level> = self
+            .tables
+            .iter()
+            .map(
+                |((database, qualifier), relations)| crate::ui::cache::Level {
+                    database: database.clone(),
+                    qualifier: qualifier.clone(),
+                    relations: relations.clone(),
+                },
+            )
+            .collect();
+        tables.sort_by(|a, b| (&a.database, &a.qualifier).cmp(&(&b.database, &b.qualifier)));
+        crate::ui::cache::Entry {
+            version: crate::ui::cache::VERSION,
+            fingerprint: fingerprint.to_owned(),
+            databases: self.databases.clone(),
+            schemas: self.schemas.clone().into_iter().collect(),
+            tables,
+        }
+    }
+
+    /// The top level, from a fresh listing.
+    ///
+    /// Merged rather than rebuilt: a database still on the server keeps
+    /// whatever is open under it. The list shown before the reply may have
+    /// come from the disk cache, and you may already have opened one of
+    /// those — a reply that collapsed it would undo the point of showing
+    /// the cached tree at all.
     pub fn set_databases(&mut self, names: Vec<String>) {
         self.epoch += 1;
-        self.nodes = names
+        self.stale.remove(&Vec::new());
+        self.databases.clone_from(&names);
+        let fresh = names
             .into_iter()
             .map(|name| Node::Database {
                 name,
                 expanded: false,
             })
             .collect();
+        let end = self.nodes.len();
+        self.splice_level(0, end, fresh);
         self.loaded = true;
     }
 
@@ -225,8 +310,64 @@ impl Catalog {
         let Some(i) = self.position_of(database, qualifier) else {
             return false;
         };
-        self.expand_at(i, kids);
+        if self.nodes[i].is_expanded() {
+            // already showing children, from the cache or an earlier reply:
+            // these replace them, they do not go beside them
+            self.replace_children(i, kids);
+        } else {
+            self.expand_at(i, kids);
+        }
         true
+    }
+
+    /// Swap node `i`'s children for `kids`, keeping the open subtree of
+    /// any child still there. Names that went away go, new ones appear,
+    /// and nothing is listed twice.
+    pub fn replace_children(&mut self, i: usize, kids: Vec<Node>) {
+        self.epoch += 1;
+        let Some(depth) = self.nodes.get(i).map(Node::depth) else {
+            return;
+        };
+        if let Some(n) = self.nodes.get_mut(i) {
+            n.set_expanded(true);
+        }
+        let mut end = i + 1;
+        while self.nodes.get(end).is_some_and(|n| n.depth() > depth) {
+            end += 1;
+        }
+        self.splice_level(i + 1, end, kids);
+    }
+
+    /// Replace the sibling blocks in `start..end` with `fresh`, carrying
+    /// over the subtree of each fresh node whose old self was open.
+    fn splice_level(&mut self, start: usize, end: usize, fresh: Vec<Node>) {
+        let old: Vec<Node> = self.nodes.drain(start..end).collect();
+        let mut kept: HashMap<Vec<String>, Vec<Node>> = HashMap::new();
+        let mut i = 0;
+        while i < old.len() {
+            let head = i;
+            i += 1;
+            while i < old.len() && old[i].depth() > old[head].depth() {
+                i += 1;
+            }
+            kept.insert(old[head].key(), old[head..i].to_vec());
+        }
+        let mut level = Vec::with_capacity(fresh.len());
+        for mut node in fresh {
+            match kept.remove(&node.key()) {
+                // the fresh node, for its kind and access, with the old
+                // one's open state and subtree
+                Some(block) if block[0].is_expanded() => {
+                    node.set_expanded(true);
+                    level.push(node);
+                    level.extend(block.into_iter().skip(1));
+                }
+                _ => level.push(node),
+            }
+        }
+        let tail = self.nodes.split_off(start);
+        self.nodes.extend(level);
+        self.nodes.extend(tail);
     }
 
     /// Insert children after `i` and mark that node expanded.
@@ -497,5 +638,47 @@ mod fold_tests {
             c.nodes
         );
         assert!(c.nodes.iter().all(|n| !n.is_expanded()));
+    }
+
+    fn names(c: &Catalog) -> Vec<String> {
+        c.nodes
+            .iter()
+            .map(|n| format!("{}{}", "  ".repeat(n.depth()), n.key().join(".")))
+            .collect()
+    }
+
+    /// A fresh reply over children that are already showing — from the
+    /// disk cache, or an earlier reply — replaces them: one added, one
+    /// gone, an open child keeps what is under it, nothing twice.
+    #[test]
+    fn a_fresh_level_replaces_what_was_there_and_keeps_what_is_open() {
+        let mut c = Catalog::default();
+        c.set_databases(vec!["pg".into()]);
+        c.expand_at(
+            0,
+            Catalog::schema_nodes("pg", &["public".into(), "old".into()]),
+        );
+        // public is open, with a table under it
+        let at = c.position_of("pg", "public").expect("public");
+        c.expand_at(at, Catalog::table_nodes("pg", "public", &["orders".into()]));
+
+        let fresh = Catalog::schema_nodes("pg", &["new".into(), "public".into()]);
+        assert!(c.expand("pg", "pg", fresh, false));
+        assert_eq!(
+            names(&c),
+            ["pg", "  pg.new", "  pg.public", "    pg.public.orders"],
+            "old should go, new appear, public keep its table, nothing doubled"
+        );
+    }
+
+    /// The top level the same way: databases from the cache, one opened,
+    /// then the live list arrives.
+    #[test]
+    fn a_fresh_database_list_keeps_an_open_database_open() {
+        let mut c = Catalog::default();
+        c.set_databases(vec!["a".into(), "b".into(), "gone".into()]);
+        c.expand_at(1, Catalog::table_nodes("b", "b", &["t".into()]));
+        c.set_databases(vec!["a".into(), "b".into(), "c".into()]);
+        assert_eq!(names(&c), ["a", "b", "  b.t", "c"]);
     }
 }

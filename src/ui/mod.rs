@@ -7,6 +7,7 @@
 //! with the old profile's databases, which looks like a glitch rather than
 //! the wrong server.
 
+mod cache;
 mod catalog;
 mod clip;
 pub mod complete;
@@ -155,6 +156,9 @@ struct App {
     workspace: workspace::Workspace,
     /// favourites and hidden rows, kept between sessions
     marks: marks::Marks,
+    /// where the catalog cache lives; `None` keeps it off disk, which is
+    /// what every test gets, so no test writes into a real cache
+    cache_dir: Option<std::path::PathBuf>,
     /// every open connection, not only the one the editor runs against,
     /// so an action on a row in another connection's subtree acts on
     /// that connection rather than on this one.
@@ -1032,6 +1036,8 @@ fn build_app(
         workspace: workspace::Workspace::default(),
         // loaded by `run`, which can report a file it cannot read
         marks: marks::Marks::in_memory(),
+        // set by `run`
+        cache_dir: None,
         failed: HashMap::new(),
         pending_schemas: HashMap::new(),
         dbs: db
@@ -1135,6 +1141,9 @@ pub async fn run(
         app.marks = marks;
         notes.extend(warning);
     }
+    app.cache_dir = cache::dir();
+    let active = app.active_profile().to_owned();
+    seed_from_cache(&mut app, &active);
     if !notes.is_empty() {
         // a theme that could not be honoured, or a marks file that could
         // not be read, is worth one line, not a refusal to start
@@ -1289,9 +1298,11 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             // but it does care which database
             let kids = catalog::Catalog::table_nodes(&database, &qualifier, &names);
             cat.expand(&database, &qualifier, kids, fold);
+            cat.stale.remove(&catalog::level_key(&database, &qualifier));
             if narrate {
                 app.status = format!("{qualifier}: {} tables", names.len());
             }
+            save_cache(app, &origin.profile);
         }
         Work::Schemas(database, names) => {
             app.busy = app.running.is_some();
@@ -1300,9 +1311,12 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             let cat = app.catalog_of(&origin.profile);
             let kids = catalog::Catalog::schema_nodes(&database, &names);
             cat.expand(&database, &database, kids, fold);
+            cat.schemas.insert(database.clone(), names.clone());
+            cat.stale.remove(&vec![database.clone()]);
             if narrate {
                 app.status = format!("{database}: {} schemas", names.len());
             }
+            save_cache(app, &origin.profile);
         }
         Work::Profiles(rows) => profiles_reloaded(app, rows),
         Work::ProfileSaved(r) => profile_saved(app, r),
@@ -1314,6 +1328,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
         Work::SwitchFailed(name, why) => {
             app.busy = false;
             app.status = format!("{name}: {why}");
+            drop_cached_under(app, &name);
             app.failed.insert(name, why);
         }
         Work::Reopened(access, db) => {
@@ -2221,9 +2236,120 @@ fn connected(app: &mut App, name: &str, db: &Arc<Db>, tx: &mpsc::Sender<Msg>) {
         app.busy = true;
         let origin = app.origin(&profile);
         spawn_schemas(db, tx, database, origin);
+        refresh_stale_tables(app, tx, name, db);
         return;
     }
     load_catalog_if_needed(app, tx);
+    refresh_stale_tables(app, tx, name, db);
+}
+
+/// Table levels drawn from the cache while this connection was still
+/// opening: now it is open, ask for them afresh. Only levels this
+/// connection can answer for — on Postgres, the one database it is bound
+/// to — and only the ones on screen; the rest refresh when opened.
+fn refresh_stale_tables(app: &mut App, tx: &mpsc::Sender<Msg>, name: &str, db: &Arc<Db>) {
+    let profile = crate::conn::split_conn(name).0.to_owned();
+    let bound = db.connected_database().map(str::to_owned);
+    let origin = app.origin(&profile);
+    let Some(cat) = app.catalogs.get(&profile) else {
+        return;
+    };
+    let levels: Vec<(String, String)> = cat
+        .nodes
+        .iter()
+        .filter(|n| n.is_expanded() && cat.stale.contains(&n.key()))
+        .filter_map(|n| match n {
+            // a schema's tables; its schema list is fetched by `connected`
+            catalog::Node::Schema { database, name, .. } => Some((database.clone(), name.clone())),
+            // a two-level engine's database, whose children are tables
+            catalog::Node::Database { name, .. } if bound.is_none() => {
+                Some((name.clone(), name.clone()))
+            }
+            _ => None,
+        })
+        .filter(|(database, _)| bound.as_deref().is_none_or(|b| b == database))
+        .collect();
+    for (database, qualifier) in levels {
+        spawn_tables(db, tx, database, qualifier, origin.clone());
+    }
+}
+
+/// A connection would not open: whatever the cache drew under it goes. A
+/// cached tree under a failed connection reads as a working one, which is
+/// worse than an empty row with the reason on it.
+fn drop_cached_under(app: &mut App, name: &str) {
+    let (profile, database) = crate::conn::split_conn(name);
+    let (profile, database) = (profile.to_owned(), database.map(str::to_owned));
+    let Some(cat) = app.catalogs.get_mut(&profile) else {
+        return;
+    };
+    match database {
+        // a second Postgres database: close it if what it shows is cached
+        Some(db) => {
+            if cat.stale.contains(&vec![db.clone()])
+                && let Some(i) = cat.position_of(&db, &db)
+                && cat.nodes[i].is_expanded()
+            {
+                cat.collapse_at(i);
+            }
+        }
+        // the profile itself: nothing it shows was ever confirmed
+        None if !cat.loaded => *cat = catalog::Catalog::default(),
+        None => {}
+    }
+}
+
+/// Draw `profile`'s tree from the disk cache, if it has an entry that still
+/// matches what the profile points at. Reads a file and nothing else — it
+/// cannot open a connection.
+fn seed_from_cache(app: &mut App, profile: &str) {
+    let Some(dir) = app.cache_dir.clone() else {
+        return;
+    };
+    let Some(target) = app
+        .profiles
+        .iter()
+        .find(|p| p.name == profile)
+        .map(|p| p.target.clone())
+    else {
+        return;
+    };
+    if let Some(entry) = cache::load(&dir, profile, &target) {
+        app.catalog_of(profile).seed(entry);
+        app.rebuild_workspace();
+    }
+}
+
+/// Save `profile`'s catalog after a fresh reply. Encoded here, written on a
+/// blocking thread: the render loop does no IO.
+fn save_cache(app: &mut App, profile: &str) {
+    let Some(dir) = app.cache_dir.clone() else {
+        return;
+    };
+    let Some(target) = app
+        .profiles
+        .iter()
+        .find(|p| p.name == profile)
+        .map(|p| p.target.clone())
+    else {
+        return;
+    };
+    let Some(cat) = app.catalogs.get(profile) else {
+        return;
+    };
+    if cat.databases.is_empty() {
+        return;
+    }
+    let Ok(text) = serde_json::to_string(&cat.entry(&target)) else {
+        return;
+    };
+    let profile = profile.to_owned();
+    let ticket = cache::ticket();
+    // a cache that could not be written costs one slow expand next time;
+    // not worth a status line over the thing you are actually doing
+    tokio::task::spawn_blocking(move || {
+        let _ = cache::save_in_order(&dir, &profile, &text, ticket);
+    });
 }
 
 /// The top level of a connection's tree.
@@ -2231,6 +2357,7 @@ fn databases_arrived(app: &mut App, origin: &Origin, names: Vec<String>, tx: &mp
     app.busy = app.running.is_some();
     let n = names.len();
     app.catalog_of(&origin.profile).set_databases(names);
+    save_cache(app, &origin.profile);
     // only narrate the one being looked at; the others load quietly
     if origin.profile == app.active_profile() {
         app.status = format!("{n} databases");

@@ -300,6 +300,7 @@ mod tests {
             .map(|n| ProfileRow {
                 name: (*n).to_string(),
                 production: false,
+                target: String::new(),
             })
             .collect()
     }

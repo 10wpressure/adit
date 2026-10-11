@@ -259,6 +259,18 @@ apart from the config, because a keypress wrote them and you did not. A
 change re-reads the file first, so two adit windows keep each other's
 marks, and a file adit cannot read is reported and never overwritten.
 
+The tree is kept on disk too, so it draws at once. Open a connection and
+the databases it had last time are there while it connects; open a
+database and its schemas or tables appear before the server has
+answered. Whatever came from disk says `cached` on its row until the
+fresh listing replaces it, and a connection that fails takes its cached
+tree away rather than leaving it to look like a working one. Nothing is
+ever opened because a cache entry exists, and an entry saved before a
+profile's host, database or user changed is not used. `r` refetches and
+rewrites it. It lives in `$XDG_CACHE_HOME/adit/catalog`
+(`~/Library/Caches/adit/catalog` on macOS), one file per profile,
+readable only by you, and holds names — never a url, a user or a secret.
+
 Views carry a dim `view` tag, materialized views `mview`, foreign tables
 `foreign`, on every engine that has them. A Postgres partitioned table is
 listed once with its count — `events  12 parts` — and its partitions are

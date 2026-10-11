@@ -2,6 +2,7 @@
 //! subject: tree shaping in `catalog`, scoring in `filter`, styles in
 //! `theme`. The helpers here are shared by the files below.
 
+mod cache;
 mod completion;
 mod connections;
 mod editing;
@@ -32,15 +33,18 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         pending_schemas: HashMap::new(),
         workspace: workspace::Workspace::default(),
         marks: crate::ui::marks::Marks::in_memory(),
+        cache_dir: None,
         active: "ch-dev".into(),
         profiles: vec![
             ProfileRow {
                 name: "ch-dev".into(),
                 production: false,
+                target: String::new(),
             },
             ProfileRow {
                 name: "pg-prod".into(),
                 production: true,
+                target: String::new(),
             },
         ],
         epochs: HashMap::new(),

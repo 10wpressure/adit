@@ -111,7 +111,7 @@ pub struct Capabilities {
 /// What a listed name is. The tree marks anything that is not a plain
 /// table, because a view and a table read the same until one of them is
 /// slow, empty, or refuses an `UPDATE`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     #[default]
     Table,
@@ -158,7 +158,7 @@ impl Kind {
 }
 
 /// A name the catalog lists, and what kind of thing it is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Relation {
     pub name: String,
     pub kind: Kind,
@@ -194,7 +194,7 @@ pub const NO_ACCESS: &str = "no access";
 
 /// A Postgres schema, and whether this role holds `USAGE` on it. Without
 /// it nothing inside can be read, whatever the tables' own grants say.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Schema {
     pub name: String,
     pub readable: bool,

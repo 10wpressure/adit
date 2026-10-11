@@ -4,8 +4,8 @@
 use super::{
     App, Msg, accept_completion, after_typing, answer, copy_to_clipboard, disconnect,
     export_clipboard, export_file, offer_config, open_menu, request_access, request_switch,
-    selected_row, spawn_databases, spawn_schemas, spawn_tables, start_query, step_history,
-    which_connection, yank_target,
+    seed_from_cache, selected_row, spawn_databases, spawn_schemas, spawn_tables, start_query,
+    step_history, which_connection, yank_target,
 };
 use crate::conn::Registry;
 use crate::ui::catalog::Node;
@@ -784,8 +784,15 @@ fn open_database(
     idx: usize,
     name: String,
 ) {
+    // what the cache has under it, drawn now; the server's answer replaces
+    // it when it comes
+    let cached = show_cached_children(app, profile, &name);
     let Some(db) = app.dbs.get(profile).cloned() else {
-        app.status = format!("{profile} is not open");
+        app.status = if cached {
+            format!("{name} · cached, while {profile} opens")
+        } else {
+            format!("{profile} is not open")
+        };
         return;
     };
     match db.connected_database() {
@@ -822,6 +829,27 @@ fn open_database(
     }
 }
 
+/// Open a database's row onto what the disk cache had for it — its schemas,
+/// or on a two-level engine its tables — if it is not open already.
+fn show_cached_children(app: &mut App, profile: &str, database: &str) -> bool {
+    let fold = app.fold_others;
+    let cat = app.catalog_of(profile);
+    let Some(i) = cat.position_of(database, database) else {
+        return false;
+    };
+    if cat.nodes[i].is_expanded() {
+        return false;
+    }
+    let kids = if let Some(schemas) = cat.schemas.get(database) {
+        crate::ui::catalog::Catalog::schema_nodes(database, schemas)
+    } else if let Some(tables) = cat.tables.get(&(database.to_owned(), database.to_owned())) {
+        crate::ui::catalog::Catalog::table_nodes(database, database, tables)
+    } else {
+        return false;
+    };
+    cat.expand(database, database, kids, fold)
+}
+
 /// Load a qualifier's tables, from cache where they are already known.
 ///
 /// `database` is not decoration: every Postgres database has a
@@ -843,6 +871,21 @@ fn fetch_tables(
         let cat = app.catalog_of(profile);
         let kids = crate::ui::catalog::Catalog::table_nodes(database, qualifier, &tables);
         cat.expand(database, qualifier, kids, fold);
+        // From the disk cache: shown, and asked for again if the
+        // connection that can answer is open. If it is still opening,
+        // `connected` asks once it is.
+        let stale = cat
+            .stale
+            .contains(&crate::ui::catalog::level_key(database, qualifier));
+        if stale
+            && let Some(db) = app
+                .dbs
+                .get(&which_connection(app, profile, database))
+                .cloned()
+        {
+            let origin = app.origin(profile);
+            spawn_tables(&db, tx, database.to_owned(), qualifier.to_owned(), origin);
+        }
         return;
     }
     // the connection bound to *that* database, which on Postgres is not
@@ -870,7 +913,14 @@ fn reload(app: &mut App, tx: &mpsc::Sender<Msg>) {
     };
     let cat = app.catalog_of(&profile);
     cat.loaded = false;
+    // a refetch starts from nothing: the fresh list merges into what is
+    // showing, and what is showing is exactly what `r` was pressed to doubt
+    cat.nodes.clear();
+    cat.epoch += 1;
     cat.tables.clear();
+    cat.schemas.clear();
+    cat.databases.clear();
+    cat.stale.clear();
     cat.columns.clear();
     cat.requested.clear();
     app.busy = true;
@@ -900,6 +950,8 @@ fn open_row(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
             }
         } else {
             app.workspace.expand(&profile);
+            // the tree as it was last time, while the connection opens
+            seed_from_cache(app, &profile);
             request_switch(app, reg, tx, profile);
         }
         return;

@@ -44,6 +44,9 @@ impl Generation {
 pub struct ProfileRow {
     pub name: String,
     pub production: bool,
+    /// `Profile::fingerprint`, so the catalog cache can tell whether what
+    /// it saved belongs to what this profile points at now
+    pub target: String,
 }
 
 struct Entry {
@@ -241,6 +244,11 @@ impl Registry {
             .into_iter()
             .map(|name| ProfileRow {
                 production: self.is_production(&name),
+                target: self
+                    .profiles
+                    .get(&name)
+                    .map(Profile::fingerprint)
+                    .unwrap_or_default(),
                 name,
             })
             .collect()
