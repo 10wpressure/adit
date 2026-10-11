@@ -216,6 +216,13 @@ impl Catalog {
     pub fn set_databases(&mut self, names: Vec<String>) {
         self.epoch += 1;
         self.stale.remove(&Vec::new());
+        // a database that is gone takes what was listed under it along, or
+        // it would be saved again on every write and come back as cached
+        // if the name ever reappeared
+        self.tables.retain(|(d, _), _| names.contains(d));
+        self.schemas.retain(|d, _| names.contains(d));
+        self.stale
+            .retain(|k| k.first().is_none_or(|d| names.contains(d)));
         self.databases.clone_from(&names);
         let fresh = names
             .into_iter()

@@ -1142,8 +1142,7 @@ pub async fn run(
         notes.extend(warning);
     }
     app.cache_dir = cache::dir();
-    let active = app.active_profile().to_owned();
-    seed_from_cache(&mut app, &active);
+    seed_at_startup(&mut app);
     if !notes.is_empty() {
         // a theme that could not be honoured, or a marks file that could
         // not be read, is worth one line, not a refusal to start
@@ -2299,6 +2298,16 @@ fn drop_cached_under(app: &mut App, name: &str) {
     }
 }
 
+/// The profile adit started on, drawn from the cache — but only if its
+/// connection opened: a cached tree beside the reason it would not open
+/// reads as a working connection.
+fn seed_at_startup(app: &mut App) {
+    if app.db().is_some() {
+        let active = app.active_profile().to_owned();
+        seed_from_cache(app, &active);
+    }
+}
+
 /// Draw `profile`'s tree from the disk cache, if it has an entry that still
 /// matches what the profile points at. Reads a file and nothing else — it
 /// cannot open a connection.
@@ -2377,6 +2386,23 @@ fn databases_arrived(app: &mut App, origin: &Origin, names: Vec<String>, tx: &mp
 /// A freshly written config's profiles.
 fn profiles_reloaded(app: &mut App, rows: Vec<ProfileRow>) {
     app.status = format!("{} profiles loaded", rows.len());
+    // A profile pointed somewhere else keeps nothing it listed before: the
+    // next reply would merge into the old server's tree and be saved under
+    // the new target, which is the mismatch the fingerprint exists to stop.
+    // Its in-flight replies are from the old target too, so they go.
+    let moved: Vec<String> = rows
+        .iter()
+        .filter(|new| {
+            app.profiles
+                .iter()
+                .any(|old| old.name == new.name && old.target != new.target)
+        })
+        .map(|p| p.name.clone())
+        .collect();
+    for name in moved {
+        app.catalogs.remove(&name);
+        app.invalidate(&name);
+    }
     app.profiles = rows;
 }
 

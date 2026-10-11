@@ -230,3 +230,81 @@ fn an_entry_for_another_target_is_not_used() {
     seed_from_cache(&mut a, "ch-dev");
     assert!(a.catalogs.get("ch-dev").is_none_or(|c| c.nodes.is_empty()));
 }
+
+/// A profile edited to point at another server keeps nothing it listed
+/// from the old one, so the old tree is neither drawn nor saved under the
+/// new target.
+#[tokio::test]
+async fn a_profile_pointed_elsewhere_forgets_its_old_tree() {
+    let mut a = with_cache("moved");
+    let d = a.cache_dir.clone().expect("dir");
+    saved(&d, "");
+    seed_from_cache(&mut a, "ch-dev");
+    assert!(!a.catalogs["ch-dev"].tables.is_empty());
+
+    let rows: Vec<ProfileRow> = a
+        .profiles
+        .iter()
+        .map(|p| ProfileRow {
+            target: if p.name == "ch-dev" {
+                "new".into()
+            } else {
+                p.target.clone()
+            },
+            ..p.clone()
+        })
+        .collect();
+    let g = a.origin("ch-dev");
+    apply_t(&mut a, Msg::Work(g, Work::Profiles(rows)));
+    assert!(a.catalogs.get("ch-dev").is_none_or(|c| c.tables.is_empty()));
+
+    let g = a.origin("ch-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Databases(vec!["fresh_db".into()])),
+    );
+    let mut got = None;
+    for _ in 0..100 {
+        got = cache::load(&d, "ch-dev", "new");
+        if got.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let e = got.expect("nothing saved under the new target");
+    assert_eq!(e.databases, ["fresh_db"]);
+    assert!(
+        e.tables.is_empty(),
+        "the old server's tables were saved: {:?}",
+        e.tables
+    );
+}
+
+/// A database dropped from the server takes its listed tables with it.
+#[test]
+fn a_database_that_is_gone_takes_its_tables_along() {
+    let mut a = with_cache("pruned");
+    saved(a.cache_dir.as_deref().expect("dir"), "");
+    seed_from_cache(&mut a, "ch-dev");
+    a.catalog_of("ch-dev").set_databases(vec!["logs".into()]);
+    let cat = &a.catalogs["ch-dev"];
+    assert!(cat.tables.is_empty(), "adit_dev's tables outlived it");
+    assert!(!cat.stale.contains(&vec!["adit_dev".to_string()]));
+}
+
+/// Started on a connection that would not open: the row says why, and no
+/// cached tree is drawn beside the reason.
+#[test]
+fn a_connection_that_failed_at_startup_is_not_drawn_from_the_cache() {
+    let mut a = with_cache("startup");
+    saved(a.cache_dir.as_deref().expect("dir"), "");
+    a.dbs.clear();
+    seed_at_startup(&mut a);
+    assert!(a.catalogs.get("ch-dev").is_none_or(|c| c.nodes.is_empty()));
+
+    // and the control: the same start, connected, is drawn
+    let mut b = with_cache("startup-open");
+    saved(b.cache_dir.as_deref().expect("dir"), "");
+    seed_at_startup(&mut b);
+    assert!(!b.catalogs["ch-dev"].nodes.is_empty());
+}

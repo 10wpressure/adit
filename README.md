@@ -270,6 +270,8 @@ profile's host, database or user changed is not used. `r` refetches and
 rewrites it. It lives in `$XDG_CACHE_HOME/adit/catalog`
 (`~/Library/Caches/adit/catalog` on macOS), one file per profile,
 readable only by you, and holds names — never a url, a user or a secret.
+Those names include a production profile's tables; delete the directory
+to forget them.
 
 Views carry a dim `view` tag, materialized views `mview`, foreign tables
 `foreign`, on every engine that has them. A Postgres partitioned table is
