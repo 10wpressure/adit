@@ -35,6 +35,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         workspace: workspace::Workspace::default(),
         marks: crate::ui::marks::Marks::in_memory(),
         cache_dir: None,
+        scope: Vec::new(),
         active: "ch-dev".into(),
         profiles: vec![
             ProfileRow {

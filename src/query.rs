@@ -38,11 +38,12 @@ pub const USAGE: i32 = 3;
 pub const HELP: &str = "\
 adit query — run one statement and print the result
 
-    adit query [-p PROFILE] [-f json|csv] [--allow-writes] SQL
+    adit query [-p PROFILE] [-g GROUP]... [-f json|csv] [--allow-writes] SQL
     adit query [-p PROFILE] [-f json|csv] --file PATH
     adit query ... --file -            read the statement from stdin
 
 Read-only unless --allow-writes is given, whatever the profile says.
+-g limits the run to profiles in that group; -p outside it is refused.
 
 Exit codes: 0 ok · 1 the query failed · 2 could not connect · 3 usage
 
@@ -64,6 +65,10 @@ pub struct Args {
     /// accident is one that will, and `-w` next to `-p` on a line somebody
     /// copied from a wiki is exactly how.
     pub allow_writes: bool,
+    /// `-g`: only profiles in these groups may be used. For a script or an
+    /// agent this is the whole boundary in one flag — run against dev, it
+    /// cannot reach prod however its `-p` is spelled.
+    pub groups: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,12 +97,16 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
     let mut literal: Option<String> = None;
     let mut allow_writes = false;
     let mut stdin = false;
+    let mut groups = Vec::new();
 
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "-p" | "--profile" => {
                 profile = Some(it.next().ok_or("--profile needs a name")?.clone());
+            }
+            "-g" | "--group" => {
+                groups.push(it.next().ok_or("--group needs a name")?.clone());
             }
             "-f" | "--format" => {
                 let f = it.next().ok_or("--format needs json or csv")?;
@@ -155,6 +164,7 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
         format,
         sql,
         allow_writes,
+        groups,
     })
 }
 
@@ -283,6 +293,17 @@ pub async fn execute(cfg: Config, args: Args) -> Outcome {
         return Outcome::failed(USAGE, "the statement is empty".into());
     }
 
+    let (cfg, scope_note) = match cfg.scoped(&args.groups, args.profile.as_deref()) {
+        Ok(x) => x,
+        Err(e) => return Outcome::failed(USAGE, format!("{e:#}")),
+    };
+    // a limited run names what it opens: with its default outside the
+    // scope, it does not fall back to whatever single profile is left
+    if args.profile.is_none()
+        && let Some(n) = scope_note
+    {
+        return Outcome::failed(USAGE, format!("{n}; give -p"));
+    }
     let name = match cfg.select(args.profile.as_deref()) {
         Ok((n, _)) => n.to_string(),
         Err(e) => return Outcome::failed(USAGE, format!("{e:#}")),

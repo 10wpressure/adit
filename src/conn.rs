@@ -72,6 +72,8 @@ pub struct Registry {
     profiles: BTreeMap<String, Profile>,
     groups: BTreeMap<String, Group>,
     group_order: Vec<String>,
+    /// `adit -g`: the only groups this run may reach. Empty is no limit.
+    scope: Vec<String>,
     open: HashMap<String, Entry>,
     /// what the config says when a profile does not
     default_access: DefaultAccess,
@@ -115,6 +117,7 @@ impl Registry {
             profiles: config.profiles,
             groups: config.groups,
             group_order: config.tree.group_order,
+            scope: Vec::new(),
             open: HashMap::new(),
             session_access: None,
             locked_read_only: false,
@@ -136,6 +139,21 @@ impl Registry {
         self
     }
 
+    /// Hold this registry to `groups` for the rest of the run. The config
+    /// it was built from should already be `Config::scoped`; this is what
+    /// makes a later reload honour the same limit.
+    #[must_use]
+    pub fn scope(mut self, groups: Vec<String>) -> Self {
+        self.profiles
+            .retain(|_, p| p.group.as_ref().is_some_and(|g| groups.contains(g)));
+        self.scope = groups;
+        self
+    }
+
+    pub fn scope_of(&self) -> &[String] {
+        &self.scope
+    }
+
     pub fn is_locked_read_only(&self) -> bool {
         self.locked_read_only
     }
@@ -154,6 +172,7 @@ impl Registry {
             profiles: BTreeMap::new(),
             groups: BTreeMap::new(),
             group_order: Vec::new(),
+            scope: Vec::new(),
             open,
             default_access: DefaultAccess::default(),
             session_access: None,
@@ -250,7 +269,12 @@ impl Registry {
     /// Only the ones that changed. Closing every connection because one
     /// profile was edited would throw away work nobody asked to lose, and
     /// a profile adit did not touch has no reason to reconnect.
-    pub async fn adopt(&mut self, config: Config) -> Vec<String> {
+    pub async fn adopt(&mut self, mut config: Config) -> Vec<String> {
+        // a scope set at the start is not widened by editing the file: a
+        // profile moved out of the group leaves, one moved in arrives
+        if !self.scope.is_empty() {
+            config.retain_groups(&self.scope);
+        }
         let stale: Vec<String> = self
             .open
             .keys()
@@ -576,6 +600,52 @@ mod tests {
     /// Defence in depth: the UI refuses first, but the one path that
     /// actually opens a writable connection refuses too, so a caller that
     /// skipped the check cannot get one.
+    /// A scoped run cannot reach outside: not by name, not by reloading a
+    /// config that still has the profile, and the profile's password
+    /// command never runs. The marker is the proof — it is counted, not
+    /// timed.
+    #[tokio::test]
+    async fn a_scope_cannot_be_reached_past() {
+        let marker = std::env::temp_dir().join(format!("adit-scope-marker-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let full: Config = toml::from_str(&format!(
+            r#"
+            [profiles.live]
+            backend = "postgres"
+            group = "prod"
+            url = "postgres://127.0.0.1:1/x"
+            password_command = "touch {}"
+            [profiles.dev-a]
+            backend = "postgres"
+            group = "dev"
+            "#,
+            marker.display()
+        ))
+        .expect("parse");
+        let mut reg = Registry::new(full.clone()).scope(vec!["dev".into()]);
+        assert_eq!(reg.names(), ["dev-a"]);
+        assert!(
+            reg.acquire("live").await.is_err(),
+            "an out-of-scope profile opened"
+        );
+
+        reg.adopt(full).await;
+        assert_eq!(reg.names(), ["dev-a"], "a reload widened the scope");
+        assert!(reg.acquire("live").await.is_err());
+        assert!(!marker.exists(), "the out-of-scope password command ran");
+
+        // the control: unscoped, opening it does run the command, so the
+        // assertion above can fail
+        let mut open = Registry::new(toml::from_str(&format!(
+            "[profiles.live]\nbackend = \"postgres\"\nurl = \"postgres://127.0.0.1:1/x\"\npassword_command = \"touch {}\"\n",
+            marker.display()
+        ))
+        .expect("parse"));
+        let _ = open.acquire("live").await;
+        assert!(marker.exists(), "the control never ran the command");
+        let _ = std::fs::remove_file(&marker);
+    }
+
     #[tokio::test]
     async fn reopening_writable_is_refused_in_a_read_only_group() {
         let mut reg = grouped();

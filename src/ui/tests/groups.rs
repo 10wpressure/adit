@@ -118,3 +118,46 @@ fn picker_labels_carry_the_group() {
         .in_group(Some("prod"));
     assert!(c.label.starts_with("prod/orders-live"), "{}", c.label);
 }
+
+/// A scope you forget you are in is the failure, so it is on the status
+/// bar for as long as it holds.
+#[test]
+fn the_status_bar_says_what_the_run_is_limited_to() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.scope = vec!["demo".into(), "dev".into()];
+    assert!(render(&mut a, 120, 16).contains("demo+dev only"));
+    a.scope.clear();
+    assert!(!render(&mut a, 120, 16).contains(" only "));
+}
+
+/// Inside `-g dev`, a new profile starts in dev — or it would leave the
+/// session the moment it was saved.
+#[test]
+fn a_new_profile_starts_in_the_scope() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.scope = vec!["dev".into()];
+    press_catalog(&mut a, "a");
+    assert_eq!(a.form.as_ref().map(|f| f.draft.group.as_str()), Some("dev"));
+}
+
+/// A profile edited out of the group leaves the session, and says so.
+#[test]
+fn a_profile_moved_out_of_the_scope_says_where_it_went() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    grouped(&mut a);
+    a.scope = vec!["prod".into()];
+    let rows: Vec<ProfileRow> = a
+        .profiles
+        .iter()
+        .filter(|p| p.name != "users-live")
+        .cloned()
+        .collect();
+    let g = a.origin("ch-dev");
+    apply_t(&mut a, Msg::Work(g, Work::Profiles(rows)));
+    assert!(
+        a.status
+            .contains("users-live left this session: no longer in prod"),
+        "{}",
+        a.status
+    );
+}

@@ -582,7 +582,15 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
         // rows do not have the shape column rows do, and widening one
         // table to fit both would make neither readable
         KeyCode::Char('S') => table_view(app, tx, crate::ui::Catalogue::Indexes),
-        KeyCode::Char('a') => app.form = Some(crate::ui::form::Form::adding()),
+        KeyCode::Char('a') => {
+            let mut form = crate::ui::form::Form::adding();
+            // a profile added inside `-g dev` belongs in dev, or it would
+            // vanish from the session the moment it was saved
+            if let [only] = app.scope.as_slice() {
+                form.draft.group.clone_from(only);
+            }
+            app.form = Some(form);
+        }
         KeyCode::Char('e') => edit_profile(app),
         // capital, and it asks: this is the one key here that deletes
         // something off disk rather than letting go of a socket

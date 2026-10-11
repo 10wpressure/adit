@@ -156,6 +156,9 @@ struct App {
     workspace: workspace::Workspace,
     /// favourites and hidden rows, kept between sessions
     marks: marks::Marks,
+    /// `adit -g`: the groups this run is limited to, shown on the status
+    /// bar the whole time — a scope you forget you are in is the failure
+    scope: Vec<String>,
     /// where the catalog cache lives; `None` keeps it off disk, which is
     /// what every test gets, so no test writes into a real cache
     cache_dir: Option<std::path::PathBuf>,
@@ -809,6 +812,8 @@ pub struct Settings {
     pub fold_others: bool,
     pub focus_query: bool,
     pub history_limit: usize,
+    /// `adit -g`: the groups this run is limited to; empty for none
+    pub scope: Vec<String>,
 }
 
 impl Default for Settings {
@@ -822,6 +827,7 @@ impl Default for Settings {
             fold_others: false,
             focus_query: true,
             history_limit: 100,
+            scope: Vec::new(),
         }
     }
 }
@@ -1046,6 +1052,7 @@ fn build_app(
         fold_others,
         focus_query,
         history_limit,
+        scope,
     } = settings;
     let profiles = profiles.to_vec();
     App {
@@ -1055,6 +1062,7 @@ fn build_app(
         marks: marks::Marks::in_memory(),
         // set by `run`
         cache_dir: None,
+        scope,
         failed: HashMap::new(),
         pending_schemas: HashMap::new(),
         dbs: db
@@ -2420,6 +2428,23 @@ fn databases_arrived(app: &mut App, origin: &Origin, names: Vec<String>, tx: &mp
 /// A freshly written config's profiles.
 fn profiles_reloaded(app: &mut App, rows: Vec<ProfileRow>) {
     app.status = format!("{} profiles loaded", rows.len());
+    // under `-g`, a profile edited out of the group leaves the session,
+    // and says where it went rather than just disappearing
+    if !app.scope.is_empty() {
+        let gone: Vec<&str> = app
+            .profiles
+            .iter()
+            .filter(|old| !rows.iter().any(|new| new.name == old.name))
+            .map(|old| old.name.as_str())
+            .collect();
+        if !gone.is_empty() {
+            app.status = format!(
+                "{} left this session: no longer in {}",
+                gone.join(", "),
+                app.scope.join("+")
+            );
+        }
+    }
     // A profile pointed somewhere else keeps nothing it listed before: the
     // next reply would merge into the old server's tree and be saved under
     // the new target, which is the mismatch the fingerprint exists to stop.

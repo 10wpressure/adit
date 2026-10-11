@@ -1133,6 +1133,13 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         app.theme.access(app.access),
     );
     let mut spans = vec![left, Span::from(format!("{} ", app.active)).bold()];
+    // the limit `-g` set, for as long as it holds — which is the whole run
+    if !app.scope.is_empty() {
+        spans.push(Span::styled(
+            format!("{} only ", app.scope.join("+")),
+            app.theme.production_badge(),
+        ));
+    }
     if app
         .profiles
         .iter()

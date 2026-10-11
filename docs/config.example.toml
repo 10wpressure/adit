@@ -92,7 +92,9 @@ password_command = "printf adit"
 # [profiles.ch-prod]
 # group = "prod"
 #
-# `adit -g` to open only one group is planned, not built yet.
+# `adit -g dev` limits a run to one group (repeat -g for several): nothing
+# outside it is loaded, so nothing outside it can be opened, listed or have
+# its password command run. `adit query -g dev` does the same for a script.
 
 # A real MySQL behind a tunnel. Two things these servers usually need:
 #

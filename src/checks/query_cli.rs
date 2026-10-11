@@ -54,6 +54,7 @@ fn args(profile: &'static str, sql: &str, allow_writes: bool) -> Args {
         format: Format::Json,
         sql: Source::Literal(sql.to_string()),
         allow_writes,
+        groups: Vec::new(),
     }
 }
 
@@ -76,6 +77,14 @@ pub async fn query_check() -> Result<()> {
                 println!("  {:<12} FAIL ({why:#})", e.profile);
                 failures += 1;
             }
+        }
+    }
+
+    match scope().await {
+        Ok(note) => println!("  {:<12} PASS ({note})", "-g"),
+        Err(why) => {
+            println!("  {:<12} FAIL ({why:#})", "-g");
+            failures += 1;
         }
     }
 
@@ -299,4 +308,57 @@ async fn read_only_group() -> Result<String> {
     );
     let _ = query::execute(in_group(false), args("pg-dev", DROP, true)).await;
     Ok("write refused and explained in a read-only group, accepted outside it".into())
+}
+
+/// `-g dev` is the whole boundary for a run: a profile inside it answers,
+/// one outside is refused as a usage mistake before anything connects,
+/// and a group that does not exist says which ones do.
+async fn scope() -> Result<String> {
+    let cfg = || {
+        let mut c = dev_config();
+        if let Some(p) = c.profiles.get_mut("pg-dev") {
+            p.group = Some("dev".into());
+        }
+        c
+    };
+    let scoped = |profile: &'static str, groups: &[&str]| Args {
+        groups: groups.iter().map(|g| (*g).to_string()).collect(),
+        ..args(profile, "SELECT 1", false)
+    };
+
+    let out = query::execute(cfg(), scoped("pg-dev", &["dev"])).await;
+    ensure!(
+        out.code == query::OK,
+        "a profile inside the scope exited {}",
+        out.code
+    );
+
+    let out = query::execute(cfg(), scoped("my-dev", &["dev"])).await;
+    ensure!(
+        out.code == query::USAGE,
+        "a profile outside the scope exited {}, not {}",
+        out.code,
+        query::USAGE
+    );
+    ensure!(
+        out.notes.join(" ").contains("my-dev is not in dev"),
+        "the refusal did not say why: {:?}",
+        out.notes
+    );
+
+    let out = query::execute(cfg(), scoped("pg-dev", &["nope"])).await;
+    ensure!(
+        out.code == query::USAGE,
+        "an unknown group exited {}",
+        out.code
+    );
+    ensure!(
+        out.notes.join(" ").contains("the groups are: dev"),
+        "an unknown group did not list the real ones: {:?}",
+        out.notes
+    );
+    Ok(
+        "inside answers, outside refused before connecting, unknown group lists the real ones"
+            .into(),
+    )
 }

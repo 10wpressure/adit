@@ -400,6 +400,84 @@ impl Config {
     pub fn names(&self) -> Vec<&str> {
         self.profiles.keys().map(String::as_str).collect()
     }
+
+    /// Every group a profile is in or a `[groups]` table names.
+    pub fn group_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .profiles
+            .values()
+            .filter_map(|p| p.group.as_deref())
+            .chain(self.groups.keys().map(String::as_str))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// `adit -g dev`: only the profiles in these groups, for the whole run.
+    ///
+    /// A limit, not a filter. What is outside is not hidden but *gone*: not
+    /// in the registry, so it cannot be opened, listed, picked, completed,
+    /// or have its password command run. Every way into a profile goes
+    /// through the registry, so taking it out there is the one place this
+    /// has to be right.
+    ///
+    /// Refuses rather than guesses: a group that does not exist, or a
+    /// `-p` outside the scope, is a mistake to say — dropping the `-p`
+    /// quietly would open something else than what was asked for. A
+    /// `default_profile` outside the scope is simply not used, and the
+    /// note says so.
+    pub fn scoped(
+        mut self,
+        groups: &[String],
+        profile: Option<&str>,
+    ) -> Result<(Self, Option<String>)> {
+        if groups.is_empty() {
+            return Ok((self, None));
+        }
+        let known = self.group_names();
+        for g in groups {
+            ensure!(
+                known.contains(&g.as_str()),
+                "no group called {g:?}; the groups are: {}",
+                if known.is_empty() {
+                    "none".to_string()
+                } else {
+                    known.join(", ")
+                }
+            );
+        }
+        if let Some(p) = profile
+            && let Some(found) = self.profiles.get(p)
+            && !found.group.as_ref().is_some_and(|g| groups.contains(g))
+        {
+            bail!(
+                "{p} is not in {}; drop -p, or add its group with -g",
+                groups.join(" or ")
+            );
+        }
+        self.retain_groups(groups);
+        let note = match self.default_profile.take() {
+            Some(d) if self.profiles.contains_key(&d) => {
+                self.default_profile = Some(d);
+                None
+            }
+            Some(d) => Some(format!(
+                "default_profile {d} is outside {} — not opened",
+                groups.join("+")
+            )),
+            None => None,
+        };
+        Ok((self, note))
+    }
+
+    /// Keep the profiles in `groups`. Also what a config reload goes
+    /// through, so a scope set at the start cannot be widened by editing
+    /// the file mid-session.
+    pub fn retain_groups(&mut self, groups: &[String]) {
+        self.profiles
+            .retain(|_, p| p.group.as_ref().is_some_and(|g| groups.contains(g)));
+    }
 }
 
 impl Profile {
@@ -890,6 +968,66 @@ password_env = "ADIT_TEST_PW"
             "these ship in the crate and point at a tracker nobody else \
              can read: {found:?}"
         );
+    }
+
+    fn three_groups() -> Config {
+        toml::from_str(
+            r#"
+            default_profile = "live"
+            [groups.prod]
+            read_only = true
+            [profiles.live]
+            backend = "postgres"
+            group = "prod"
+            password_command = "touch /nonexistent/marker"
+            [profiles.dev-a]
+            backend = "postgres"
+            group = "dev"
+            [profiles.demo-a]
+            backend = "postgres"
+            group = "demo"
+            [profiles.loose]
+            backend = "postgres"
+            "#,
+        )
+        .expect("parse")
+    }
+
+    #[test]
+    fn a_scope_keeps_its_groups_and_nothing_else() {
+        let (c, note) = three_groups()
+            .scoped(&["dev".into(), "demo".into()], None)
+            .expect("scope");
+        assert_eq!(
+            c.names(),
+            ["demo-a", "dev-a"],
+            "an ungrouped profile is outside every scope"
+        );
+        assert!(
+            note.is_some_and(|n| n.contains("live")),
+            "the dropped default was not said"
+        );
+        assert_eq!(c.default_profile, None);
+    }
+
+    #[test]
+    fn a_scope_refuses_what_it_cannot_honour() {
+        let why = three_groups()
+            .scoped(&["staging".into()], None)
+            .expect_err("an unknown group")
+            .to_string();
+        assert!(why.contains("demo, dev, prod"), "{why}");
+
+        let why = three_groups()
+            .scoped(&["dev".into()], Some("live"))
+            .expect_err("-p outside the scope")
+            .to_string();
+        assert!(why.contains("live is not in dev"), "{why}");
+
+        // and no scope is no change
+        let (c, note) = three_groups().scoped(&[], Some("live")).expect("unscoped");
+        assert_eq!(c.profiles.len(), 4);
+        assert!(note.is_none());
     }
 
     /// What the file asks for and will not get is said, once, rather than

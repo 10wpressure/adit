@@ -17,7 +17,7 @@ use std::sync::Arc;
 const HELP: &str = "\
 adit — a terminal SQL client for MySQL, PostgreSQL, ClickHouse and SQLite
 
-    adit [-p PROFILE] [--read-only] [--sql TEXT | --sql-file PATH]
+    adit [-p PROFILE] [-g GROUP]... [--read-only] [--sql TEXT | --sql-file PATH]
     adit query ...        run one statement and print it (adit query --help)
     adit --demo           a small sample database, no config, no server
     adit --dump           print the catalog and a sample query
@@ -25,6 +25,8 @@ adit — a terminal SQL client for MySQL, PostgreSQL, ClickHouse and SQLite
 
 Options:
     -p, --profile NAME    which profile to open; default_profile otherwise
+    -g, --group NAME      only the profiles in this group, for the whole run;
+                          repeat for several. Nothing outside can be opened
         --read-only       refuse writes for this run, whatever the config says
         --sql TEXT        start with this statement in the editor
         --sql-file PATH   ...read it from a file instead
@@ -80,6 +82,7 @@ async fn main() -> Result<()> {
     }
 
     let profile = flag(&args, "--profile").or_else(|| flag(&args, "-p"));
+    let groups = flags(&args, &["-g", "--group"]);
     // A floor for this run, not a remembered preference: a persisted
     // permission outlives the reason for it. There is no `--read-write` to
     // match it on purpose — loosening stays a deliberate keystroke on the
@@ -96,7 +99,7 @@ async fn main() -> Result<()> {
             std::process::exit(query::USAGE);
         }
     };
-    let (reg, active, opened, mut settings) = open(profile.as_deref(), read_only).await?;
+    let (reg, active, opened, mut settings) = open(profile.as_deref(), read_only, &groups).await?;
     // set here rather than inside `open`, which has four exits and no
     // business knowing about command-line flags
     settings.read_only_lock = read_only;
@@ -167,6 +170,14 @@ async fn main() -> Result<()> {
 }
 
 /// Value of `--name value`, if present.
+/// Every value of a flag that may be given more than once.
+fn flags(args: &[String], names: &[&str]) -> Vec<String> {
+    args.windows(2)
+        .filter(|w| names.contains(&w[0].as_str()))
+        .map(|w| w[1].clone())
+        .collect()
+}
+
 fn flag(args: &[String], name: &str) -> Option<String> {
     let i = args.iter().position(|a| a == name)?;
     args.get(i + 1).cloned()
@@ -204,12 +215,24 @@ fn starting_sql(args: &[String]) -> Result<Option<String>> {
     Ok(literal)
 }
 
-async fn open(profile: Option<&str>, read_only: bool) -> Result<Opened> {
+async fn open(profile: Option<&str>, read_only: bool, groups: &[String]) -> Result<Opened> {
     // applied at every construction below, not just the happy one: a
-    // config that fails to load must not quietly drop the floor
+    // config that fails to load must not quietly drop the floor, and a
+    // scope must hold even for the registry of a config that failed
     let registry = |c: Config| {
         let r = Registry::new(c);
-        if read_only { r.read_only() } else { r }
+        let r = if read_only { r.read_only() } else { r };
+        if groups.is_empty() {
+            r
+        } else {
+            r.scope(groups.to_vec())
+        }
+    };
+    // a scope that cannot be honoured is refused before the terminal is
+    // taken over, like any other usage mistake
+    let refuse = |why: String| -> ! {
+        eprintln!("adit: {why}");
+        std::process::exit(query::USAGE);
     };
     let path = Config::path();
     if !path.exists() {
@@ -220,6 +243,12 @@ async fn open(profile: Option<&str>, read_only: bool) -> Result<Opened> {
         // is both confusing and a small security smell.
         if let Some(p) = profile {
             anyhow::bail!("no config at {}; cannot select {p}", path.display());
+        }
+        if !groups.is_empty() {
+            refuse(format!(
+                "no config at {}, so no groups to open",
+                path.display()
+            ));
         }
         return Ok((
             registry(Config::default()),
@@ -257,11 +286,9 @@ async fn open(profile: Option<&str>, read_only: bool) -> Result<Opened> {
             return Ok((registry(cfg), String::new(), Err(e), Settings::default()));
         }
     };
-    let name = match cfg.select(profile) {
-        Ok((name, _)) => name.to_string(),
-        Err(e) => {
-            return Ok((registry(cfg), String::new(), Err(e), Settings::default()));
-        }
+    let (cfg, scope_note) = match cfg.scoped(groups, profile) {
+        Ok(x) => x,
+        Err(e) => refuse(format!("{e:#}")),
     };
     let (theme, mut theme_notes) = adit::ui::theme::Palette::from_config(&cfg.theme);
     // groups a profile asks to be looser than, and the like: said once on
@@ -274,9 +301,24 @@ async fn open(profile: Option<&str>, read_only: bool) -> Result<Opened> {
         fold_others: cfg.tree.fold_others,
         focus_query: cfg.tree.focus_query,
         history_limit: cfg.history.limit,
+        scope: groups.to_vec(),
         // the command-line ones are filled in by the caller: `open` has
         // four exits and no business knowing about flags
         ..Settings::default()
+    };
+    // Scoped away from its default, adit opens on the tree with nothing
+    // connected and says why — even when one profile is left, which
+    // `select` would otherwise open on its own: a run you limited should
+    // not connect anywhere you did not name.
+    if profile.is_none()
+        && let Some(n) = scope_note
+    {
+        let why = anyhow::anyhow!("{n} · ⏎ a connection");
+        return Ok((registry(cfg), String::new(), Err(why), settings));
+    }
+    let name = match cfg.select(profile) {
+        Ok((name, _)) => name.to_string(),
+        Err(e) => return Ok((registry(cfg), String::new(), Err(e), settings)),
     };
     let mut reg = registry(cfg);
     // the registry resolves the password and verifies a read-only guard, so a
@@ -398,6 +440,9 @@ mod tests {
         assert!(wants_global_help(&argv(&["-h"])));
         assert!(!wants_global_help(&argv(&[])));
         assert!(!wants_global_help(&argv(&["-p", "pg-dev"])));
+        // -g is repeatable, under either spelling
+        let args = argv(&["-g", "dev", "-p", "x", "--group", "demo"]);
+        assert_eq!(flags(&args, &["-g", "--group"]), ["dev", "demo"]);
     }
 
     /// But the subcommand has its own options, and answering with the

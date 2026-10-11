@@ -87,6 +87,15 @@ heading shows `ro` and `prod` even folded shut, `⏎` folds it, and the
 group's name is part of what `/` and the picker match, so typing `prod`
 finds everything in it. `[tree] group_order` sets the order.
 
+`adit -g dev` limits a whole run to one group — repeat `-g` for several.
+It is a limit, not a filter: profiles outside are never loaded, so no key,
+no picker search and no `-p` can open one, and their password commands
+never run. The status bar says `dev only` for as long as it holds, there
+is no way to widen it from inside, and a config reload honours it. `-p`
+outside the scope, or a group that does not exist, is refused with exit
+code 3 before anything connects. `adit query -g dev` is the same boundary
+for a script or an agent, in one flag.
+
 [`docs/config.example.toml`](docs/config.example.toml) is the full
 reference: production marking, per-profile access, DSN formats, keyboard
 layouts.
