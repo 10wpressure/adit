@@ -44,7 +44,10 @@ adit query — run one statement and print the result
 
 Read-only unless --allow-writes is given, whatever the profile says.
 
-Exit codes: 0 ok · 1 the query failed · 2 could not connect · 3 usage";
+Exit codes: 0 ok · 1 the query failed · 2 could not connect · 3 usage
+
+A failure prints the server's code and message on stderr, and with -f json
+also {\"error\": {\"code\", \"message\", \"detail\", \"hint\"}} on stdout.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -223,6 +226,22 @@ impl Outcome {
             notes: vec![note],
         }
     }
+
+    /// A failure that came from the database or the connection to it.
+    /// With `-f json` it is also data — one error object on stdout — so a
+    /// caller parsing stdout learns what went wrong, not only that
+    /// something did. The exit code is unchanged either way.
+    fn server(code: i32, e: &anyhow::Error, format: Format) -> Self {
+        let err = adit::db::ServerError::from_error(e);
+        Self {
+            code,
+            data: match format {
+                Format::Json => err.to_json().to_string(),
+                Format::Csv => String::new(),
+            },
+            notes: vec![err.to_string()],
+        }
+    }
 }
 
 /// Run it against the user's config. Returns the exit code; everything
@@ -275,7 +294,7 @@ pub async fn execute(cfg: Config, args: Args) -> Outcome {
     }
     let db = match reg.acquire(&name).await {
         Ok(db) => db,
-        Err(e) => return Outcome::failed(CANNOT_CONNECT, format!("{e:#}")),
+        Err(e) => return Outcome::server(CANNOT_CONNECT, &e, args.format),
     };
 
     let out = db.query(&sql).await;
@@ -294,7 +313,7 @@ pub async fn execute(cfg: Config, args: Args) -> Outcome {
                 Format::Json => Vec::new(),
             },
         },
-        Err(e) => Outcome::failed(QUERY_FAILED, format!("{e:#}")),
+        Err(e) => Outcome::server(QUERY_FAILED, &e, args.format),
     }
 }
 
@@ -447,6 +466,32 @@ mod tests {
         assert_eq!(v["caveats"].as_array().map(Vec::len), Some(0));
         assert_eq!(v["row_count"], serde_json::json!(1));
         assert_eq!(v["cancelled"], serde_json::Value::Bool(false));
+    }
+
+    /// JSON callers get the failure as data; CSV has nowhere to put one,
+    /// so stdout stays empty there. stderr says it either way.
+    #[test]
+    fn a_failure_is_an_error_object_in_json_and_nothing_in_csv() {
+        let e = anyhow::anyhow!(
+            "[\"Code: 60. DB::Exception: no table t. (UNKNOWN_TABLE) (version 25)\"]"
+        )
+        .context("reading result stream");
+        let json = Outcome::server(QUERY_FAILED, &e, Format::Json);
+        assert_eq!(json.code, QUERY_FAILED);
+        let v: serde_json::Value = serde_json::from_str(&json.data).expect("valid json");
+        assert_eq!(v["error"]["code"], "60");
+        assert_eq!(v["error"]["message"], "no table t. (UNKNOWN_TABLE)");
+        assert_eq!(
+            json.notes,
+            vec!["[60] no table t. (UNKNOWN_TABLE)".to_string()]
+        );
+
+        let csv = Outcome::server(QUERY_FAILED, &e, Format::Csv);
+        assert!(
+            csv.data.is_empty(),
+            "CSV printed an error as if it were rows"
+        );
+        assert_eq!(csv.notes, json.notes);
     }
 
     #[test]

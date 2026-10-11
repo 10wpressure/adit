@@ -168,7 +168,12 @@ will reason over it confidently.
 
 stdout is data and nothing else. Exit codes are `0` ok, `1` the query
 failed, `2` could not connect, `3` usage — so a caller can tell a bad
-query from a bad tunnel without parsing a message. There is no
+query from a bad tunnel without parsing a message. A failure says what
+the server said, code first — `[42501] permission denied for table t`,
+with Postgres's `detail:` and `hint:` lines when it sends them — and
+with `-f json` it is also data: one
+`{"error": {"code", "message", "detail", "hint"}}` object on stdout, so a
+caller can branch on the SQLSTATE rather than on wording. There is no
 `--password`: passing one would put it in your shell history and the
 process table, so adit refuses it and says where it should have gone.
 

@@ -1472,14 +1472,15 @@ fn sweep_idle(reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
     });
 }
 
-/// An error as the user needs to read it: the whole chain.
+/// An error as the user needs to read it: the server's own words and code
+/// where a server answered, the whole chain where none did.
 ///
-/// `{e}` prints only the outermost context, and the backends wrap every
-/// query error in `running query` — so for every failed statement on
-/// Postgres, MySQL and SQLite the screen said `running query` and nothing
-/// else, and the reason the server gave was thrown away.
+/// It was `{e}`, which prints only the outermost context, and the backends
+/// wrap every query error in `running query` — so for every failed
+/// statement on Postgres, MySQL and SQLite the screen said `running query`
+/// and nothing else. `adit query` formats through the same type.
 pub(crate) fn reason(e: &anyhow::Error) -> String {
-    format!("{e:#}")
+    crate::db::ServerError::from_error(e).to_string()
 }
 
 fn spawn_databases(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, origin: Origin) {

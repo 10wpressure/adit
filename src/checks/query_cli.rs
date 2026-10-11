@@ -114,7 +114,13 @@ async fn one(e: &Engine) -> Result<String> {
         out.code,
         query::QUERY_FAILED
     );
-    ensure!(out.data.is_empty(), "a refused write still printed data");
+    // stdout carries the refusal as an error object, and never rows
+    let v: serde_json::Value = serde_json::from_str(&out.data)
+        .map_err(|e| anyhow::anyhow!("a refused write printed something unparseable: {e}"))?;
+    ensure!(
+        v["error"]["message"].is_string() && v.get("rows").is_none(),
+        "a refused write printed data rather than an error: {v}"
+    );
 
     // the control: the same statement, allowed. Without this the check
     // passes against a CLI that cannot run anything at all.
@@ -176,6 +182,28 @@ async fn codes() -> Result<String> {
         "a broken statement exited {}",
         out.code
     );
+
+    // and says why, in a form a caller can branch on: the server's code
+    // in a JSON error object on stdout, the same words once on stderr
+    for (profile, code) in [("pg-dev", "42P01"), ("my-dev", "42S02"), ("ch-dev", "60")] {
+        let out = query::execute(
+            dev_config(),
+            args(profile, "SELECT * FROM adit_no_such_table", false),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&out.data)
+            .map_err(|e| anyhow::anyhow!("{profile}: stdout is not an error object: {e}"))?;
+        ensure!(
+            v["error"]["code"] == code,
+            "{profile}: error code {} rather than {code}",
+            v["error"]["code"]
+        );
+        let note = out.notes.join("\n");
+        ensure!(
+            note.starts_with(&format!("[{code}] ")) && !note.contains("at line"),
+            "{profile}: stderr is not the server's words: {note:?}"
+        );
+    }
 
     // a port nothing is listening on, so this is a connect failure rather
     // than a query one

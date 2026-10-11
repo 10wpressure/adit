@@ -6,6 +6,7 @@
 pub mod access;
 pub mod clickhouse;
 pub mod dsn;
+pub mod error;
 pub mod mysql;
 pub mod postgres;
 pub mod sqlite;
@@ -16,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use access::Access;
 pub use clickhouse::ClickHouseDb;
+pub use error::ServerError;
 pub use mysql::MySqlDb;
 pub use postgres::PgDb;
 pub use sqlite::SqliteDb;

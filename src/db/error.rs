@@ -1,0 +1,248 @@
+//! A failure in the words the server used.
+//!
+//! What reached the user before this was the error's `Display` chain, and
+//! every engine pads it differently: sqlx prints a database error and then
+//! its source, which is the same message again, and Postgres appends
+//! `at line 1449` — a line in the server's own C source. `ClickHouse`
+//! arrives as `bad response: [] [] ["Code: 60. DB::Exception: …"]`. None
+//! of it carries the SQLSTATE, which is the one part a script can branch
+//! on.
+//!
+//! One formatter for the TUI and `adit query`, so the two cannot disagree
+//! about what an error says.
+
+use std::fmt;
+
+use sqlx::error::DatabaseError;
+
+/// A failure as the server reported it, or the error chain when no server
+/// was involved: a timeout, a refused connection, a bad config.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerError {
+    /// SQLSTATE on Postgres and MySQL, the numeric code on `ClickHouse`, the
+    /// result code on SQLite. `None` when the failure did not come from a
+    /// server.
+    pub code: Option<String>,
+    pub message: String,
+    /// Postgres's explanation, where it sent one — which key a unique
+    /// violation collided on, for instance
+    pub detail: Option<String>,
+    pub hint: Option<String>,
+}
+
+impl ServerError {
+    /// The first server error anywhere in the chain wins: the contexts
+    /// above it — `running query`, `submitting query` — name the step, not
+    /// the news.
+    pub fn from_error(e: &anyhow::Error) -> Self {
+        for cause in e.chain() {
+            if let Some(sqlx::Error::Database(d)) = cause.downcast_ref::<sqlx::Error>() {
+                return Self::from_database(d.as_ref());
+            }
+            if let Some(found) = clickhouse_exception(&cause.to_string()) {
+                return found;
+            }
+        }
+        Self {
+            message: chain(e),
+            ..Self::default()
+        }
+    }
+
+    fn from_database(d: &dyn DatabaseError) -> Self {
+        let pg = d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>();
+        Self {
+            code: d.code().map(std::borrow::Cow::into_owned),
+            message: d.message().to_owned(),
+            detail: pg.and_then(|p| p.detail()).map(str::to_owned),
+            hint: pg.and_then(|p| p.hint()).map(str::to_owned),
+        }
+    }
+
+    /// For `adit query -f json`: the same fields, so a caller branches on
+    /// `code` rather than on wording.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "error": {
+                "code": self.code,
+                "message": self.message,
+                "detail": self.detail,
+                "hint": self.hint,
+            }
+        })
+    }
+}
+
+impl fmt::Display for ServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.code {
+            Some(code) => write!(f, "[{code}] {}", self.message)?,
+            None => write!(f, "{}", self.message)?,
+        }
+        if let Some(d) = &self.detail {
+            write!(f, "\ndetail: {d}")?;
+        }
+        if let Some(h) = &self.hint {
+            write!(f, "\nhint: {h}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The chain, joined, without a cause that only repeats what the error
+/// above it already said.
+fn chain(e: &anyhow::Error) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for cause in e.chain() {
+        let text = cause.to_string();
+        if out.last().is_some_and(|prev| prev.contains(&text)) {
+            continue;
+        }
+        out.push(text);
+    }
+    out.join(": ")
+}
+
+/// `Code: 60. DB::Exception: <message>. (UNKNOWN_TABLE) (version 25.8…)`,
+/// wherever it sits in the text — the HTTP interface wraps it in the
+/// result format's framing, here a JSON string inside an array.
+fn clickhouse_exception(text: &str) -> Option<ServerError> {
+    let at = text.find("Code: ")?;
+    let line = text[at..].lines().next().unwrap_or_default();
+    // inside a JSON string the quotes and backslashes are escaped; undo
+    // that by reading it back as the string it was
+    let line = match line.find("\"]") {
+        Some(end) => serde_json::from_str::<String>(&format!("\"{}\"", &line[..end]))
+            .unwrap_or_else(|_| line[..end].to_owned()),
+        None => line.to_owned(),
+    };
+    let rest = line.strip_prefix("Code: ")?;
+    let (code, rest) = rest.split_once(". ")?;
+    if code.is_empty() || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let message = rest.strip_prefix("DB::Exception: ").unwrap_or(rest);
+    let message = match message.rfind(" (version ") {
+        Some(v) => &message[..v],
+        None => message,
+    };
+    Some(ServerError {
+        code: Some(code.to_owned()),
+        message: message.trim_end().to_owned(),
+        ..ServerError::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clickhouse_exception_is_read_out_of_its_framing() {
+        let raw = "bad response: []\n[]\n[\"Code: 60. DB::Exception: Unknown table \
+                   expression identifier 'missing_table' in scope SELECT * FROM \
+                   missing_table. (UNKNOWN_TABLE) (version 25.8.33.6 (official build))\"]";
+        let e = anyhow::anyhow!(raw.to_owned()).context("reading result stream");
+        let got = ServerError::from_error(&e);
+        assert_eq!(got.code.as_deref(), Some("60"));
+        assert_eq!(
+            got.message,
+            "Unknown table expression identifier 'missing_table' in scope \
+             SELECT * FROM missing_table. (UNKNOWN_TABLE)"
+        );
+        assert_eq!(
+            got.to_string(),
+            "[60] Unknown table expression identifier 'missing_table' in scope \
+             SELECT * FROM missing_table. (UNKNOWN_TABLE)"
+        );
+    }
+
+    #[test]
+    fn escaped_quotes_in_a_clickhouse_message_come_back_as_quotes() {
+        let raw = r#"["Code: 62. DB::Exception: Syntax error near \"FORM\". (SYNTAX_ERROR) (version 25.8)"]"#;
+        let got = ServerError::from_error(&anyhow::anyhow!(raw.to_owned()));
+        assert_eq!(got.code.as_deref(), Some("62"));
+        assert_eq!(got.message, r#"Syntax error near "FORM". (SYNTAX_ERROR)"#);
+    }
+
+    /// Not a server error: the whole chain, since the step is all there is.
+    #[test]
+    fn without_a_server_the_chain_is_the_message() {
+        let e = anyhow::anyhow!("connection refused").context("opening pg-dev");
+        let got = ServerError::from_error(&e);
+        assert_eq!(got.code, None);
+        assert_eq!(got.to_string(), "opening pg-dev: connection refused");
+    }
+
+    /// sqlx prints a database error and then its source, which is the same
+    /// text; the repeat goes.
+    #[test]
+    fn a_cause_that_repeats_its_parent_is_dropped() {
+        #[derive(Debug)]
+        struct Inner;
+        impl fmt::Display for Inner {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("no such table: t")
+            }
+        }
+        impl std::error::Error for Inner {}
+        #[derive(Debug)]
+        struct Outer(Inner);
+        impl fmt::Display for Outer {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("error returned from database: no such table: t")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let e = anyhow::Error::new(Outer(Inner)).context("running query");
+        assert_eq!(
+            chain(&e),
+            "running query: error returned from database: no such table: t"
+        );
+    }
+
+    #[test]
+    fn detail_and_hint_get_a_line_each() {
+        let e = ServerError {
+            code: Some("23505".into()),
+            message: "duplicate key value violates unique constraint \"u_pkey\"".into(),
+            detail: Some("Key (id)=(1) already exists.".into()),
+            hint: None,
+        };
+        assert_eq!(
+            e.to_string(),
+            "[23505] duplicate key value violates unique constraint \"u_pkey\"\n\
+             detail: Key (id)=(1) already exists."
+        );
+        let j = e.to_json();
+        assert_eq!(j["error"]["code"], "23505");
+        assert_eq!(j["error"]["hint"], serde_json::Value::Null);
+    }
+
+    /// The real thing, not a stand-in: SQLite is in-process, so a server
+    /// error is one bad statement away.
+    #[tokio::test]
+    async fn a_real_sqlite_error_has_its_code_and_no_padding() {
+        let dir = std::env::temp_dir().join(format!("adit-error-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("empty.db");
+        std::fs::File::create(&path).expect("create");
+        let db = crate::db::Db::sqlite(&path.to_string_lossy(), crate::db::Access::ReadWrite)
+            .await
+            .expect("open");
+        let e = db
+            .query("SELECT * FROM missing_table")
+            .await
+            .expect_err("fails");
+        let got = ServerError::from_error(&e);
+        assert_eq!(got.code.as_deref(), Some("1"));
+        assert_eq!(got.message, "no such table: missing_table");
+        assert_eq!(got.to_string(), "[1] no such table: missing_table");
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
