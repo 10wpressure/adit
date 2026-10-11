@@ -344,6 +344,14 @@ impl Registry {
             !(self.locked_read_only && access == Access::ReadWrite),
             "this run was started with --read-only"
         );
+        // Here and not only in the UI: this hands `access` straight to the
+        // constructor, so a refusal that lived only in the key handler
+        // would be the one layer between `␣r` and a writable prod member.
+        if access == Access::ReadWrite
+            && let Some(g) = self.read_only_group(name)
+        {
+            anyhow::bail!("{name} is in read-only group {g}");
+        }
         let profile = self
             .profiles
             .get(name)
@@ -568,6 +576,79 @@ mod tests {
     /// Defence in depth: the UI refuses first, but the one path that
     /// actually opens a writable connection refuses too, so a caller that
     /// skipped the check cannot get one.
+    #[tokio::test]
+    async fn reopening_writable_is_refused_in_a_read_only_group() {
+        let mut reg = grouped();
+        let why = reg
+            .reopen_with("orders-live", Access::ReadWrite)
+            .await
+            .err()
+            .expect("it should refuse")
+            .to_string();
+        assert!(why.contains("read-only group prod"), "{why}");
+        assert_eq!(
+            reg.session_access, None,
+            "a refused swap still changed the session"
+        );
+    }
+
+    /// Making a group read-only and reloading must not leave a writable
+    /// connection open under it: the member is reopened, read-only.
+    #[tokio::test]
+    async fn tightening_a_group_reopens_its_members() {
+        let mut reg = grouped();
+        reg.insert("orders-dev", std::sync::Arc::new(fake_db().await));
+        assert_eq!(reg.access_for("orders-dev"), Access::ReadWrite);
+
+        let tighter: Config = toml::from_str(
+            r#"
+            default_access = "read-write"
+            [groups.dev]
+            read_only = true
+            [profiles.orders-dev]
+            backend = "postgres"
+            group = "dev"
+            "#,
+        )
+        .expect("parse");
+        let stale = reg.adopt(tighter).await;
+        assert!(stale.contains(&"orders-dev".to_string()), "{stale:?}");
+        assert_eq!(reg.access_for("orders-dev"), Access::ReadOnly);
+    }
+
+    /// "May only tighten" has a second half: a group saying `false` loosens
+    /// nothing a member or its name already decided.
+    #[test]
+    fn a_group_saying_false_loosens_nothing() {
+        let cfg: Config = toml::from_str(
+            r#"
+            default_access = "read-only"
+            [groups.easy]
+            read_only = false
+            production = false
+            [profiles.careful]
+            backend = "postgres"
+            group = "easy"
+            read_only = true
+            [profiles.billing-prod]
+            backend = "postgres"
+            group = "easy"
+            "#,
+        )
+        .expect("parse");
+        let reg = Registry::new(cfg);
+        assert_eq!(reg.access_for("careful"), Access::ReadOnly);
+        assert_eq!(
+            reg.access_for("billing-prod"),
+            Access::ReadOnly,
+            "default_access lost"
+        );
+        assert!(
+            reg.is_production("billing-prod"),
+            "the name heuristic was overridden"
+        );
+    }
+
     #[tokio::test]
     async fn reopening_writable_is_refused_under_the_flag() {
         let mut cfg = Config::default();
