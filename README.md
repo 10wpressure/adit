@@ -322,6 +322,11 @@ mise run up      # the local ClickHouse/Postgres/MySQL stack
 mise run smoke   # the checks that need real servers
 ```
 
+`mise run hooks` installs that pre-commit hook. `mise run install-on-commit`
+is separate and opt-in: it adds a post-commit hook that reinstalls `adit`
+into `~/.cargo/bin` in the background, so the one on your PATH is always the
+last commit. The build log is `.git/adit-install.log`.
+
 `mise run check` is what the pre-commit hook runs, and it touches no
 database. The claims that need a server live in separate checks, which
 print wire-level detail rather than a pass/fail:
