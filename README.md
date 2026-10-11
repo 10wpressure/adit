@@ -254,6 +254,13 @@ listed once with its count — `events  12 parts` — and its partitions are
 not listed at all: on a table partitioned by month they were most of the
 tree. The picker carries the same tags, so `ord view` finds views.
 
+On Postgres a schema without `USAGE` and a table without `SELECT` are
+dimmed and tagged `no access`: Postgres lists names whatever your
+privileges, so otherwise the first sign is a query that fails. It is a
+hint, not a guard; the row still opens. MySQL already hides what you
+cannot touch, and ClickHouse cannot say in the same query, so neither
+marks anything.
+
 `S` is a second view rather than more columns on the first — index rows
 are not shaped like column rows. Each engine answers with its own truth:
 a btree on Postgres, an index origin on SQLite, and on ClickHouse the

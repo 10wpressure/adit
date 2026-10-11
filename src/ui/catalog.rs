@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use crate::db::{Kind, Relation};
+use crate::db::{Kind, Relation, Schema};
 
 #[derive(Clone, Debug)]
 pub enum Node {
@@ -27,6 +27,8 @@ pub enum Node {
         database: String,
         name: String,
         expanded: bool,
+        /// whether this role holds `USAGE` on it
+        readable: bool,
     },
     Table {
         /// the database it lives in. Not the SQL qualifier on Postgres —
@@ -41,6 +43,8 @@ pub enum Node {
         name: String,
         /// table, view, materialized view…, drawn as a tag beside the name
         kind: Kind,
+        /// whether this role may `SELECT` from it; drawn, never enforced
+        readable: bool,
     },
 }
 
@@ -159,18 +163,20 @@ impl Catalog {
                 qualifier: qualifier.to_string(),
                 name: r.name.clone(),
                 kind: r.kind,
+                readable: r.readable,
             })
             .collect()
     }
 
     /// Schema rows under a database.
-    pub fn schema_nodes(database: &str, schemas: &[String]) -> Vec<Node> {
+    pub fn schema_nodes(database: &str, schemas: &[Schema]) -> Vec<Node> {
         schemas
             .iter()
-            .map(|name| Node::Schema {
+            .map(|s| Node::Schema {
                 database: database.to_string(),
-                name: name.clone(),
+                name: s.name.clone(),
                 expanded: false,
+                readable: s.readable,
             })
             .collect()
     }
@@ -277,6 +283,7 @@ mod tests {
                     database,
                     name,
                     expanded,
+                    ..
                 } => format!("{database}/{name}{}", if *expanded { "+" } else { "-" }),
                 Node::Table {
                     qualifier, name, ..

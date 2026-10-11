@@ -258,6 +258,35 @@ fn draw_confirm(f: &mut Frame, question: &str, theme: Palette) {
 /// not. With connections as roots there are two ways to be incomplete —
 /// a database not expanded, and a connection not opened at all — and the
 /// second is the easier one to forget.
+/// A catalog row with its tags after the name, dim, the way `ro` sits
+/// after a connection: what it is, without crowding what it is called.
+///
+/// A row this role cannot read is dimmed whole, so it reads as there but
+/// closed before anyone types a query against it. The filter's match
+/// highlight is kept on top, since that is the reason the row is shown.
+fn tagged(
+    spans: Vec<Span<'static>>,
+    tags: &[String],
+    readable: bool,
+    theme: Palette,
+) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = if readable {
+        spans
+    } else {
+        spans
+            .into_iter()
+            .map(|s| {
+                let style = theme.hint().patch(s.style);
+                s.style(style)
+            })
+            .collect()
+    };
+    for tag in tags {
+        spans.push(Span::styled(format!("  {tag}"), theme.hint()));
+    }
+    spans
+}
+
 /// Enough of a failure to recognise it on one row. The whole chain
 /// stays in the status line, where it can be copied with `␣y`.
 fn first_line(why: &str) -> String {
@@ -390,20 +419,38 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
                         4,
                         theme,
                     ),
-                    Node::Schema { name, expanded, .. } => highlight(
-                        &format!(
-                            "     {} {}",
-                            if *expanded { "▾" } else { "▸" },
-                            display(name)
-                        ),
-                        &row.matched,
-                        7,
-                        theme,
-                    ),
+                    Node::Schema {
+                        name,
+                        expanded,
+                        readable,
+                        ..
+                    } => {
+                        let spans = highlight(
+                            &format!(
+                                "     {} {}",
+                                if *expanded { "▾" } else { "▸" },
+                                display(name)
+                            ),
+                            &row.matched,
+                            7,
+                            theme,
+                        );
+                        let tags = if *readable {
+                            Vec::new()
+                        } else {
+                            vec![crate::db::NO_ACCESS.to_string()]
+                        };
+                        tagged(spans, &tags, *readable, theme)
+                    }
                     // indented by its own depth, so a schema's tables do
                     // not line up with a database's
-                    Node::Table { name, kind, .. } => {
-                        let mut spans = highlight(
+                    Node::Table {
+                        name,
+                        kind,
+                        readable,
+                        ..
+                    } => {
+                        let spans = highlight(
                             &format!(
                                 "{:width$}{}",
                                 "",
@@ -414,13 +461,13 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
                             5 + node.depth() * 2,
                             theme,
                         );
-                        // after the name, dim, the way `ro` sits after a
-                        // connection: what it is, without crowding what
-                        // it is called
-                        if let Some(tag) = kind.tag() {
-                            spans.push(Span::styled(format!("  {tag}"), theme.hint()));
+                        let tags = crate::db::Relation {
+                            name: String::new(),
+                            kind: *kind,
+                            readable: *readable,
                         }
-                        spans
+                        .tags();
+                        tagged(spans, &tags, *readable, theme)
                     }
                 })));
             }

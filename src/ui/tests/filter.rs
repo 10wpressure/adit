@@ -329,10 +329,12 @@ fn the_tree_marks_views_and_partitioned_tables() {
                     crate::db::Relation {
                         name: "recent_orders".into(),
                         kind: crate::db::Kind::View,
+                        readable: true,
                     },
                     crate::db::Relation {
                         name: "events".into(),
                         kind: crate::db::Kind::Partitioned { parts: 12 },
+                        readable: true,
                     },
                 ],
             ),
@@ -358,4 +360,59 @@ fn the_tree_marks_views_and_partitioned_tables() {
     for (w, h) in [(40, 12), (20, 8), (12, 5)] {
         render(&mut a, w, h);
     }
+}
+
+/// A schema or table this role cannot read is drawn closed, before anyone
+/// sends a query to find out. The case from use: a table without `SELECT`
+/// listed like any other, and the only sign was the query failing.
+#[test]
+fn the_tree_marks_what_this_role_cannot_read() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let g = a.origin("ch-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(g.clone(), Work::Databases(vec!["adit_dev".into()])),
+    );
+    apply_t(
+        &mut a,
+        Msg::Work(
+            g.clone(),
+            Work::Schemas(
+                "adit_dev".into(),
+                vec![
+                    "public".into(),
+                    crate::db::Schema {
+                        name: "audit".into(),
+                        readable: false,
+                    },
+                ],
+            ),
+        ),
+    );
+    apply_t(
+        &mut a,
+        Msg::Work(
+            g,
+            Work::Tables(
+                "adit_dev".into(),
+                "public".into(),
+                vec![
+                    "orders".into(),
+                    crate::db::Relation {
+                        name: "efx_mappings".into(),
+                        kind: crate::db::Kind::Table,
+                        readable: false,
+                    },
+                ],
+            ),
+        ),
+    );
+    a.workspace.expand("ch-dev");
+    a.rebuild_workspace();
+
+    let screen = render(&mut a, 100, 20);
+    assert!(screen.contains("audit  no access"), "{screen}");
+    assert!(screen.contains("efx_mappings  no access"), "{screen}");
+    let orders = screen.lines().find(|l| l.contains(" orders")).unwrap_or("");
+    assert!(!orders.contains("no access"), "{orders}");
 }

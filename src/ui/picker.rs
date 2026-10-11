@@ -67,11 +67,12 @@ impl Candidate {
         }
     }
 
-    /// The same tag the tree draws, at the end of the label — so `view`
-    /// narrows to views, and a hit says what it is before you open it.
+    /// The same tags the tree draws, at the end of the label — so `view`
+    /// narrows to views, and a hit says what it is, and whether you can
+    /// read it, before you open it.
     #[must_use]
-    pub fn with_kind(mut self, kind: crate::db::Kind) -> Self {
-        if let Some(tag) = kind.tag() {
+    pub fn with_tags(mut self, r: &crate::db::Relation) -> Self {
+        for tag in r.tags() {
             self.label = format!("{}  {tag}", self.label);
         }
         self
@@ -188,11 +189,19 @@ mod tests {
     /// The tree's tag, in the matched label, so `view` narrows to views.
     #[test]
     fn a_view_says_so_and_a_table_does_not() {
-        let view = Candidate::table("pg-dev", "adit_dev", "public", "recent_orders")
-            .with_kind(crate::db::Kind::View);
-        assert_eq!(view.label, "pg-dev  adit_dev.public.recent_orders  view");
+        let view = Candidate::table("pg-dev", "adit_dev", "public", "recent_orders").with_tags(
+            &crate::db::Relation {
+                name: "recent_orders".into(),
+                kind: crate::db::Kind::View,
+                readable: false,
+            },
+        );
+        assert_eq!(
+            view.label,
+            "pg-dev  adit_dev.public.recent_orders  view  no access"
+        );
         let table = Candidate::table("pg-dev", "adit_dev", "public", "orders")
-            .with_kind(crate::db::Kind::Table);
+            .with_tags(&crate::db::Relation::table("orders"));
         assert_eq!(table.label, "pg-dev  adit_dev.public.orders");
     }
 

@@ -287,7 +287,9 @@ async fn schemas_of(db: &Db) -> Result<Option<Vec<String>>> {
     if db.connected_database().is_none() {
         return Ok(None);
     }
-    Ok(Some(db.schemas().await?))
+    Ok(Some(
+        db.schemas().await?.into_iter().map(|s| s.name).collect(),
+    ))
 }
 
 /// Prefer the named one, else whatever came first.

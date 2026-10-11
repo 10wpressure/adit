@@ -13,9 +13,10 @@
 //! So each engine is checked for a table that must be there, a system
 //! table that must not, and agreement with the lazy path the tree uses.
 
-use super::dev_config;
+use super::{PG_URL, dev_config};
 use adit::conn::Registry;
 use adit::db::Relation;
+use adit::db::{Access, Creds, Db};
 use anyhow::{Result, ensure};
 
 struct Engine {
@@ -69,7 +70,15 @@ pub async fn index_check() -> Result<()> {
         }
     }
 
-    ensure!(failures == 0, "{failures} engine(s) failed");
+    match privileges().await {
+        Ok(note) => println!("  {:<12} PASS ({note})", "privileges"),
+        Err(why) => {
+            println!("  {:<12} FAIL ({why:#})", "privileges");
+            failures += 1;
+        }
+    }
+
+    ensure!(failures == 0, "{failures} check(s) failed");
     println!("\n  index-check: PASS");
     Ok(())
 }
@@ -137,4 +146,60 @@ async fn one(reg: &mut Registry, e: &Engine) -> Result<String> {
         e.qualifier,
         e.excluded
     ))
+}
+
+/// A restricted Postgres role sees a schema it has no `USAGE` on and a
+/// table it has no `SELECT` on listed like any other — Postgres lists
+/// names regardless — so the listing has to say which are closed to it.
+///
+/// The objects are made here, idempotently, by the owner, rather than in
+/// the init fixtures: fixtures only run on a fresh volume, and a check
+/// that needs `mise run reset` first is a check nobody runs.
+async fn privileges() -> Result<String> {
+    const RO: &str = "postgres://adit_ro:adit@127.0.0.1:15432/adit_dev";
+    let owner = Db::postgres(PG_URL, Creds::default(), Access::ReadWrite).await?;
+    for stmt in [
+        "CREATE SCHEMA IF NOT EXISTS adit_closed",
+        "REVOKE ALL ON SCHEMA adit_closed FROM adit_ro",
+        "CREATE TABLE IF NOT EXISTS public.adit_closed_t (id integer)",
+        "REVOKE ALL ON public.adit_closed_t FROM adit_ro",
+    ] {
+        owner.query(stmt).await?;
+    }
+
+    let ro = Db::postgres(RO, Creds::default(), Access::ReadOnly).await?;
+    let schemas = ro.schemas().await?;
+    let usage = |name: &str| schemas.iter().find(|s| s.name == name).map(|s| s.readable);
+    ensure!(
+        usage("adit_closed") == Some(false),
+        "a schema without USAGE is not marked: {:?}",
+        usage("adit_closed")
+    );
+    ensure!(usage("public") == Some(true), "public is marked closed");
+
+    let tables = ro.tables("public").await?;
+    let select = |name: &str| tables.iter().find(|t| t.name == name).map(|t| t.readable);
+    ensure!(
+        select("adit_closed_t") == Some(false),
+        "a table without SELECT is not marked: {:?}",
+        select("adit_closed_t")
+    );
+    // a fixture table, granted in the init script. Not a seeded one: the
+    // seed drops and recreates its tables, which takes their grants with
+    // them, and the listing is right to mark those closed
+    ensure!(
+        select("types_mixed") == Some(true),
+        "a granted table is marked closed"
+    );
+
+    // the control: the same table, read by its owner, is open. Without it
+    // a listing that marked everything closed would pass.
+    let mine = owner.tables("public").await?;
+    ensure!(
+        mine.iter().any(|t| t.name == "adit_closed_t" && t.readable),
+        "the owner's own table is marked closed"
+    );
+    ro.close().await;
+    owner.close().await;
+    Ok("adit_ro: closed schema and table marked, granted ones open, owner sees its own".into())
 }

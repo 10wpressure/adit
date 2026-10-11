@@ -162,6 +162,12 @@ impl Kind {
 pub struct Relation {
     pub name: String,
     pub kind: Kind,
+    /// Whether this role may `SELECT` from it, as far as the engine can say
+    /// cheaply. Postgres lists names regardless of privilege, so a table
+    /// you cannot read looked like any other until the query failed.
+    /// Engines that cannot answer in the same query say `true`: this is a
+    /// hint drawn in the tree, never a guard, so it errs towards offering.
+    pub readable: bool,
 }
 
 impl Relation {
@@ -169,8 +175,58 @@ impl Relation {
         Self {
             name: name.into(),
             kind: Kind::Table,
+            readable: true,
         }
     }
+
+    /// The tags drawn after the name, in the tree and the picker alike.
+    pub fn tags(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.kind.tag().into_iter().collect();
+        if !self.readable {
+            out.push(NO_ACCESS.into());
+        }
+        out
+    }
+}
+
+/// What an unreadable relation or schema is tagged with.
+pub const NO_ACCESS: &str = "no access";
+
+/// A Postgres schema, and whether this role holds `USAGE` on it. Without
+/// it nothing inside can be read, whatever the tables' own grants say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Schema {
+    pub name: String,
+    pub readable: bool,
+}
+
+impl From<&str> for Schema {
+    fn from(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            readable: true,
+        }
+    }
+}
+
+/// A privilege cell, as the listing queries spell it. Anything but an
+/// explicit `false` reads as allowed, for the reason `Relation::readable`
+/// gives.
+fn allowed(cell: Option<&String>) -> bool {
+    cell.is_none_or(|c| c != "false")
+}
+
+/// Rows of `(name, usage)` from a schema listing.
+pub(crate) fn schemas(r: QueryResult) -> Vec<Schema> {
+    r.rows
+        .into_iter()
+        .filter_map(|row| {
+            Some(Schema {
+                name: row.first()?.clone(),
+                readable: allowed(row.get(1)),
+            })
+        })
+        .collect()
 }
 
 /// A bare name is a plain table, the claim that promises least.
@@ -180,7 +236,7 @@ impl From<&str> for Relation {
     }
 }
 
-/// Rows of `(name, kind[, parts])` from a listing query.
+/// Rows of `(name, kind[, parts[, readable]])` from a listing query.
 pub(crate) fn relations(r: QueryResult) -> Vec<Relation> {
     r.rows
         .into_iter()
@@ -191,7 +247,11 @@ pub(crate) fn relations(r: QueryResult) -> Vec<Relation> {
 fn relation(cells: &[String]) -> Option<Relation> {
     let name = cells.first()?.clone();
     let kind = Kind::parse(cells.get(1)?, cells.get(2).map(String::as_str));
-    Some(Relation { name, kind })
+    Some(Relation {
+        name,
+        kind,
+        readable: allowed(cells.get(3)),
+    })
 }
 
 /// Rows of `(qualifier, name, kind[, parts])`, for the index queries, and
@@ -410,7 +470,7 @@ impl Db {
     }
 
     /// The schemas of the connected database, where the engine has them.
-    pub async fn schemas(&self) -> Result<Vec<String>> {
+    pub async fn schemas(&self) -> Result<Vec<Schema>> {
         match self {
             Db::Postgres(p) => p.schemas().await,
             Db::ClickHouse(_) | Db::MySql(_) | Db::Sqlite(_) => Ok(Vec::new()),
@@ -549,6 +609,28 @@ mod tests {
         );
     }
 
+    /// Only an explicit `false` closes a row: a hint drawn in the tree
+    /// errs towards offering, and engines that cannot say send nothing.
+    #[test]
+    fn a_privilege_is_closed_only_when_the_server_says_false() {
+        let got = relations(rows(&[
+            &["mine", "table", "0", "true"],
+            &["theirs", "table", "0", "false"],
+            &["unknown", "view"],
+        ]));
+        let open: Vec<(&str, bool)> = got.iter().map(|r| (r.name.as_str(), r.readable)).collect();
+        assert_eq!(open, [("mine", true), ("theirs", false), ("unknown", true)]);
+        assert_eq!(got[1].tags(), ["no access"]);
+
+        let s = schemas(rows(&[&["public", "true"], &["audit", "false"], &["old"]]));
+        assert_eq!(
+            s.iter()
+                .map(|s| (s.name.as_str(), s.readable))
+                .collect::<Vec<_>>(),
+            [("public", true), ("audit", false), ("old", true)]
+        );
+    }
+
     #[test]
     fn a_plain_table_has_no_tag_and_the_rest_are_short() {
         assert_eq!(Kind::Table.tag(), None);
@@ -582,7 +664,8 @@ mod tests {
                     "public".to_string(),
                     Relation {
                         name: "recent".into(),
-                        kind: Kind::View
+                        kind: Kind::View,
+                        readable: true,
                     }
                 ),
             ]

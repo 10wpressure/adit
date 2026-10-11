@@ -103,7 +103,7 @@ enum Work {
     /// because `public` names a schema in every Postgres database.
     Tables(String, String, Vec<crate::db::Relation>),
     /// a database's schemas, where the engine has them
-    Schemas(String, Vec<String>),
+    Schemas(String, Vec<crate::db::Schema>),
     /// columns of one table, fetched because completion asked
     Columns(String, String, Vec<String>),
     /// every table on one connection, fetched because the picker asked.
@@ -997,7 +997,7 @@ fn candidates_of(
     tables
         .iter()
         .map(|(database, qualifier, r)| {
-            picker::Candidate::table(profile, database, qualifier, &r.name).with_kind(r.kind)
+            picker::Candidate::table(profile, database, qualifier, &r.name).with_tags(r)
         })
         .collect()
 }

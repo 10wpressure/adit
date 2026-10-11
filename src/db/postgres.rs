@@ -4,7 +4,7 @@
 //! values are converted to text here rather than parsed out of a stream.
 
 use super::access::{Access, PG_BEGIN_READ_ONLY};
-use super::{QueryResult, ROW_CAP, Relation};
+use super::{QueryResult, ROW_CAP, Relation, Schema};
 use anyhow::{Context, Result};
 use sqlx::{
     AssertSqlSafe, Column, Connection, PgConnection, Row, TypeInfo, postgres::PgConnectOptions,
@@ -85,11 +85,12 @@ impl PgDb {
         Ok(r.rows.into_iter().filter_map(|mut c| c.pop()).collect())
     }
 
-    /// Schemas of the connected database.
-    pub async fn schemas(&self) -> Result<Vec<String>> {
+    /// Schemas of the connected database, and whether this role may use
+    /// each one. Asked in the same query, so knowing costs no round trip.
+    pub async fn schemas(&self) -> Result<Vec<Schema>> {
         let r = self
             .query_cancellable(
-                "SELECT nspname FROM pg_namespace \
+                "SELECT nspname, has_schema_privilege(oid, 'USAGE')::text FROM pg_namespace \
                  WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema' \
                  ORDER BY nspname",
                 "",
@@ -97,7 +98,7 @@ impl PgDb {
                 super::QUERY_TIMEOUT,
             )
             .await?;
-        Ok(r.rows.into_iter().filter_map(|mut c| c.pop()).collect())
+        Ok(super::schemas(r))
     }
 
     pub fn access(&self) -> Access {
@@ -359,13 +360,17 @@ impl PgDb {
     }
 }
 
-/// `(name, kind, parts)` for one relation, in the spelling
+/// `(name, kind, parts, readable)` for one relation, in the spelling
 /// `db::Kind::parse` reads. `parts` counts direct partitions and means
-/// nothing for anything but a partitioned table.
+/// nothing for anything but a partitioned table. `readable` is
+/// `has_any_column_privilege` rather than `has_table_privilege`: a role
+/// granted `SELECT` on some columns can still read those, and marking the
+/// table as closed to it would be wrong.
 const RELATION: &str = "c.relname, \
      CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'mview' \
        WHEN 'f' THEN 'foreign' WHEN 'p' THEN 'partitioned' ELSE 'table' END, \
-     (SELECT count(*) FROM pg_inherits i WHERE i.inhparent = c.oid)::text";
+     (SELECT count(*) FROM pg_inherits i WHERE i.inhparent = c.oid)::text, \
+     has_any_column_privilege(c.oid, 'SELECT')::text";
 
 /// Tables, views, materialized views and foreign tables — not indexes,
 /// sequences or toast — and not partitions, which their parent counts.
