@@ -406,3 +406,33 @@ fn an_error_keeps_its_cause() {
         "listing tables: permission denied for schema audit"
     );
 }
+
+/// The listings had the same `{e}`: a table list that failed said only
+/// which step it was on. Through the real spawn path, as above.
+#[tokio::test]
+async fn a_failed_table_list_says_why() {
+    let dir = std::env::temp_dir().join(format!("adit-failed-list-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("empty.db");
+    std::fs::File::create(&path).expect("create");
+    let db = Arc::new(
+        Db::sqlite(&path.to_string_lossy(), Access::ReadWrite)
+            .await
+            .expect("open"),
+    );
+    let (tx, mut rx) = mpsc::channel::<Msg>(8);
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let origin = a.origin(&a.active.clone());
+
+    spawn_tables(&db, &tx, "nowhere".into(), "nowhere".into(), origin);
+    let reply = rx.recv().await.expect("a reply");
+    apply_t(&mut a, reply);
+
+    assert!(
+        a.status.contains("no such table"),
+        "the reason was dropped: {:?}",
+        a.status
+    );
+    db.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

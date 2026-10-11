@@ -1864,9 +1864,13 @@ fn spawn_query(
         if cancel.is_cancelled()
             && let Err(e) = db.kill(&id).await
         {
-            out = Err(format!(
-                "cancelled, but the server may still be running it: {e}"
-            ));
+            let unconfirmed = format!("the server may still be running it: {}", reason(&e));
+            // a statement that failed on its own keeps its reason: the
+            // kill is precautionary there, and its failure is the footnote
+            out = Err(match out {
+                Err(why) => format!("{why}\n{unconfirmed}"),
+                Ok(_) => format!("cancelled, but {unconfirmed}"),
+            });
         }
         let _ = tx.send(Msg::Work(origin, Work::Query(Box::new(out)))).await;
     });
