@@ -106,17 +106,18 @@ fn with_a_table(a: &mut App) {
 }
 
 fn select_table(a: &mut App) {
-    let at = a
-        .workspace
-        .rows()
-        .iter()
-        .position(|r| match r.kind {
-            crate::ui::workspace::RowKind::Node(i) => {
-                matches!(a.catalogs[&r.profile].nodes[i], catalog::Node::Table { .. })
-            }
-            crate::ui::workspace::RowKind::Connection => false,
-        })
-        .expect("a table row");
+    let at =
+        a.workspace
+            .rows()
+            .iter()
+            .position(|r| match r.kind {
+                crate::ui::workspace::RowKind::Node(i) => {
+                    matches!(a.catalogs[&r.profile].nodes[i], catalog::Node::Table { .. })
+                }
+                crate::ui::workspace::RowKind::Connection
+                | crate::ui::workspace::RowKind::Group(_) => false,
+            })
+            .expect("a table row");
     a.workspace.state.select(Some(at));
 }
 
@@ -290,18 +291,19 @@ async fn expanding_a_node_never_moves_focus() {
     press_keys(&mut a, &[KeyEvent::from(KeyCode::Enter)]);
     assert_eq!(a.focus, Focus::Catalog, "a connection row moved focus");
 
-    let db_row = a
-        .workspace
-        .rows()
-        .iter()
-        .position(|r| match r.kind {
-            crate::ui::workspace::RowKind::Node(i) => matches!(
-                a.catalogs[&r.profile].nodes[i],
-                catalog::Node::Database { .. }
-            ),
-            crate::ui::workspace::RowKind::Connection => false,
-        })
-        .expect("a database row");
+    let db_row =
+        a.workspace
+            .rows()
+            .iter()
+            .position(|r| match r.kind {
+                crate::ui::workspace::RowKind::Node(i) => matches!(
+                    a.catalogs[&r.profile].nodes[i],
+                    catalog::Node::Database { .. }
+                ),
+                crate::ui::workspace::RowKind::Connection
+                | crate::ui::workspace::RowKind::Group(_) => false,
+            })
+            .expect("a database row");
     a.workspace.state.select(Some(db_row));
     press_keys(&mut a, &[KeyEvent::from(KeyCode::Enter)]);
     assert_eq!(a.focus, Focus::Catalog, "a database row moved focus");

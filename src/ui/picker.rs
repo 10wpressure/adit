@@ -67,6 +67,16 @@ impl Candidate {
         }
     }
 
+    /// `prod/pg-orders  public.orders`: the group is matched like the
+    /// connection is, so typing `prod` narrows to everything in it.
+    #[must_use]
+    pub fn in_group(mut self, group: Option<&str>) -> Self {
+        if let Some(g) = group {
+            self.label = format!("{g}/{}", self.label);
+        }
+        self
+    }
+
     /// The same tags the tree draws, at the end of the label — so `view`
     /// narrows to views, and a hit says what it is, and whether you can
     /// read it, before you open it.

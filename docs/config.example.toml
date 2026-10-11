@@ -78,6 +78,22 @@ password_command = "printf adit"
 # read_only = true
 # production = true
 
+# Groups put connections under a heading in the tree — demo, dev, prod —
+# and a group may say what every member is at least. A member can be
+# stricter than its group, never looser: a profile copied from a dev one and
+# dropped into prod is read-only because it is in prod, whatever its own
+# read_only says (adit warns about the mismatch and ignores it). A group
+# needs no table to exist; `group = "dev"` on a profile is enough.
+#
+# [groups.prod]
+# read_only = true
+# production = true
+#
+# [profiles.ch-prod]
+# group = "prod"
+#
+# `adit -g` to open only one group is planned, not built yet.
+
 # A real MySQL behind a tunnel. Two things these servers usually need:
 #
 #   ssl-mode=REQUIRED   encrypt, do not verify. require_secure_transport=ON
@@ -226,6 +242,12 @@ password_command = "printf adit"
 # Opening a table moves you to the query pane. On by default: ⏎ on a table
 # writes a SELECT and runs it, and the next thing you want is almost always
 # to edit that query. Turn it off if you browse schemas more than you edit.
+#
+# [tree]
+# group_order = ["demo", "dev", "prod"]
+#
+# The order group headings are drawn in. Groups not named here follow,
+# alphabetically, and connections in no group come last.
 
 
 # ---------------------------------------------------------------------------

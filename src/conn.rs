@@ -5,7 +5,7 @@
 //! time. So connections are kept — but not forever, because a laptop that
 //! sleeps with several pools open wakes with several dead ones.
 
-use crate::config::{Backend, Config, DefaultAccess, Profile};
+use crate::config::{Backend, Config, DefaultAccess, Group, Profile, group_of};
 use crate::db::{Access, Creds, Db};
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, HashMap};
@@ -47,6 +47,20 @@ pub struct ProfileRow {
     /// `Profile::fingerprint`, so the catalog cache can tell whether what
     /// it saved belongs to what this profile points at now
     pub target: String,
+    /// the group it is drawn under, if any
+    pub group: Option<GroupRow>,
+}
+
+/// A profile's group, as the tree draws it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRow {
+    pub name: String,
+    /// its place in `[tree] group_order`, or after every named one
+    pub rank: usize,
+    pub production: bool,
+    /// a read-only group: no session choice and no flag makes its members
+    /// writable
+    pub read_only: bool,
 }
 
 struct Entry {
@@ -56,6 +70,8 @@ struct Entry {
 
 pub struct Registry {
     profiles: BTreeMap<String, Profile>,
+    groups: BTreeMap<String, Group>,
+    group_order: Vec<String>,
     open: HashMap<String, Entry>,
     /// what the config says when a profile does not
     default_access: DefaultAccess,
@@ -97,6 +113,8 @@ impl Registry {
         Self {
             default_access: config.default_access,
             profiles: config.profiles,
+            groups: config.groups,
+            group_order: config.tree.group_order,
             open: HashMap::new(),
             session_access: None,
             locked_read_only: false,
@@ -134,6 +152,8 @@ impl Registry {
         );
         Self {
             profiles: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            group_order: Vec::new(),
             open,
             default_access: DefaultAccess::default(),
             session_access: None,
@@ -174,6 +194,17 @@ impl Registry {
         self.profiles
             .get(name)
             .is_some_and(|p| p.is_production(name))
+            || group_of(&self.profiles, &self.groups, name)
+                .is_some_and(|(_, g)| g.production == Some(true))
+    }
+
+    /// The group that holds `name` read-only, if one does. Nothing a session
+    /// can do loosens it: not `^R`, not `--allow-writes`.
+    pub fn read_only_group(&self, name: &str) -> Option<String> {
+        let (profile, _) = split_conn(name);
+        group_of(&self.profiles, &self.groups, profile)
+            .filter(|(_, g)| g.read_only == Some(true))
+            .map(|(n, _)| n.to_owned())
     }
 
     /// Access for a profile about to be opened, strictest-wins where it
@@ -182,7 +213,7 @@ impl Registry {
     /// profile marked `production` writable behind the user's back — that
     /// still takes a deliberate `^R` on the connection itself.
     pub fn access_for(&self, name: &str) -> Access {
-        if self.locked_read_only {
+        if self.locked_read_only || self.read_only_group(name).is_some() {
             return Access::ReadOnly;
         }
         let configured = self
@@ -226,13 +257,18 @@ impl Registry {
             .filter(|name| {
                 // a secondary database's connection belongs to its profile
                 let (profile, _) = split_conn(name);
+                // its group's settings are part of what it was opened with
                 self.profiles.get(profile) != config.profiles.get(profile)
+                    || group_of(&self.profiles, &self.groups, profile).map(|(_, g)| g)
+                        != group_of(&config.profiles, &config.groups, profile).map(|(_, g)| g)
             })
             .cloned()
             .collect();
 
         self.default_access = config.default_access;
         self.profiles = config.profiles;
+        self.groups = config.groups;
+        self.group_order = config.tree.group_order;
         for name in &stale {
             self.close(name).await;
         }
@@ -249,6 +285,18 @@ impl Registry {
                     .get(&name)
                     .map(Profile::fingerprint)
                     .unwrap_or_default(),
+                group: group_of(&self.profiles, &self.groups, &name).map(|(g, settings)| {
+                    GroupRow {
+                        name: g.to_owned(),
+                        rank: self
+                            .group_order
+                            .iter()
+                            .position(|o| o == g)
+                            .unwrap_or(self.group_order.len()),
+                        production: settings.production == Some(true),
+                        read_only: settings.read_only == Some(true),
+                    }
+                }),
                 name,
             })
             .collect()
@@ -410,6 +458,80 @@ async fn open(name: &str, profile: &Profile, access: Access) -> Result<Db> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// prod is read-only and production; dev only groups; one profile in
+    /// prod asks to be writable and is not let.
+    fn grouped() -> Registry {
+        let cfg: Config = toml::from_str(
+            r#"
+            default_access = "read-write"
+            [tree]
+            group_order = ["prod", "dev"]
+            [groups.prod]
+            read_only = true
+            production = true
+            [profiles.orders-live]
+            backend = "postgres"
+            group = "prod"
+            read_only = false
+            [profiles.orders-dev]
+            backend = "postgres"
+            group = "dev"
+            [profiles.scratch]
+            backend = "postgres"
+            "#,
+        )
+        .expect("parse");
+        Registry::new(cfg)
+    }
+
+    /// A read-only group is the stronger statement: not the profile's own
+    /// `read_only = false`, not a session `^R`, not anything else loosens it.
+    #[test]
+    fn a_read_only_group_cannot_be_loosened() {
+        let mut r = grouped();
+        assert_eq!(r.access_for("orders-live"), Access::ReadOnly);
+        r.session_access = Some(Access::ReadWrite);
+        assert_eq!(r.access_for("orders-live"), Access::ReadOnly);
+        assert_eq!(
+            r.access_for("orders-live/other_db"),
+            Access::ReadOnly,
+            "a second database too"
+        );
+        assert_eq!(r.read_only_group("orders-live").as_deref(), Some("prod"));
+        // the control: a group with no settings promises nothing
+        assert_eq!(r.access_for("orders-dev"), Access::ReadWrite);
+        assert_eq!(r.read_only_group("orders-dev"), None);
+    }
+
+    #[test]
+    fn a_production_group_marks_its_members() {
+        let r = grouped();
+        assert!(r.is_production("orders-live"));
+        assert!(!r.is_production("orders-dev"));
+    }
+
+    #[test]
+    fn rows_carry_their_group_and_its_place_in_the_order() {
+        let rows = grouped().rows();
+        let g = |n: &str| {
+            rows.iter()
+                .find(|r| r.name == n)
+                .and_then(|r| r.group.clone())
+        };
+        let live = g("orders-live").expect("in prod");
+        assert_eq!(
+            (
+                live.name.as_str(),
+                live.rank,
+                live.read_only,
+                live.production
+            ),
+            ("prod", 0, true, true)
+        );
+        assert_eq!(g("orders-dev").map(|g| g.rank), Some(1));
+        assert_eq!(g("scratch"), None);
+    }
 
     /// `--read-only` is a floor, not a preference: nothing in the session
     /// may lift it. The three things that otherwise decide access are a

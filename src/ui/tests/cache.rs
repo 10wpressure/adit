@@ -35,17 +35,18 @@ fn with_cache(name: &str) -> App {
 }
 
 fn select(a: &mut App, database: &str) {
-    let at = a
-        .workspace
-        .rows()
-        .iter()
-        .position(|r| match r.kind {
-            crate::ui::workspace::RowKind::Node(i) => {
-                a.catalogs[&r.profile].nodes[i].key() == [database.to_string()]
-            }
-            crate::ui::workspace::RowKind::Connection => false,
-        })
-        .expect("the database row");
+    let at =
+        a.workspace
+            .rows()
+            .iter()
+            .position(|r| match r.kind {
+                crate::ui::workspace::RowKind::Node(i) => {
+                    a.catalogs[&r.profile].nodes[i].key() == [database.to_string()]
+                }
+                crate::ui::workspace::RowKind::Connection
+                | crate::ui::workspace::RowKind::Group(_) => false,
+            })
+            .expect("the database row");
     a.workspace.state.select(Some(at));
 }
 

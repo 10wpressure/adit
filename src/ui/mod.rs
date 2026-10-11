@@ -617,6 +617,16 @@ impl App {
             .sum()
     }
 
+    /// The group a connection's profile is drawn under, if any.
+    fn group_of(&self, connection: &str) -> Option<String> {
+        let (profile, _) = crate::conn::split_conn(connection);
+        self.profiles
+            .iter()
+            .find(|p| p.name == profile)
+            .and_then(|p| p.group.as_ref())
+            .map(|g| g.name.clone())
+    }
+
     /// Open the picker over every table on every open connection, asking
     /// the ones that have not been indexed yet.
     fn open_picker(&mut self, tx: &mpsc::Sender<Msg>) {
@@ -624,7 +634,10 @@ impl App {
         let mut ask = Vec::new();
         for name in self.dbs.keys().cloned().collect::<Vec<_>>() {
             match self.index.get(&name) {
-                Some(tables) => candidates.extend(candidates_of(&name, tables)),
+                Some(tables) => {
+                    let group = self.group_of(&name);
+                    candidates.extend(candidates_of(&name, group.as_deref(), tables));
+                }
                 // a previous failure is retried rather than remembered:
                 // the usual cause is a timeout, and the usual fix is to
                 // ask again
@@ -950,7 +963,8 @@ fn index_arrived(app: &mut App, origin: &Origin, reply: Result<Index, String>) {
         }
     };
     app.failed_index.remove(&origin.profile);
-    let fresh = candidates_of(&origin.profile, &tables);
+    let group = app.group_of(&origin.profile);
+    let fresh = candidates_of(&origin.profile, group.as_deref(), &tables);
     app.index.insert(origin.profile.clone(), tables);
     let pending = app.indexes_pending();
     if let Some(p) = app.picker.as_mut() {
@@ -999,13 +1013,16 @@ fn preview_due(app: &mut App, generation: u64, what: &Preview, tx: &mpsc::Sender
 /// profile would swap to a different buffer for the same table.
 fn candidates_of(
     connection: &str,
+    group: Option<&str>,
     tables: &[(String, String, crate::db::Relation)],
 ) -> Vec<picker::Candidate> {
     let (profile, _) = crate::conn::split_conn(connection);
     tables
         .iter()
         .map(|(database, qualifier, r)| {
-            picker::Candidate::table(profile, database, qualifier, &r.name).with_tags(r)
+            picker::Candidate::table(profile, database, qualifier, &r.name)
+                .with_tags(r)
+                .in_group(group)
         })
         .collect()
 }
@@ -1975,6 +1992,23 @@ fn request_access(
     app.confirm = None;
     if app.read_only_lock && access == Access::ReadWrite {
         app.status = "this run was started with --read-only".into();
+        return;
+    }
+    // a read-only group is the stronger statement; reopening would only
+    // come back read-only again, without saying why
+    let profile = app.active_profile().to_owned();
+    if access == Access::ReadWrite
+        && let Some(g) = app
+            .profiles
+            .iter()
+            .find(|r| r.name == profile)
+            .and_then(|r| r.group.as_ref())
+            .filter(|g| g.read_only)
+    {
+        app.status = format!(
+            "{profile} is in read-only group {} — change the group to write",
+            g.name
+        );
         return;
     }
     if access == app.access {

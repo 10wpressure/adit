@@ -68,6 +68,25 @@ a `_env` naming a variable. The password has no literal spelling on
 purpose. Commands run at connect time, not at load, so nothing prompts for
 a GPG key until you actually open that profile.
 
+**Groups** put connections under headings in the tree:
+
+```toml
+[groups.prod]
+read_only = true        # every member, whatever it says itself
+production = true
+
+[profiles.orders-live]
+group = "prod"
+```
+
+A group can only make its members stricter. `read_only = false` on a
+member of a read-only group is warned about and ignored, and neither `␣r`
+nor `adit query --allow-writes` gets past it. The point is the profile
+added in a hurry, copied from a dev one: putting it in prod is enough. The
+heading shows `ro` and `prod` even folded shut, `⏎` folds it, and the
+group's name is part of what `/` and the picker match, so typing `prod`
+finds everything in it. `[tree] group_order` sets the order.
+
 [`docs/config.example.toml`](docs/config.example.toml) is the full
 reference: production marking, per-profile access, DSN formats, keyboard
 layouts.

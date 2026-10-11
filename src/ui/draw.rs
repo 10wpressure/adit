@@ -357,7 +357,45 @@ fn catalog_title(app: &App) -> String {
 }
 
 /// One connection, with everything about its state on the row.
-fn connection_row(app: &App, profile: &str, theme: Palette, active: &str) -> ListItem<'static> {
+/// A `[groups]` heading: open or shut, how many connections are in it,
+/// and what every one of them is at least — `prod` and `ro` on the group
+/// itself, so they show while it is folded shut.
+fn group_row(app: &App, name: &str, row: &workspace::Row, theme: Palette) -> ListItem<'static> {
+    let members: Vec<&crate::conn::ProfileRow> = app
+        .profiles
+        .iter()
+        .filter(|p| p.group.as_ref().is_some_and(|g| g.name == name))
+        .collect();
+    let arrow = if app.workspace.is_group_collapsed(name) {
+        "▸"
+    } else {
+        "▾"
+    };
+    let mut spans = highlight(
+        &format!("{arrow} {}", display(name)),
+        &row.matched,
+        2,
+        theme,
+    );
+    spans.push(Span::styled(format!("  {}", members.len()), theme.hint()));
+    let group = members.first().and_then(|p| p.group.as_ref());
+    if group.is_some_and(|g| g.read_only) {
+        spans.push(Span::styled("  ro", theme.access(Access::ReadOnly)));
+    }
+    if group.is_some_and(|g| g.production) {
+        spans.push(Span::styled("  prod", theme.production_mark()));
+    }
+    ListItem::new(Line::from(spans))
+}
+
+/// `grouped`: drawn under a group heading, so set in by two columns.
+fn connection_row(
+    app: &App,
+    profile: &str,
+    theme: Palette,
+    active: &str,
+    grouped: bool,
+) -> ListItem<'static> {
     let open = app.dbs.contains_key(profile);
     let live = app.workspace.live(profile, open);
     let production = app
@@ -422,6 +460,9 @@ fn connection_row(app: &App, profile: &str, theme: Palette, active: &str) -> Lis
     if production {
         spans.push(Span::styled("  prod", theme.production_mark()));
     }
+    if grouped {
+        spans.insert(0, Span::raw("  "));
+    }
     ListItem::new(Line::from(spans))
 }
 
@@ -436,8 +477,15 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
     let mut items: Vec<ListItem> = Vec::new();
     for row in app.workspace.rows() {
         match row.kind {
+            workspace::RowKind::Group(ref name) => items.push(group_row(app, name, row, theme)),
             workspace::RowKind::Connection => {
-                items.push(connection_row(app, &row.profile, theme, &active));
+                items.push(connection_row(
+                    app,
+                    &row.profile,
+                    theme,
+                    &active,
+                    row.group.is_some(),
+                ));
             }
             workspace::RowKind::Node(i) => {
                 let Some(node) = app.catalogs.get(&row.profile).and_then(|c| c.nodes.get(i)) else {
@@ -505,7 +553,11 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
                 // children drawn from the disk cache, not yet listed afresh
                 let cached =
                     node.is_expanded() && app.catalogs[&row.profile].stale.contains(&node.key());
-                items.push(ListItem::new(Line::from(marked(spans, row, cached, theme))));
+                let mut spans = marked(spans, row, cached, theme);
+                if row.group.is_some() {
+                    spans.insert(0, Span::raw("  "));
+                }
+                items.push(ListItem::new(Line::from(spans)));
             }
         }
     }

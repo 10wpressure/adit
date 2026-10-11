@@ -96,6 +96,26 @@ pub struct Profile {
     /// unmarked is the one somebody added in a hurry.
     #[serde(default)]
     pub production: Option<bool>,
+    /// The `[groups.<name>]` this profile sits under in the tree. A group
+    /// needs no table of its own to exist; one with a table may make its
+    /// members read-only or production, and a member can only be stricter
+    /// than its group, never looser.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+/// `[groups.<name>]`: what every member of a group is, at least.
+///
+/// Only the two settings where "at least" means something. Each can make
+/// a member stricter and neither can make one looser: a production
+/// profile added in a hurry, copied from a dev one and dropped into the
+/// prod group, is protected by being there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Group {
+    #[serde(default)]
+    pub read_only: Option<bool>,
+    #[serde(default)]
+    pub production: Option<bool>,
 }
 
 /// One keyboard layout, as the characters it produces and the keys those
@@ -160,6 +180,11 @@ pub struct Tree {
     /// line of config.
     #[serde(default = "default_focus_query")]
     pub focus_query: bool,
+
+    /// The order groups are drawn in. Groups not named here follow,
+    /// alphabetically; profiles in no group come last.
+    #[serde(default)]
+    pub group_order: Vec<String>,
 }
 
 impl Default for Tree {
@@ -167,6 +192,7 @@ impl Default for Tree {
         Self {
             fold_others: false,
             focus_query: default_focus_query(),
+            group_order: Vec::new(),
         }
     }
 }
@@ -205,6 +231,8 @@ pub struct Config {
     pub default_access: DefaultAccess,
     #[serde(default)]
     pub profiles: BTreeMap<String, Profile>,
+    #[serde(default)]
+    pub groups: BTreeMap<String, Group>,
     #[serde(default)]
     pub keys: Keys,
     #[serde(default)]
@@ -317,12 +345,56 @@ impl Config {
     }
 
     /// Whether `name` should open read-only, config only — a session choice
-    /// made with `^R` is layered on top of this by the registry.
+    /// made with `^R` is layered on top of this by the registry. A
+    /// read-only group wins over its member.
     pub fn read_only(&self, name: &str) -> bool {
-        self.profiles
-            .get(name)
-            .and_then(|p| p.read_only)
-            .unwrap_or_else(|| self.default_access.is_read_only())
+        group_read_only(&self.profiles, &self.groups, name)
+            || self
+                .profiles
+                .get(name)
+                .and_then(|p| p.read_only)
+                .unwrap_or_else(|| self.default_access.is_read_only())
+    }
+
+    /// What is in the file but will not do what it says, worth one line
+    /// each on the status bar rather than a refusal to start: a member that
+    /// asks for less than its group allows, and an order naming a group
+    /// that does not exist.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (name, p) in &self.profiles {
+            let Some(g) = p
+                .group
+                .as_ref()
+                .and_then(|g| self.groups.get(g).map(|t| (g, t)))
+            else {
+                continue;
+            };
+            if g.1.read_only == Some(true) && p.read_only == Some(false) {
+                out.push(format!(
+                    "{name} says read_only = false, but group {} is read-only; it stays read-only",
+                    g.0
+                ));
+            }
+            if g.1.production == Some(true) && p.production == Some(false) {
+                out.push(format!(
+                    "{name} says production = false, but group {} is production; it stays marked",
+                    g.0
+                ));
+            }
+        }
+        let used: std::collections::BTreeSet<&str> = self
+            .profiles
+            .values()
+            .filter_map(|p| p.group.as_deref())
+            .chain(self.groups.keys().map(String::as_str))
+            .collect();
+        for g in &self.tree.group_order {
+            if !used.contains(g.as_str()) {
+                out.push(format!("group_order names {g}, which no profile is in"));
+            }
+        }
+        out
     }
 
     pub fn names(&self) -> Vec<&str> {
@@ -422,6 +494,7 @@ impl Default for Profile {
             database: String::new(),
             read_only: None,
             production: None,
+            group: None,
         }
     }
 }
@@ -547,6 +620,26 @@ fn warn_if_world_readable(path: &Path) {
 #[cfg(not(unix))]
 fn warn_if_world_readable(_: &Path) {}
 
+/// Whether `name`'s group makes it read-only. Shared by the config and the
+/// registry, so the two cannot disagree about it.
+pub fn group_read_only(
+    profiles: &BTreeMap<String, Profile>,
+    groups: &BTreeMap<String, Group>,
+    name: &str,
+) -> bool {
+    group_of(profiles, groups, name).is_some_and(|(_, g)| g.read_only == Some(true))
+}
+
+/// `name`'s group, and its settings — a group named by a profile but with
+/// no table of its own has the default ones, which promise nothing.
+pub fn group_of<'a>(
+    profiles: &'a BTreeMap<String, Profile>,
+    groups: &'a BTreeMap<String, Group>,
+    name: &str,
+) -> Option<(&'a str, Group)> {
+    let g = profiles.get(name)?.group.as_deref()?;
+    Some((g, groups.get(g).cloned().unwrap_or_default()))
+}
 /// `scheme://user:secret@host` as `scheme://user@host`; anything else as
 /// given. The user stays, since two profiles on one host as different
 /// users are different catalogs.
@@ -797,6 +890,44 @@ password_env = "ADIT_TEST_PW"
             "these ship in the crate and point at a tracker nobody else \
              can read: {found:?}"
         );
+    }
+
+    /// What the file asks for and will not get is said, once, rather than
+    /// applied: a member looser than its group, an order naming nothing.
+    #[test]
+    fn a_member_looser_than_its_group_is_warned_about_not_obeyed() {
+        let c: Config = toml::from_str(
+            r#"
+            [tree]
+            group_order = ["prod", "staging"]
+            [groups.prod]
+            read_only = true
+            production = true
+            [profiles.live]
+            backend = "postgres"
+            group = "prod"
+            read_only = false
+            production = false
+            "#,
+        )
+        .expect("parse");
+        assert!(c.read_only("live"), "the group's read-only was overridden");
+        let w = c.warnings();
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert!(w[0].contains("stays read-only"), "{w:?}");
+        assert!(w[1].contains("stays marked"), "{w:?}");
+        assert!(w[2].contains("staging"), "{w:?}");
+    }
+
+    /// Groups are optional to the last detail: a config without them reads
+    /// exactly as before.
+    #[test]
+    fn a_config_without_groups_is_unchanged() {
+        let c = cfg();
+        assert!(c.groups.is_empty());
+        assert_eq!(c.tree.group_order, Vec::<String>::new());
+        assert_eq!(c.warnings(), Vec::<String>::new());
+        assert!(c.profiles.values().all(|p| p.group.is_none()));
     }
 
     /// The cache is thrown away when the target changes, and only then: a

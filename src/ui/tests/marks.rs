@@ -29,18 +29,19 @@ fn tree(a: &mut App) {
 }
 
 fn on(a: &mut App, name: &str) {
-    let at = a
-        .workspace
-        .rows()
-        .iter()
-        .position(|r| match r.kind {
-            crate::ui::workspace::RowKind::Node(i) => a.catalogs[&r.profile].nodes[i]
-                .key()
-                .last()
-                .is_some_and(|n| n == name),
-            crate::ui::workspace::RowKind::Connection => false,
-        })
-        .unwrap_or_else(|| panic!("{name} is not in the tree"));
+    let at =
+        a.workspace
+            .rows()
+            .iter()
+            .position(|r| match r.kind {
+                crate::ui::workspace::RowKind::Node(i) => a.catalogs[&r.profile].nodes[i]
+                    .key()
+                    .last()
+                    .is_some_and(|n| n == name),
+                crate::ui::workspace::RowKind::Connection
+                | crate::ui::workspace::RowKind::Group(_) => false,
+            })
+            .unwrap_or_else(|| panic!("{name} is not in the tree"));
     a.workspace.state.select(Some(at));
 }
 
@@ -54,7 +55,9 @@ fn drawn(a: &App) -> Vec<String> {
             crate::ui::workspace::RowKind::Node(i) => {
                 a.catalogs[&r.profile].nodes[i].key().last().cloned()
             }
-            crate::ui::workspace::RowKind::Connection => None,
+            crate::ui::workspace::RowKind::Connection | crate::ui::workspace::RowKind::Group(_) => {
+                None
+            }
         })
         .collect()
 }

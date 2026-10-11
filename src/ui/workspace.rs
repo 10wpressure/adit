@@ -38,6 +38,8 @@ use std::collections::{HashMap, HashSet};
 /// What a drawn row is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowKind {
+    /// a `[groups]` heading, above the connections in it
+    Group(String),
     /// a configured profile
     Connection,
     /// an index into that profile's `Catalog::nodes`
@@ -53,6 +55,8 @@ pub struct Row {
     /// hidden, and drawn only because `H` is showing hidden rows
     pub hidden: bool,
     pub favourite: bool,
+    /// the group this row is drawn under, so it is indented beneath it
+    pub group: Option<String>,
 }
 
 /// Whether a connection has ever been opened, and whether it still is.
@@ -77,6 +81,9 @@ pub struct Workspace {
     pub show_hidden: bool,
     /// connections whose subtree is showing
     expanded: HashSet<String>,
+    /// groups folded shut. Open is the default, so a new group is never
+    /// a place connections go to disappear.
+    collapsed_groups: HashSet<String>,
     /// connections that were open and are not any more
     idle: HashSet<String>,
     rows: Vec<Row>,
@@ -109,6 +116,17 @@ impl Workspace {
 
     pub fn is_expanded(&self, profile: &str) -> bool {
         self.expanded.contains(profile)
+    }
+
+    pub fn is_group_collapsed(&self, group: &str) -> bool {
+        self.collapsed_groups.contains(group)
+    }
+
+    pub fn toggle_group(&mut self, group: &str) {
+        if !self.collapsed_groups.remove(group) {
+            self.collapsed_groups.insert(group.to_owned());
+        }
+        self.epoch += 1;
     }
 
     pub fn expand(&mut self, profile: &str) {
@@ -157,15 +175,54 @@ impl Workspace {
     ) {
         let mut rows = Vec::new();
         let mut labels = Vec::new();
-        for p in profiles {
+        // groups in `group_order` first, then the rest by name; profiles in
+        // no group after every group
+        let mut ordered: Vec<&ProfileRow> = profiles.iter().collect();
+        ordered.sort_by(|a, b| {
+            let key = |p: &ProfileRow| {
+                p.group
+                    .as_ref()
+                    .map_or((1, 0, String::new()), |g| (0, g.rank, g.name.clone()))
+            };
+            key(a).cmp(&key(b)).then_with(|| a.name.cmp(&b.name))
+        });
+        let mut heading: Option<&str> = None;
+        for p in ordered {
+            let group = p.group.as_ref().map(|g| g.name.clone());
+            if let Some(g) = &p.group
+                && heading != Some(g.name.as_str())
+            {
+                heading = Some(g.name.as_str());
+                rows.push(Row {
+                    profile: String::new(),
+                    kind: RowKind::Group(g.name.clone()),
+                    matched: Vec::new(),
+                    hidden: false,
+                    favourite: false,
+                    group: None,
+                });
+                labels.push(g.name.clone());
+            }
+            if group
+                .as_deref()
+                .is_some_and(|g| self.collapsed_groups.contains(g))
+            {
+                continue;
+            }
             rows.push(Row {
                 profile: p.name.clone(),
                 kind: RowKind::Connection,
                 matched: Vec::new(),
                 hidden: false,
                 favourite: false,
+                group: group.clone(),
             });
-            labels.push(p.name.clone());
+            // `prod/` is part of what a connection is matched by, so typing
+            // the group's name finds everything in it
+            labels.push(match &group {
+                Some(g) => format!("{g}/{}", p.name),
+                None => p.name.clone(),
+            });
             if !self.expanded.contains(&p.name) {
                 continue;
             }
@@ -180,11 +237,24 @@ impl Workspace {
                     matched: Vec::new(),
                     hidden,
                     favourite,
+                    group: group.clone(),
                 });
                 labels.push(label(&cat.nodes[i]));
             }
         }
 
+        self.narrow(&rows, &labels);
+
+        let last = self.rows.len().saturating_sub(1);
+        match self.state.selected() {
+            Some(s) if s > last => self.state.select(Some(last)),
+            None if !self.rows.is_empty() => self.state.select(Some(0)),
+            _ => {}
+        }
+    }
+
+    /// Keep the rows the `/` filter matches, plus what they hang from.
+    fn narrow(&mut self, rows: &[Row], labels: &[String]) {
         // A filter hides rows, and a connection row is how you reach a
         // connection at all — but hiding it when its own children match
         // would orphan them, so a connection survives if it matches or if
@@ -207,6 +277,19 @@ impl Workspace {
                     keep.push((i, Vec::new()));
                 }
             }
+            // and a group heading survives if anything under it does
+            let matched_groups: HashSet<String> = keep
+                .iter()
+                .filter_map(|(i, _)| rows[*i].group.clone())
+                .collect();
+            for (i, r) in rows.iter().enumerate() {
+                if let RowKind::Group(g) = &r.kind
+                    && matched_groups.contains(g)
+                    && !keep.iter().any(|(k, _)| *k == i)
+                {
+                    keep.push((i, Vec::new()));
+                }
+            }
             // back into tree order, so the list does not reshuffle as the
             // tree below each connection is read top to bottom
             keep.sort_by_key(|(i, _)| *i);
@@ -218,14 +301,7 @@ impl Workspace {
                 })
                 .collect();
         } else {
-            self.rows = rows;
-        }
-
-        let last = self.rows.len().saturating_sub(1);
-        match self.state.selected() {
-            Some(s) if s > last => self.state.select(Some(last)),
-            None if !self.rows.is_empty() => self.state.select(Some(0)),
-            _ => {}
+            self.rows = rows.to_vec();
         }
     }
 }
@@ -301,6 +377,7 @@ mod tests {
                 name: (*n).to_string(),
                 production: false,
                 target: String::new(),
+                group: None,
             })
             .collect()
     }
@@ -331,6 +408,7 @@ mod tests {
         w.rows()
             .iter()
             .map(|r| match r.kind {
+                RowKind::Group(ref g) => format!("<{g}>"),
                 RowKind::Connection => format!("[{}]", r.profile),
                 RowKind::Node(i) => format!("{}:{i}", r.profile),
             })

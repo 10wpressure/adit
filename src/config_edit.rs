@@ -59,6 +59,7 @@ impl Draft {
                 _ => None,
             },
             read_only: self.read_only,
+            group: Some(self.group.trim().to_owned()).filter(|g| !g.is_empty()),
             ..crate::config::Profile::default()
         }
     }
@@ -77,6 +78,8 @@ pub struct Draft {
     pub database: String,
     pub secret: Source,
     pub read_only: Option<bool>,
+    /// the `[groups]` heading; empty for none
+    pub group: String,
 }
 
 impl Default for Draft {
@@ -89,6 +92,7 @@ impl Default for Draft {
             database: String::new(),
             secret: Source::None,
             read_only: None,
+            group: String::new(),
         }
     }
 }
@@ -232,6 +236,7 @@ pub fn draft_from(path: &Path, name: &str) -> Result<Draft> {
             _ => Source::None,
         },
         read_only: p.read_only,
+        group: p.group.clone().unwrap_or_default(),
     })
 }
 
@@ -264,6 +269,7 @@ pub fn upsert(path: &Path, draft: &Draft, replacing: Option<&str>) -> Result<()>
     t["url"] = toml_edit::value(draft.url.trim());
     set_or_clear(t, "user", draft.user.trim());
     set_or_clear(t, "database", draft.database.trim());
+    set_or_clear(t, "group", draft.group.trim());
     match draft.read_only {
         Some(v) => t["read_only"] = toml_edit::value(v),
         None => {
@@ -413,11 +419,37 @@ user = "me"
             database: "app".into(),
             secret: Source::Command("gopass show -o db/my".into()),
             read_only: Some(true),
+            group: String::new(),
         }
     }
 
     /// The criterion the whole module turns on: someone's file comes back
     /// with its comments, its ordering and its other profiles intact.
+    /// The group goes in, comes back out to edit, and goes away when
+    /// emptied — with the hand-written parts of the file left alone.
+    #[test]
+    fn a_group_round_trips_through_the_form() {
+        let path = scratch("group");
+        std::fs::write(&path, HAND_WRITTEN).expect("write");
+        let mut d = draft("orders-live");
+        d.group = "prod".into();
+        upsert(&path, &d, None).expect("upsert");
+        let after = written(&path);
+        assert!(after.contains("group = \"prod\""), "{after}");
+        assert!(after.contains("# My databases."), "a comment went");
+        assert_eq!(
+            draft_from(&path, "orders-live").expect("read back").group,
+            "prod"
+        );
+
+        d.group = String::new();
+        upsert(&path, &d, Some("orders-live")).expect("upsert");
+        assert!(
+            !written(&path).contains("group ="),
+            "an emptied group was left behind"
+        );
+    }
+
     #[test]
     fn a_hand_written_config_survives_a_round_trip() {
         let path = scratch("roundtrip");

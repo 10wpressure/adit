@@ -241,17 +241,18 @@ async fn structure_on_a_table_does_not_touch_the_running_query() {
     // on something this test is not about
     a.workspace.expand("ch-dev");
     a.rebuild_workspace();
-    let at = a
-        .workspace
-        .rows()
-        .iter()
-        .position(|r| match r.kind {
-            crate::ui::workspace::RowKind::Node(i) => {
-                matches!(a.catalogs[&r.profile].nodes[i], catalog::Node::Table { .. })
-            }
-            crate::ui::workspace::RowKind::Connection => false,
-        })
-        .expect("a table row");
+    let at =
+        a.workspace
+            .rows()
+            .iter()
+            .position(|r| match r.kind {
+                crate::ui::workspace::RowKind::Node(i) => {
+                    matches!(a.catalogs[&r.profile].nodes[i], catalog::Node::Table { .. })
+                }
+                crate::ui::workspace::RowKind::Connection
+                | crate::ui::workspace::RowKind::Group(_) => false,
+            })
+            .expect("a table row");
     a.workspace.state.select(Some(at));
 
     let token = tokio_util::sync::CancellationToken::new();

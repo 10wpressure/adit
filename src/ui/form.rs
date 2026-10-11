@@ -29,6 +29,8 @@ pub enum Field {
     /// the command, or the variable name — never the password
     SecretValue,
     Access,
+    /// the `[groups]` heading it is drawn under; empty for none
+    Group,
 }
 
 impl Field {
@@ -36,7 +38,12 @@ impl Field {
     pub fn is_text(self) -> bool {
         matches!(
             self,
-            Field::Name | Field::Url | Field::User | Field::Database | Field::SecretValue
+            Field::Name
+                | Field::Url
+                | Field::User
+                | Field::Database
+                | Field::SecretValue
+                | Field::Group
         )
     }
 
@@ -54,6 +61,7 @@ impl Field {
                 Source::None => "unused",
             },
             Field::Access => "access",
+            Field::Group => "group",
         }
     }
 }
@@ -102,6 +110,7 @@ impl Form {
             f.push(Field::SecretValue);
         }
         f.push(Field::Access);
+        f.push(Field::Group);
         f
     }
 
@@ -147,6 +156,7 @@ impl Form {
                 Some(false) => "read-write".into(),
                 None => "whatever default_access says".into(),
             },
+            Field::Group => self.draft.group.clone(),
         }
     }
 
@@ -157,6 +167,7 @@ impl Form {
             Field::Url => self.draft.url.push(c),
             Field::User => self.draft.user.push(c),
             Field::Database => self.draft.database.push(c),
+            Field::Group => self.draft.group.push(c),
             Field::SecretValue => match &mut self.draft.secret {
                 Source::Command(s) | Source::Env(s) => s.push(c),
                 Source::None => {}
@@ -172,6 +183,7 @@ impl Form {
             Field::Url => self.draft.url.pop(),
             Field::User => self.draft.user.pop(),
             Field::Database => self.draft.database.pop(),
+            Field::Group => self.draft.group.pop(),
             Field::SecretValue => match &mut self.draft.secret {
                 Source::Command(s) | Source::Env(s) => s.pop(),
                 Source::None => None,
@@ -376,7 +388,7 @@ mod tests {
     fn moving_wraps_at_both_ends() {
         let mut f = Form::adding();
         f.previous();
-        assert_eq!(f.current(), Field::Access, "up from the first row");
+        assert_eq!(f.current(), Field::Group, "up from the first row");
         f.next();
         assert_eq!(f.current(), Field::Name);
     }

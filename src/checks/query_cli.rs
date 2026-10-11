@@ -79,6 +79,14 @@ pub async fn query_check() -> Result<()> {
         }
     }
 
+    match read_only_group().await {
+        Ok(note) => println!("  {:<12} PASS ({note})", "group"),
+        Err(why) => {
+            println!("  {:<12} FAIL ({why:#})", "group");
+            failures += 1;
+        }
+    }
+
     match codes().await {
         Ok(note) => println!("  {:<12} PASS ({note})", "exit codes"),
         Err(why) => {
@@ -242,4 +250,53 @@ async fn codes() -> Result<String> {
         query::CANNOT_CONNECT,
         query::USAGE
     ))
+}
+
+/// A read-only group is the stronger statement: `--allow-writes` against a
+/// member is refused by the server, and said on stderr, even when the
+/// profile itself asks for read-write. The control is the same profile
+/// outside the group, whose write goes through — without it, a check that
+/// refused everything would pass.
+async fn read_only_group() -> Result<String> {
+    let in_group = |grouped: bool| {
+        let mut cfg = dev_config();
+        if let Some(p) = cfg.profiles.get_mut("pg-dev") {
+            p.read_only = Some(false);
+            p.group = grouped.then(|| "locked".to_string());
+        }
+        cfg.groups.insert(
+            "locked".into(),
+            adit::config::Group {
+                read_only: Some(true),
+                production: None,
+            },
+        );
+        cfg
+    };
+    let _ = query::execute(in_group(false), args("pg-dev", CLEAN, true)).await;
+
+    let out = query::execute(in_group(true), args("pg-dev", MAKE_SQL, true)).await;
+    ensure!(
+        out.code == query::QUERY_FAILED,
+        "a write to a read-only group's member exited {}",
+        out.code
+    );
+    let said = out.notes.join("\n");
+    ensure!(
+        said.contains("read-only group locked") && said.contains("--allow-writes cannot widen it"),
+        "the refusal was not explained: {said:?}"
+    );
+    ensure!(
+        said.contains("stays read-only"),
+        "the member's own read_only = false was not warned about: {said:?}"
+    );
+
+    let out = query::execute(in_group(false), args("pg-dev", MAKE_SQL, true)).await;
+    ensure!(
+        out.code == query::OK,
+        "the control write outside the group exited {}",
+        out.code
+    );
+    let _ = query::execute(in_group(false), args("pg-dev", DROP, true)).await;
+    Ok("write refused and explained in a read-only group, accepted outside it".into())
 }

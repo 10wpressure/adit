@@ -263,7 +263,10 @@ async fn open(profile: Option<&str>, read_only: bool) -> Result<Opened> {
             return Ok((registry(cfg), String::new(), Err(e), Settings::default()));
         }
     };
-    let (theme, theme_notes) = adit::ui::theme::Palette::from_config(&cfg.theme);
+    let (theme, mut theme_notes) = adit::ui::theme::Palette::from_config(&cfg.theme);
+    // groups a profile asks to be looser than, and the like: said once on
+    // the status bar, and never applied
+    theme_notes.extend(cfg.warnings());
     let settings = Settings {
         langmap,
         theme,

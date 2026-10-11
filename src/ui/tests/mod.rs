@@ -7,6 +7,7 @@ mod completion;
 mod connections;
 mod editing;
 mod filter;
+mod groups;
 mod layout;
 mod marks;
 mod performance;
@@ -40,11 +41,13 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
                 name: "ch-dev".into(),
                 production: false,
                 target: String::new(),
+                group: None,
             },
             ProfileRow {
                 name: "pg-prod".into(),
                 production: true,
                 target: String::new(),
+                group: None,
             },
         ],
         epochs: HashMap::new(),

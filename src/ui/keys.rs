@@ -475,6 +475,8 @@ fn delete_profile(app: &mut App) {
 fn cursor(app: &App) -> Option<(String, Option<usize>)> {
     let row = app.workspace.row()?;
     Some(match row.kind {
+        // a heading is not a connection; acting on one is acting on nothing
+        crate::ui::workspace::RowKind::Group(_) => return None,
         crate::ui::workspace::RowKind::Connection => (row.profile.clone(), None),
         crate::ui::workspace::RowKind::Node(i) => (row.profile.clone(), Some(i)),
     })
@@ -935,6 +937,14 @@ fn reload(app: &mut App, tx: &mpsc::Sender<Msg>) {
 /// and connecting is a side effect of opening a node exactly as
 /// expanding a database is.
 fn open_row(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
+    // a group heading folds and unfolds; it opens nothing
+    if let Some(crate::ui::workspace::RowKind::Group(g)) =
+        app.workspace.row().map(|r| r.kind.clone())
+    {
+        app.workspace.toggle_group(&g);
+        app.rebuild_workspace();
+        return;
+    }
     let Some((profile, idx)) = cursor(app) else {
         app.status = "nothing matches".into();
         return;

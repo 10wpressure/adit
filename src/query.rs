@@ -288,33 +288,48 @@ pub async fn execute(cfg: Config, args: Args) -> Outcome {
         Err(e) => return Outcome::failed(USAGE, format!("{e:#}")),
     };
 
+    let warnings = cfg.warnings();
     let mut reg = Registry::new(cfg);
     if !args.allow_writes {
         reg = reg.read_only();
     }
-    let db = match reg.acquire(&name).await {
-        Ok(db) => db,
-        Err(e) => return Outcome::server(CANNOT_CONNECT, &e, args.format),
-    };
-
-    let out = db.query(&sql).await;
-    db.close().await;
-    match out {
-        Ok(r) => Outcome {
-            code: OK,
-            data: render(&r, args.format),
-            // CSV has nowhere to put a caveat, so it is reported beside the
-            // data rather than inside it — JSON carries it as a field
-            notes: match args.format {
-                Format::Csv => adit::ui::csv::caveats(&r)
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect(),
-                Format::Json => Vec::new(),
-            },
-        },
-        Err(e) => Outcome::server(QUERY_FAILED, &e, args.format),
+    // said, not just enforced: a caller who asked to write and was quietly
+    // read-only would read the server's refusal as a fault
+    let mut notes = warnings;
+    if args.allow_writes
+        && let Some(g) = reg.read_only_group(&name)
+    {
+        notes.push(format!(
+            "{name} is in read-only group {g}; --allow-writes cannot widen it"
+        ));
     }
+    let out = match reg.acquire(&name).await {
+        Err(e) => Outcome::server(CANNOT_CONNECT, &e, args.format),
+        Ok(db) => {
+            let out = db.query(&sql).await;
+            db.close().await;
+            match out {
+                Ok(r) => Outcome {
+                    code: OK,
+                    data: render(&r, args.format),
+                    // CSV has nowhere to put a caveat, so it is reported
+                    // beside the data rather than inside it — JSON carries
+                    // it as a field
+                    notes: match args.format {
+                        Format::Csv => adit::ui::csv::caveats(&r)
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect(),
+                        Format::Json => Vec::new(),
+                    },
+                },
+                Err(e) => Outcome::server(QUERY_FAILED, &e, args.format),
+            }
+        }
+    };
+    // what the config will not do as written goes first, then the outcome
+    notes.extend(out.notes);
+    Outcome { notes, ..out }
 }
 
 #[cfg(test)]
