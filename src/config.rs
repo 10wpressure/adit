@@ -457,6 +457,9 @@ impl Config {
             );
         }
         self.retain_groups(groups);
+        // an order naming a group the scope left out is not a mistake in
+        // the file; without this it would be warned about on every start
+        self.tree.group_order.retain(|g| groups.contains(g));
         let note = match self.default_profile.take() {
             Some(d) if self.profiles.contains_key(&d) => {
                 self.default_profile = Some(d);
@@ -1008,6 +1011,13 @@ password_env = "ADIT_TEST_PW"
             "the dropped default was not said"
         );
         assert_eq!(c.default_profile, None);
+
+        // an order naming a group the scope left out is not warned about on
+        // every scoped start
+        let mut ordered = three_groups();
+        ordered.tree.group_order = vec!["prod".into(), "dev".into()];
+        let (c, _) = ordered.scoped(&["dev".into()], None).expect("scope");
+        assert_eq!(c.warnings(), Vec::<String>::new());
     }
 
     #[test]

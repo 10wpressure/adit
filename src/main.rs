@@ -48,6 +48,12 @@ async fn main() -> Result<()> {
     // before the config is looked at: the whole point is that there is
     // none
     if args.iter().any(|a| a == "--demo") {
+        // the demo has no config and so no groups; a limit it cannot
+        // honour is refused, not ignored
+        if args.iter().any(|a| a == "-g" || a == "--group") {
+            eprintln!("adit: --demo has no groups, so -g has nothing to limit");
+            std::process::exit(query::USAGE);
+        }
         let (path, db) = demo::open().await?;
         eprintln!("adit: demo database at {}, read-only", path.display());
         let settings = Settings {

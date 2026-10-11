@@ -257,6 +257,16 @@ pub fn upsert(path: &Path, draft: &Draft, replacing: Option<&str>) -> Result<()>
         // other one in the file
         t.set_implicit(true);
     }
+    // A name already in the file belongs to that profile. Saving over it
+    // from the add form, or renaming onto it, would replace a profile the
+    // form never showed — under `adit -g`, possibly one outside the scope,
+    // password command and all. Checked against the file, which sees every
+    // profile, not against what the session lists.
+    let taken = profiles.as_table().is_some_and(|t| t.contains_key(name));
+    ensure!(
+        !taken || replacing == Some(name),
+        "a profile called `{name}` already exists — pick another name, or edit that one"
+    );
     let entry = &mut profiles[name];
     if entry.is_none() {
         *entry = toml_edit::table();
@@ -425,6 +435,26 @@ user = "me"
 
     /// The criterion the whole module turns on: someone's file comes back
     /// with its comments, its ordering and its other profiles intact.
+    /// Adding a profile, or renaming one, onto a name already in the file
+    /// is refused and the file left alone: it would replace a profile the
+    /// form never showed — under `-g`, perhaps one outside the scope.
+    #[test]
+    fn a_taken_name_is_refused_not_overwritten() {
+        let path = scratch("taken");
+        std::fs::write(&path, HAND_WRITTEN).expect("write");
+        let before = written(&path);
+
+        let why = upsert(&path, &draft("pg-dev"), None).expect_err("an add onto pg-dev");
+        assert!(why.to_string().contains("already exists"), "{why}");
+        let why =
+            upsert(&path, &draft("pg-dev"), Some("ch-dev")).expect_err("a rename onto pg-dev");
+        assert!(why.to_string().contains("already exists"), "{why}");
+        assert_eq!(written(&path), before, "the file changed");
+
+        // the control: editing pg-dev itself is fine
+        upsert(&path, &draft("pg-dev"), Some("pg-dev")).expect("an edit in place");
+    }
+
     /// The group goes in, comes back out to edit, and goes away when
     /// emptied — with the hand-written parts of the file left alone.
     #[test]
@@ -507,7 +537,8 @@ user = "me"
 
         let mut d = draft("my-dev");
         d.secret = Source::Env("ADIT_MY_PW".into());
-        upsert(&path, &d, None).expect("second");
+        // an edit says which profile it is editing, as the form does
+        upsert(&path, &d, Some("my-dev")).expect("second");
         let after = written(&path);
         assert!(after.contains(r#"password_env = "ADIT_MY_PW""#));
         assert!(
@@ -517,7 +548,7 @@ user = "me"
 
         let mut d = draft("my-dev");
         d.secret = Source::None;
-        upsert(&path, &d, None).expect("third");
+        upsert(&path, &d, Some("my-dev")).expect("third");
         let after = written(&path);
         assert!(!after.contains("password_env"), "{after}");
         assert!(!after.contains("password_command"), "{after}");
@@ -661,7 +692,7 @@ user = "me"
         d.backend = Backend::ClickHouse;
         d.url = "http://ch2.example:8123".into();
         d.user = "someone-else".into();
-        upsert(&path, &d, None).expect("upsert");
+        upsert(&path, &d, Some("ch-dev")).expect("upsert");
 
         let cfg: crate::config::Config = toml::from_str(&written(&path)).expect("valid");
         assert_eq!(cfg.profiles["ch-dev"].url, "http://ch2.example:8123");
