@@ -4,8 +4,8 @@
 use super::{
     App, Msg, accept_completion, after_typing, answer, copy_to_clipboard, disconnect,
     export_clipboard, export_file, offer_config, open_menu, request_access, request_switch,
-    selected_cell, selected_row, spawn_databases, spawn_schemas, spawn_tables, start_query,
-    step_history, which_connection,
+    selected_row, spawn_databases, spawn_schemas, spawn_tables, start_query, step_history,
+    which_connection, yank_target,
 };
 use crate::conn::Registry;
 use crate::ui::catalog::Node;
@@ -232,8 +232,8 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
         Focus::Results => match k.code {
             // y and Y where vim puts them; the editor keeps its own, since
             // edtui owns yank in that pane
-            KeyCode::Char('y') => match selected_cell(app).map(str::to_owned) {
-                Some(cell) => copy_to_clipboard(app, "cell", &cell),
+            KeyCode::Char('y') => match yank_target(app) {
+                Some((what, text)) => copy_to_clipboard(app, what, &text),
                 None => app.status = "no cell selected".into(),
             },
             KeyCode::Char('Y') => match selected_row(app) {

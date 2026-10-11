@@ -16,6 +16,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{
         Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState,
+        Wrap,
     },
 };
 use unicode_width::UnicodeWidthStr;
@@ -844,6 +845,23 @@ fn draw_results(f: &mut Frame, app: &mut App, area: Rect) {
     // two borders and a header line; the rest is data
     let window = area.height.saturating_sub(3) as usize;
     app.visible_rows = window.max(1);
+    if let Some(why) = &app.result_error {
+        // where the rows would have been, and until the next run: the
+        // status line is overwritten by the next thing that happens
+        f.render_widget(
+            Paragraph::new(display(why).into_owned())
+                .style(app.theme.alert())
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(app.theme.border(app.focus == Focus::Results))
+                        .title(" results · query failed · y copies "),
+                ),
+            area,
+        );
+        return;
+    }
     // clamp, in case the terminal shrank under the cursor
     if app.row >= app.row_offset + app.visible_rows {
         app.row_offset = app.row + 1 - app.visible_rows;

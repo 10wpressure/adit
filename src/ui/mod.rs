@@ -240,6 +240,10 @@ struct App {
     /// which profile produced `result`, so a stale grid is labelled rather
     /// than silently attributed to the connection now selected
     result_from: String,
+    /// why the query behind the pane failed. Set, it is drawn instead of
+    /// the grid: the previous result left on screen under a failed query
+    /// looks like that query's answer.
+    result_error: Option<String>,
     /// the tab the running query was started on. One query runs at a
     /// time, so one is enough. A result that outlives a tab switch is
     /// parked in the tab that asked for it. A `result_tab` field existed
@@ -480,6 +484,7 @@ impl App {
             row: std::mem::take(&mut self.row),
             row_offset: std::mem::take(&mut self.row_offset),
             from: std::mem::take(&mut self.result_from),
+            error: self.result_error.take(),
         }
     }
 
@@ -496,6 +501,7 @@ impl App {
         self.row = grid.row;
         self.row_offset = grid.row_offset;
         self.result_from = grid.from;
+        self.result_error = grid.error;
         // the pane is a different thing now, even if it is now empty
         self.result_epoch += 1;
     }
@@ -509,12 +515,25 @@ impl App {
         let grid = tabs::Grid {
             widths: draw::column_widths(&r),
             result: r,
-            col_offset: 0,
-            row: 0,
-            row_offset: 0,
             from: self.active.clone(),
+            ..tabs::Grid::default()
         };
+        self.deliver(grid, note);
+    }
 
+    /// A query failed. The reason replaces the grid in the tab that asked,
+    /// exactly where its rows would have gone.
+    fn query_failed(&mut self, why: String) {
+        let grid = tabs::Grid {
+            from: self.active.clone(),
+            error: Some(why.clone()),
+            ..tabs::Grid::default()
+        };
+        self.deliver(grid, why);
+    }
+
+    /// Put a finished query's grid in the tab that ran it, and say so.
+    fn deliver(&mut self, grid: tabs::Grid, note: String) {
         let wanted = self.query_tab;
         let grid = match self.tabs.get_mut(&self.active) {
             Some(tabs) => match tabs.put_grid(wanted, grid) {
@@ -538,6 +557,7 @@ impl App {
     /// into rows that are gone.
     fn clear_grid(&mut self) {
         self.result = QueryResult::default();
+        self.result_error = None;
         self.result_epoch += 1;
         self.widths.clear();
         self.col_offset = 0;
@@ -1039,6 +1059,7 @@ fn build_app(
         events: EditorEventHandler::default(),
         result: QueryResult::default(),
         result_from: active.to_owned(),
+        result_error: None,
         query_tab: 1,
         widths: Vec::new(),
         col_offset: 0,
@@ -1233,7 +1254,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             app.running = None;
             match *r {
                 Ok(r) => app.result_arrived(r),
-                Err(e) => app.status = e,
+                Err(e) => app.query_failed(e),
             }
         }
         Work::Databases(names) => databases_arrived(app, &origin, names, tx),
@@ -1322,6 +1343,15 @@ fn load_catalog_if_needed(app: &mut App, tx: &mpsc::Sender<Msg>) {
 /// The exact stored value under the results cursor, not the escaped form
 /// that is drawn. Keeping the two apart is the reason cells are sanitised
 /// at render time rather than on the way in.
+/// What `y` in the results pane copies: the failure when there is one,
+/// in full, since the pane may have wrapped or cut it; otherwise the cell.
+fn yank_target(app: &App) -> Option<(&'static str, String)> {
+    match &app.result_error {
+        Some(why) => Some(("error", why.clone())),
+        None => selected_cell(app).map(|c| ("cell", c.to_owned())),
+    }
+}
+
 fn selected_cell(app: &App) -> Option<&str> {
     let row = app.result.rows.get(app.row)?;
     row.get(app.col_offset).map(String::as_str)
@@ -1442,12 +1472,22 @@ fn sweep_idle(reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
     });
 }
 
+/// An error as the user needs to read it: the whole chain.
+///
+/// `{e}` prints only the outermost context, and the backends wrap every
+/// query error in `running query` — so for every failed statement on
+/// Postgres, MySQL and SQLite the screen said `running query` and nothing
+/// else, and the reason the server gave was thrown away.
+pub(crate) fn reason(e: &anyhow::Error) -> String {
+    format!("{e:#}")
+}
+
 fn spawn_databases(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, origin: Origin) {
     let (db, tx) = (db.clone(), tx.clone());
     tokio::spawn(async move {
         let work = match db.databases().await {
             Ok(v) => Work::Databases(v),
-            Err(e) => Work::Status(format!("catalog failed: {e}")),
+            Err(e) => Work::Status(format!("catalog failed: {}", reason(&e))),
         };
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
@@ -1471,7 +1511,7 @@ fn spawn_schemas(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, database: String, origin:
     tokio::spawn(async move {
         let work = match db.schemas().await {
             Ok(v) => Work::Schemas(database, v),
-            Err(e) => Work::Status(format!("{e}")),
+            Err(e) => Work::Status(reason(&e)),
         };
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
@@ -1488,7 +1528,7 @@ fn spawn_tables(
     tokio::spawn(async move {
         let work = match db.tables(&name).await {
             Ok(v) => Work::Tables(database, name, v),
-            Err(e) => Work::Status(format!("{e}")),
+            Err(e) => Work::Status(reason(&e)),
         };
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
@@ -1817,7 +1857,7 @@ fn spawn_query(
             Ok(r) => Ok(r),
             Err(e) => {
                 cancel.cancel(); // a timeout leaves the server working
-                Err(format!("{e}"))
+                Err(reason(&e))
             }
         };
         // stopping our read does not stop the server; kill it explicitly

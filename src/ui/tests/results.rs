@@ -306,3 +306,103 @@ fn a_truncated_export_says_it_is_truncated() {
     assert!(said.contains("not the whole result"), "got {said:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The bug that shipped: every failed statement on Postgres, MySQL and
+/// SQLite drew `running query` and nothing else, because the error was
+/// formatted with `{e}` and the backends wrap it in that context. Driven
+/// through the real spawn path against a real engine, so it cannot pass
+/// by asserting on a string the test wrote itself.
+#[tokio::test]
+async fn a_failed_query_shows_the_reason_the_server_gave() {
+    let dir = std::env::temp_dir().join(format!("adit-failed-query-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("empty.db");
+    // an empty file is a valid, empty SQLite database
+    std::fs::File::create(&path).expect("create");
+    let db = Arc::new(
+        Db::sqlite(&path.to_string_lossy(), Access::ReadWrite)
+            .await
+            .expect("open"),
+    );
+    let (tx, mut rx) = mpsc::channel::<Msg>(8);
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    let origin = a.origin(&a.active.clone());
+
+    spawn_query(
+        &db,
+        &tx,
+        "SELECT * FROM missing_table".into(),
+        "q1".into(),
+        CancellationToken::new(),
+        origin,
+    );
+    let reply = rx.recv().await.expect("a reply");
+    apply_t(&mut a, reply);
+
+    let screen = render(&mut a, 100, 24);
+    assert!(
+        screen.contains("no such table"),
+        "the reason was dropped:\n{screen}"
+    );
+    db.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The previous grid left on screen under a failed query reads as that
+/// query's answer.
+#[test]
+fn a_failed_query_replaces_the_last_result() {
+    let r = QueryResult {
+        columns: vec![("id".into(), "Int64".into())],
+        rows: vec![vec!["stale-row".into()]],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    let g = a.origin(&a.active.clone());
+    let why = "running query: permission denied for table efx_mappings";
+    apply_t(&mut a, Msg::Work(g, Work::Query(Box::new(Err(why.into())))));
+
+    let screen = render(&mut a, 80, 16);
+    assert!(screen.contains("permission denied"), "{screen}");
+    assert!(screen.contains("query failed"), "{screen}");
+    assert!(
+        !screen.contains("stale-row"),
+        "the old rows survived:\n{screen}"
+    );
+    // y takes the whole message, not whatever the pane had room for
+    assert_eq!(yank_target(&a), Some(("error", why.to_string())));
+}
+
+/// The error stands in for a result, so the next result replaces it.
+#[test]
+fn the_next_result_clears_a_failure() {
+    let mut a = app(Focus::Results, EditorMode::Normal);
+    let g = a.origin(&a.active.clone());
+    apply_t(
+        &mut a,
+        Msg::Work(g.clone(), Work::Query(Box::new(Err("boom".into())))),
+    );
+    assert!(a.result_error.is_some());
+    let ok = QueryResult {
+        columns: vec![("n".into(), "Int64".into())],
+        rows: vec![vec!["1".into()]],
+        ..Default::default()
+    };
+    apply_t(&mut a, Msg::Work(g, Work::Query(Box::new(Ok(ok)))));
+    assert!(
+        a.result_error.is_none(),
+        "a success still shows the old failure"
+    );
+    assert_eq!(yank_target(&a).map(|(w, _)| w), Some("cell"));
+}
+
+/// Catalog listings share the formatting, so a failed schema or table
+/// list says why rather than naming the step that failed.
+#[test]
+fn an_error_keeps_its_cause() {
+    let e = anyhow::anyhow!("permission denied for schema audit").context("listing tables");
+    assert_eq!(
+        reason(&e),
+        "listing tables: permission denied for schema audit"
+    );
+}

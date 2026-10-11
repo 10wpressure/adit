@@ -68,6 +68,10 @@ pub struct Grid {
     /// which connection produced it, so one is never passed off as
     /// another's
     pub from: String,
+    /// why the last query failed, drawn in place of a grid. In the grid
+    /// rather than beside it so it travels with its tab and is replaced by
+    /// the next result, like the rows it stands in for.
+    pub error: Option<String>,
 }
 
 /// One connection's buffers. The current one is live in `App.editor`
