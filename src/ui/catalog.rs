@@ -71,6 +71,27 @@ impl Node {
         }
     }
 
+    /// Where this row sits in its connection's tree, as the parts that
+    /// name it: what a favourite or a hidden row is remembered by.
+    pub fn key(&self) -> Vec<String> {
+        match self {
+            Node::Database { name, .. } => vec![name.clone()],
+            Node::Schema { database, name, .. } => vec![database.clone(), name.clone()],
+            Node::Table {
+                database,
+                qualifier,
+                name,
+                ..
+            } if database == qualifier => vec![database.clone(), name.clone()],
+            Node::Table {
+                database,
+                qualifier,
+                name,
+                ..
+            } => vec![database.clone(), qualifier.clone(), name.clone()],
+        }
+    }
+
     pub fn is_expanded(&self) -> bool {
         match self {
             Node::Database { expanded, .. } | Node::Schema { expanded, .. } => *expanded,

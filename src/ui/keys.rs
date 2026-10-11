@@ -9,6 +9,7 @@ use super::{
 };
 use crate::conn::Registry;
 use crate::ui::catalog::Node;
+use crate::ui::marks::Mark;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use edtui::{EditorMode, EditorState, Lines};
 use std::sync::Arc;
@@ -479,6 +480,30 @@ fn cursor(app: &App) -> Option<(String, Option<usize>)> {
     })
 }
 
+/// Hide or favourite the row under the cursor, and say what happened.
+fn mark_row(app: &mut App, mark: Mark) {
+    let Some((profile, Some(i))) = cursor(app) else {
+        app.status = "a connection cannot be hidden or favourited; its databases can".into();
+        return;
+    };
+    let Some(node) = app.catalog_of(&profile).nodes.get(i).cloned() else {
+        return;
+    };
+    let key = node.key();
+    let what = key.join(".");
+    app.status = match (app.marks.toggle(mark, &profile, &key), mark) {
+        (Ok(true), Mark::Hidden) if app.workspace.show_hidden => {
+            format!("hid {what} · it stays dimmed while H shows hidden rows")
+        }
+        (Ok(true), Mark::Hidden) => format!("hid {what} · H shows hidden rows"),
+        (Ok(false), Mark::Hidden) => format!("{what} is back"),
+        (Ok(true), Mark::Favourite) => format!("★ {what}"),
+        (Ok(false), Mark::Favourite) => format!("{what} is no longer a favourite"),
+        (Err(why), _) => why,
+    };
+    app.rebuild_workspace();
+}
+
 fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
     app.rebuild_workspace();
 
@@ -561,6 +586,20 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
         // something off disk rather than letting go of a socket
         KeyCode::Char('E') => delete_profile(app),
         KeyCode::Char('r') => reload(app, tx),
+        // `-` takes a row out of the tree, `m` pins it first in its level,
+        // `H` shows what `-` took out so it can be put back. Remembered
+        // between sessions; see `ui::marks`.
+        KeyCode::Char('-') => mark_row(app, Mark::Hidden),
+        KeyCode::Char('m') => mark_row(app, Mark::Favourite),
+        KeyCode::Char('H') => {
+            app.workspace.show_hidden = !app.workspace.show_hidden;
+            app.status = if app.workspace.show_hidden {
+                "showing hidden rows · - on one puts it back · H hides them again".into()
+            } else {
+                "hidden rows are hidden again".into()
+            };
+            app.rebuild_workspace();
+        }
         // `x`, not `d`: in vim `d` is delete, and a key that reads as
         // "destroy this" for something that is only "let go of the
         // socket" is a key people hesitate over.

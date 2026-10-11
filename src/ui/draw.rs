@@ -258,6 +258,21 @@ fn draw_confirm(f: &mut Frame, question: &str, theme: Palette) {
 /// not. With connections as roots there are two ways to be incomplete —
 /// a database not expanded, and a connection not opened at all — and the
 /// second is the easier one to forget.
+/// What `m` and `-` left on a row: a star for a favourite, and for a
+/// hidden row that `H` is showing, the whole row dimmed with a tag — so it
+/// is plainly there to be put back, not part of the tree.
+fn marked(spans: Vec<Span<'static>>, row: &workspace::Row, theme: Palette) -> Vec<Span<'static>> {
+    let mut tags = Vec::new();
+    if row.hidden {
+        tags.push("hidden".to_string());
+    }
+    let mut spans = tagged(spans, &tags, !row.hidden, theme);
+    if row.favourite {
+        spans.push(Span::styled("  ★", theme.match_hit()));
+    }
+    spans
+}
+
 /// A catalog row with its tags after the name, dim, the way `ro` sits
 /// after a connection: what it is, without crowding what it is called.
 ///
@@ -411,7 +426,7 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
                 let Some(node) = app.catalogs.get(&row.profile).and_then(|c| c.nodes.get(i)) else {
                     continue;
                 };
-                items.push(ListItem::new(Line::from(match node {
+                let spans = match node {
                     // a table name is server-supplied text like any other
                     Node::Database { name, expanded } => highlight(
                         &format!("  {} {}", if *expanded { "▾" } else { "▸" }, display(name)),
@@ -469,7 +484,8 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
                         .tags();
                         tagged(spans, &tags, *readable, theme)
                     }
-                })));
+                };
+                items.push(ListItem::new(Line::from(marked(spans, row, theme))));
             }
         }
     }
@@ -1017,7 +1033,12 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             // in the query, so advertising them would be a lie
             Some(f) if f.typing => "↑/↓ move  ⏎ open  esc clear  type to narrow",
             Some(_) => "j/k move  ⏎/o open  / narrow again  esc clear  ␣ menu  q quit",
-            None => "j/k move  ⏎/o open  x close  s structure  / filter  y copy  ␣ menu  q quit",
+            None if app.workspace.show_hidden => {
+                "- unhide  H stop showing hidden  j/k move  ⏎/o open  ␣ menu  q quit"
+            }
+            None => {
+                "j/k move  ⏎/o open  x close  s structure  / filter  m ★  - hide  H hidden  y copy  ␣ menu  q quit"
+            }
         },
         Focus::Editor => match app.editor.mode {
             EditorMode::Insert => "esc normal  ⇥/⏎ accept completion  ^E run",

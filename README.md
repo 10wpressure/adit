@@ -248,6 +248,17 @@ move, `/` filters across every connection at once, `s` shows a table's
 columns, types, nullability and keys, `S` shows its indexes, `y` copies
 the name, `r` refetches.
 
+`m` makes a database, schema or table a favourite: it is starred and
+comes first in its level, bringing what is under it along. `-` hides one
+from the tree, with everything under it — for the twenty databases on a
+server you never open. `H` shows hidden rows dimmed, and `-` on one puts
+it back. Hidden means hidden from the tree only: the picker and
+completion still find it. Both are kept between sessions in
+`$XDG_STATE_HOME/adit/tree.toml` (`~/.local/state/adit/tree.toml`),
+apart from the config, because a keypress wrote them and you did not. A
+change re-reads the file first, so two adit windows keep each other's
+marks, and a file adit cannot read is reported and never overwritten.
+
 Views carry a dim `view` tag, materialized views `mview`, foreign tables
 `foreign`, on every engine that has them. A Postgres partitioned table is
 listed once with its count — `events  12 parts` — and its partitions are

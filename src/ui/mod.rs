@@ -18,6 +18,7 @@ pub mod history;
 mod keys;
 pub mod langmap;
 mod leader;
+mod marks;
 pub mod picker;
 mod restore;
 mod sql;
@@ -152,6 +153,8 @@ struct App {
     /// cursor is deliberately *not* `active`: moving it must not carry
     /// the query buffer to another database.
     workspace: workspace::Workspace,
+    /// favourites and hidden rows, kept between sessions
+    marks: marks::Marks,
     /// every open connection, not only the one the editor runs against,
     /// so an action on a row in another connection's subtree acts on
     /// that connection rather than on this one.
@@ -341,7 +344,8 @@ impl App {
     /// Recompute the drawn tree. Cheap, and done every frame and before
     /// every key, so the list and the catalogs behind it cannot drift.
     fn rebuild_workspace(&mut self) {
-        self.workspace.rebuild(&self.profiles, &self.catalogs);
+        self.workspace
+            .rebuild(&self.profiles, &self.catalogs, &self.marks);
     }
 
     /// Park the active connection's query and bring out `to`'s.
@@ -1026,6 +1030,8 @@ fn build_app(
     App {
         catalogs: HashMap::new(),
         workspace: workspace::Workspace::default(),
+        // loaded by `run`, which can report a file it cannot read
+        marks: marks::Marks::in_memory(),
         failed: HashMap::new(),
         pending_schemas: HashMap::new(),
         dbs: db
@@ -1123,9 +1129,15 @@ pub async fn run(
         opening_failed.as_deref(),
     );
     start_showing(&mut app, opening_failed.as_deref());
+    let mut notes = notes;
+    if let Some(path) = marks::Marks::path() {
+        let (marks, warning) = marks::Marks::load(path);
+        app.marks = marks;
+        notes.extend(warning);
+    }
     if !notes.is_empty() {
-        // a theme that could not be honoured is worth one line, not a
-        // refusal to start
+        // a theme that could not be honoured, or a marks file that could
+        // not be read, is worth one line, not a refusal to start
         app.status = notes.join(" · ");
     }
     if let Some(db) = app.db() {

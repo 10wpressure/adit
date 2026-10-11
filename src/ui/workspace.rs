@@ -30,6 +30,7 @@
 
 use super::catalog::{Catalog, Node};
 use super::filter::Filter;
+use super::marks::{Mark, Marks};
 use crate::conn::ProfileRow;
 use ratatui::widgets::ListState;
 use std::collections::{HashMap, HashSet};
@@ -49,6 +50,9 @@ pub struct Row {
     pub kind: RowKind,
     /// characters the filter matched, for the highlight
     pub matched: Vec<u32>,
+    /// hidden, and drawn only because `H` is showing hidden rows
+    pub hidden: bool,
+    pub favourite: bool,
 }
 
 /// Whether a connection has ever been opened, and whether it still is.
@@ -69,6 +73,8 @@ pub struct Workspace {
     pub state: ListState,
     /// `/` narrowing, over every connection at once
     pub filter: Option<Filter>,
+    /// `H`: draw hidden rows, dimmed, so one can be found and unhidden
+    pub show_hidden: bool,
     /// connections whose subtree is showing
     expanded: HashSet<String>,
     /// connections that were open and are not any more
@@ -143,7 +149,12 @@ impl Workspace {
     /// previous design recomputed on every mutation precisely so the list
     /// and the tree could not drift, and spreading that duty over a dozen
     /// call sites is how one of them gets forgotten.
-    pub fn rebuild(&mut self, profiles: &[ProfileRow], catalogs: &HashMap<String, Catalog>) {
+    pub fn rebuild(
+        &mut self,
+        profiles: &[ProfileRow],
+        catalogs: &HashMap<String, Catalog>,
+        marks: &Marks,
+    ) {
         let mut rows = Vec::new();
         let mut labels = Vec::new();
         for p in profiles {
@@ -151,6 +162,8 @@ impl Workspace {
                 profile: p.name.clone(),
                 kind: RowKind::Connection,
                 matched: Vec::new(),
+                hidden: false,
+                favourite: false,
             });
             labels.push(p.name.clone());
             if !self.expanded.contains(&p.name) {
@@ -159,13 +172,16 @@ impl Workspace {
             let Some(cat) = catalogs.get(&p.name) else {
                 continue;
             };
-            for (i, node) in cat.nodes.iter().enumerate() {
+            let mark = |m: Mark, n: &Node| marks.is(m, &p.name, &n.key());
+            for (i, hidden, favourite) in arrange(&cat.nodes, &mark, self.show_hidden) {
                 rows.push(Row {
                     profile: p.name.clone(),
                     kind: RowKind::Node(i),
                     matched: Vec::new(),
+                    hidden,
+                    favourite,
                 });
-                labels.push(label(node));
+                labels.push(label(&cat.nodes[i]));
             }
         }
 
@@ -214,6 +230,53 @@ impl Workspace {
     }
 }
 
+/// A node's index in `Catalog::nodes`, whether it is hidden, and whether
+/// it is a favourite.
+type Placed = (usize, bool, bool);
+
+/// The order a connection's rows are drawn in, and which of them to draw.
+///
+/// The catalog keeps its nodes in tree order and stays the one place a
+/// reply lands. This is only the view of it: within each level favourites
+/// come first, each carrying its subtree with it, and the rest keep their
+/// order. A hidden row is left out with everything under it, unless
+/// `show_hidden`, when it is kept and flagged so it can be drawn dimmed.
+/// The indices still point into `nodes`, so everything that acts on a row
+/// finds the node it means.
+fn arrange(nodes: &[Node], mark: &dyn Fn(Mark, &Node) -> bool, show_hidden: bool) -> Vec<Placed> {
+    fn level(
+        nodes: &[Node],
+        range: std::ops::Range<usize>,
+        mark: &dyn Fn(Mark, &Node) -> bool,
+        show_hidden: bool,
+        out: &mut Vec<Placed>,
+    ) {
+        let mut blocks: Vec<(bool, Vec<Placed>)> = Vec::new();
+        let mut i = range.start;
+        while i < range.end {
+            let head = i;
+            i += 1;
+            while i < range.end && nodes[i].depth() > nodes[head].depth() {
+                i += 1;
+            }
+            let hidden = mark(Mark::Hidden, &nodes[head]);
+            if hidden && !show_hidden {
+                continue;
+            }
+            let favourite = mark(Mark::Favourite, &nodes[head]);
+            let mut block = vec![(head, hidden, favourite)];
+            level(nodes, head + 1..i, mark, show_hidden, &mut block);
+            blocks.push((favourite, block));
+        }
+        // stable: favourites first, everything else in tree order
+        blocks.sort_by_key(|(favourite, _)| !*favourite);
+        out.extend(blocks.into_iter().flat_map(|(_, b)| b));
+    }
+    let mut out = Vec::with_capacity(nodes.len());
+    level(nodes, 0..nodes.len(), mark, show_hidden, &mut out);
+    out
+}
+
 /// What the filter matches a node against. A table carries its database,
 /// so `dev.users` finds it while the database is collapsed — otherwise a
 /// filter can only see what you happened to expand.
@@ -259,7 +322,7 @@ mod tests {
         for e in expanded {
             w.expand(e);
         }
-        w.rebuild(&ps, &cats);
+        w.rebuild(&ps, &cats, &Marks::in_memory());
         (w, ps, cats)
     }
 
@@ -324,7 +387,7 @@ mod tests {
         for c in "public".chars() {
             w.filter.as_mut().unwrap().push(c);
         }
-        w.rebuild(&ps, &cats);
+        w.rebuild(&ps, &cats, &Marks::in_memory());
 
         let rows = shape(&w);
         assert!(rows.contains(&"[pg-dev]".to_string()), "got {rows:?}");
@@ -343,7 +406,7 @@ mod tests {
         for c in "d".chars() {
             w.filter.as_mut().unwrap().push(c);
         }
-        w.rebuild(&ps, &cats);
+        w.rebuild(&ps, &cats, &Marks::in_memory());
         let rows = shape(&w);
         let ch = rows.iter().position(|r| r == "[ch-dev]");
         let pg = rows.iter().position(|r| r == "[pg-dev]");
@@ -376,7 +439,7 @@ mod tests {
         let (mut w, ps, cats) = built(&["ch-dev", "pg-dev"]);
         w.state.select(Some(w.len() - 1));
         w.collapse("ch-dev");
-        w.rebuild(&ps, &cats);
+        w.rebuild(&ps, &cats, &Marks::in_memory());
         assert!(w.selected() < w.len(), "cursor left the list");
         assert!(w.row().is_some());
     }
@@ -384,7 +447,7 @@ mod tests {
     #[test]
     fn an_empty_workspace_has_no_row_and_does_not_panic() {
         let mut w = Workspace::default();
-        w.rebuild(&[], &HashMap::new());
+        w.rebuild(&[], &HashMap::new(), &Marks::in_memory());
         assert_eq!(w.len(), 0);
         assert!(w.row().is_none());
     }

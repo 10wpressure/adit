@@ -7,6 +7,7 @@ mod connections;
 mod editing;
 mod filter;
 mod layout;
+mod marks;
 mod performance;
 mod picker;
 mod profiles;
@@ -30,6 +31,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         failed: HashMap::new(),
         pending_schemas: HashMap::new(),
         workspace: workspace::Workspace::default(),
+        marks: crate::ui::marks::Marks::in_memory(),
         active: "ch-dev".into(),
         profiles: vec![
             ProfileRow {
