@@ -44,6 +44,9 @@ adit query — run one statement and print the result
 
 Read-only unless --allow-writes is given, whatever the profile says.
 -g limits the run to profiles in that group; -p outside it is refused.
+--batch runs several statements (from --file, usually) on one connection,
+resolving the password once: JSON only, one entry per statement, and a
+failure does not stop the rest. Without it, more than one is refused.
 
 Exit codes: 0 ok · 1 the query failed · 2 could not connect · 3 usage
 
@@ -69,6 +72,9 @@ pub struct Args {
     /// agent this is the whole boundary in one flag — run against dev, it
     /// cannot reach prod however its `-p` is spelled.
     pub groups: Vec<String>,
+    /// `--batch`: several statements, one secret, one connection, one
+    /// JSON entry each. Explicit, because it changes the output's shape.
+    pub batch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +104,7 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
     let mut allow_writes = false;
     let mut stdin = false;
     let mut groups = Vec::new();
+    let mut batch = false;
 
     let mut it = rest.iter();
     while let Some(a) = it.next() {
@@ -125,6 +132,7 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
                 }
             }
             "--allow-writes" => allow_writes = true,
+            "--batch" => batch = true,
             "-h" | "--help" => return Err(HELP.to_string()),
             // a credential on the command line lands in the shell history
             // and the process table, so refusing is friendlier than
@@ -165,6 +173,7 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
         sql,
         allow_writes,
         groups,
+        batch,
     })
 }
 
@@ -192,32 +201,64 @@ impl Source {
 pub fn render(r: &QueryResult, format: Format) -> String {
     match format {
         Format::Csv => adit::ui::csv::encode(r),
-        Format::Json => {
-            let columns: Vec<serde_json::Value> = r
-                .columns
-                .iter()
-                .map(|(name, kind)| serde_json::json!({"name": name, "type": kind}))
-                .collect();
-            let caveats = adit::ui::csv::caveats(r);
-            let body = serde_json::json!({
-                "columns": columns,
-                // strings, always: a Decimal(38, 18) does not survive a
-                // JSON number, and an agent reasoning over a rounded
-                // figure is the failure this whole project exists to avoid.
-                // Except SQL NULL, which is JSON null — the grid's `NULL`
-                // is also what the text `NULL` reads, and a program must
-                // be able to tell them apart.
-                "rows": json_rows(r),
-                "row_count": r.rows.len(),
-                "truncated": r.truncated,
-                "cancelled": r.cancelled,
-                "cancel_error": r.cancel_error,
-                // present even when empty, so a caller can check one field
-                // rather than knowing which flags imply which warning
-                "caveats": caveats,
-            });
-            serde_json::to_string_pretty(&body).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
-        }
+        Format::Json => serde_json::to_string_pretty(&result_json(r))
+            .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}")),
+    }
+}
+
+/// One result as JSON — the whole output of a single statement, and one
+/// entry of a batch, so the two have the same shape.
+pub fn result_json(r: &QueryResult) -> serde_json::Value {
+    let columns: Vec<serde_json::Value> = r
+        .columns
+        .iter()
+        .map(|(name, kind)| serde_json::json!({"name": name, "type": kind}))
+        .collect();
+    serde_json::json!({
+        "columns": columns,
+        // strings, always: a Decimal(38, 18) does not survive a JSON
+        // number, and an agent reasoning over a rounded figure is the
+        // failure this whole project exists to avoid. Except SQL NULL,
+        // which is JSON null — the grid's `NULL` is also what the text
+        // `NULL` reads, and a program must be able to tell them apart.
+        "rows": json_rows(r),
+        "row_count": r.rows.len(),
+        "truncated": r.truncated,
+        "cancelled": r.cancelled,
+        "cancel_error": r.cancel_error,
+        // present even when empty, so a caller can check one field rather
+        // than knowing which flags imply which warning
+        "caveats": adit::ui::csv::caveats(r),
+    })
+}
+
+/// Every statement in turn on the one connection: each gets its own entry,
+/// and a failure is an entry, not the end — correcting a statement is the
+/// normal case, and the ones after it may not depend on it.
+async fn run_batch(db: &adit::db::Db, statements: &[String]) -> Outcome {
+    let mut entries = Vec::with_capacity(statements.len());
+    let mut notes = Vec::new();
+    for (i, sql) in statements.iter().enumerate() {
+        let mut entry = match db.query(sql).await {
+            Ok(r) => result_json(&r),
+            Err(e) => {
+                let err = adit::db::ServerError::from_error(&e);
+                notes.push(format!("statement {}: {err}", i + 1));
+                err.to_json()
+            }
+        };
+        entry["sql"] = serde_json::Value::String(sql.clone());
+        entries.push(entry);
+    }
+    let failed = notes.len();
+    Outcome {
+        code: if failed == 0 { OK } else { QUERY_FAILED },
+        data: serde_json::to_string_pretty(&serde_json::json!({
+            "statements": entries,
+            "failed": failed,
+        }))
+        .unwrap_or_default(),
+        notes,
     }
 }
 
@@ -331,6 +372,26 @@ pub async fn execute(cfg: Config, args: Args) -> Outcome {
         Ok((n, _)) => n.to_string(),
         Err(e) => return Outcome::failed(USAGE, format!("{e:#}")),
     };
+    let backend = cfg
+        .profiles
+        .get(&name)
+        .map_or(adit::config::Backend::Postgres, |p| p.backend);
+    let statements = crate::batch::split(&sql, backend);
+    if !args.batch && statements.len() > 1 {
+        return Outcome::failed(
+            USAGE,
+            format!(
+                "{} statements — add --batch to run them on one connection, or give one",
+                statements.len()
+            ),
+        );
+    }
+    if args.batch && args.format == Format::Csv {
+        return Outcome::failed(
+            USAGE,
+            "--batch is JSON only: CSV has no room for several results".into(),
+        );
+    }
 
     let warnings = cfg.warnings();
     let mut reg = Registry::new(cfg);
@@ -349,6 +410,11 @@ pub async fn execute(cfg: Config, args: Args) -> Outcome {
     }
     let out = match reg.acquire(&name).await {
         Err(e) => Outcome::server(CANNOT_CONNECT, &e, args.format),
+        Ok(db) if args.batch => {
+            let out = run_batch(&db, &statements).await;
+            db.close().await;
+            out
+        }
         Ok(db) => {
             let out = db.query(&sql).await;
             db.close().await;

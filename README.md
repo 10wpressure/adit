@@ -209,6 +209,21 @@ caller can branch on the SQLSTATE rather than on wording. There is no
 `--password`: passing one would put it in your shell history and the
 process table, so adit refuses it and says where it should have gone.
 
+`--batch` runs several statements in one call, resolving the password
+and connecting once — on a real stack that is a GPG decrypt and a TLS
+handshake saved per statement:
+
+```
+adit query -g dev -p pg-dev --batch --file checks.sql
+```
+
+JSON only: `{"statements": [...], "failed": n}`, one entry per statement
+in the shape a single result has (or its `error` object), each with its
+`sql`. A failure does not stop the statements after it; the exit code is
+`1` if any failed. Statements end at a `;` outside strings, quoted names,
+comments and Postgres `$$` bodies, by each engine's own rules. Without
+`--batch`, more than one statement is refused rather than half-run.
+
 The catalog has three commands of its own, so nobody has to read the
 config or write `information_schema` queries, differently for each engine:
 

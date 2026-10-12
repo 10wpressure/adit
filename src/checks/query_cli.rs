@@ -55,6 +55,7 @@ fn args(profile: &'static str, sql: &str, allow_writes: bool) -> Args {
         sql: Source::Literal(sql.to_string()),
         allow_writes,
         groups: Vec::new(),
+        batch: false,
     }
 }
 
@@ -77,6 +78,14 @@ pub async fn query_check() -> Result<()> {
                 println!("  {:<12} FAIL ({why:#})", e.profile);
                 failures += 1;
             }
+        }
+    }
+
+    match batch().await {
+        Ok(note) => println!("  {:<12} PASS ({note})", "batch"),
+        Err(why) => {
+            println!("  {:<12} FAIL ({why:#})", "batch");
+            failures += 1;
         }
     }
 
@@ -544,4 +553,77 @@ async fn catalog() -> Result<String> {
         "--database postgres listed another database's tables"
     );
     Ok("profiles leak nothing; tables and describe on all three; pg --database reaches another database".into())
+}
+
+/// `--batch` resolves the secret once for many statements — counted, not
+/// timed: the password command appends a line to a file each time it runs.
+/// The control runs the same statements one call at a time and must count
+/// one per call, or the counter proves nothing. A failing statement in the
+/// middle is an entry, and the ones after it still run.
+async fn batch() -> Result<String> {
+    let counter = std::env::temp_dir().join(format!("adit-batch-count-{}", std::process::id()));
+    let _ = std::fs::remove_file(&counter);
+    let cfg = || {
+        let mut c = dev_config();
+        c.profiles.insert(
+            "pg-counted".into(),
+            Profile {
+                backend: Backend::Postgres,
+                url: "postgres://127.0.0.1:15432/adit_dev".into(),
+                user: "adit".into(),
+                database: "adit_dev".into(),
+                password_command: Some(format!("echo x >> '{}'; printf adit", counter.display())),
+                ..Profile::default()
+            },
+        );
+        c
+    };
+    let runs = || std::fs::read_to_string(&counter).map_or(0, |s| s.lines().count());
+    let statements = [
+        "SELECT 1",
+        "SELECT * FROM adit_no_such_table",
+        "SELECT 'a;b'",
+    ];
+
+    let out = query::execute(
+        cfg(),
+        Args {
+            batch: true,
+            ..args("pg-counted", &statements.join(";\n"), false)
+        },
+    )
+    .await;
+    ensure!(
+        out.code == query::QUERY_FAILED,
+        "a batch with a failure exited {}",
+        out.code
+    );
+    ensure!(
+        runs() == 1,
+        "the password command ran {} times for one batch",
+        runs()
+    );
+    let v: serde_json::Value = serde_json::from_str(&out.data)?;
+    ensure!(v["failed"] == 1, "failed is {}", v["failed"]);
+    ensure!(
+        v["statements"][1]["error"]["code"] == "42P01",
+        "the failure: {}",
+        v["statements"][1]
+    );
+    ensure!(
+        v["statements"][2]["rows"][0][0] == "a;b",
+        "the statement after the failure, with a ; in its string: {}",
+        v["statements"][2]
+    );
+
+    for s in statements {
+        let _ = query::execute(cfg(), args("pg-counted", s, false)).await;
+    }
+    ensure!(
+        runs() == 4,
+        "the control counted {} runs, not 1 + 3",
+        runs()
+    );
+    let _ = std::fs::remove_file(&counter);
+    Ok("one password run for three statements (control: one per call); a failure does not stop the rest".into())
 }
