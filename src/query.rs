@@ -222,7 +222,7 @@ pub fn render(r: &QueryResult, format: Format) -> String {
 }
 
 /// Rows for JSON: every value an exact string, SQL NULL a JSON null.
-fn json_rows(r: &QueryResult) -> Vec<Vec<serde_json::Value>> {
+pub(crate) fn json_rows(r: &QueryResult) -> Vec<Vec<serde_json::Value>> {
     r.rows
         .iter()
         .enumerate()
@@ -252,7 +252,7 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    fn failed(code: i32, note: String) -> Self {
+    pub(crate) fn failed(code: i32, note: String) -> Self {
         Self {
             code,
             data: String::new(),
@@ -264,7 +264,7 @@ impl Outcome {
     /// With `-f json` it is also data — one error object on stdout — so a
     /// caller parsing stdout learns what went wrong, not only that
     /// something did. The exit code is unchanged either way.
-    fn server(code: i32, e: &anyhow::Error, format: Format) -> Self {
+    pub(crate) fn server(code: i32, e: &anyhow::Error, format: Format) -> Self {
         let err = adit::db::ServerError::from_error(e);
         Self {
             code,

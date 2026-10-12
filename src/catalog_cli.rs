@@ -1,0 +1,567 @@
+//! `adit profiles`, `adit tables`, `adit describe`: the catalog, headless.
+//!
+//! What `adit query` left to `psql`. An agent that wanted a profile's name,
+//! a schema's tables or a table's columns had to read `config.toml` or
+//! write `information_schema` queries by hand — differently for each
+//! engine, which is exactly what adit's one interface over four engines is
+//! supposed to spare it.
+//!
+//! Three small commands over code the TUI already runs, so they cannot
+//! drift from it: the same listing queries the tree uses, and `describe`
+//! is `s` and `S` — `Db::structure` and `Db::indexes` — called the same
+//! way. The same `-g`/`-p` rules, formats and exit codes as `adit query`,
+//! and always read-only: nothing here writes, so nothing here asks to.
+
+use crate::query::{self, CANNOT_CONNECT, Format, OK, Outcome, QUERY_FAILED, USAGE};
+use adit::config::Config;
+use adit::conn::{Registry, conn_key};
+use adit::db::{Access, Db, Kind, QueryResult, Relation};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+pub const HELP: &str = "\
+adit profiles, tables, describe — the catalog without a terminal
+
+    adit profiles [-g GROUP]... [-f json|csv]
+    adit tables   [-g GROUP]... -p PROFILE [--database D] [--schema S] [-f json|csv]
+    adit describe [-g GROUP]... -p PROFILE [--database D] [--schema S] TABLE [-f json|csv]
+
+profiles lists names, group, engine, read-only and production — never a url,
+a user or a secret. tables lists names with their kind and whether this role
+can read them. describe is the tree's s and S: columns, then indexes (JSON
+only; CSV has room for the columns alone). TABLE may be schema.table.
+
+Always read-only. Exit codes as adit query: 0 ok, 1 failed, 2 could not
+connect, 3 usage.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Profiles,
+    Tables,
+    Describe(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Args {
+    pub command: Command,
+    pub profile: Option<String>,
+    pub groups: Vec<String>,
+    pub database: Option<String>,
+    pub schema: Option<String>,
+    pub format: Format,
+}
+
+/// `(database, qualifier, relation)` rows, and whether the cap cut them.
+type Listing = (Vec<(String, String, Relation)>, bool);
+
+/// `None` when the first word is not one of the three.
+pub fn parse(args: &[String]) -> Option<Result<Args, String>> {
+    let command = args.get(1).map(String::as_str)?;
+    if !matches!(command, "profiles" | "tables" | "describe") {
+        return None;
+    }
+    Some(parse_rest(command, &args[2..]))
+}
+
+fn parse_rest(command: &str, rest: &[String]) -> Result<Args, String> {
+    let (mut profile, mut database, mut schema, mut table) = (None, None, None, None);
+    let mut groups = Vec::new();
+    let mut format = Format::Json;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        let mut value = |what: &str| it.next().cloned().ok_or(format!("{a} needs {what}"));
+        match a.as_str() {
+            "-p" | "--profile" => profile = Some(value("a name")?),
+            "-g" | "--group" => groups.push(value("a name")?),
+            "--database" => database = Some(value("a name")?),
+            "--schema" => schema = Some(value("a name")?),
+            "-f" | "--format" => {
+                format = match value("json or csv")?.as_str() {
+                    "json" => Format::Json,
+                    "csv" => Format::Csv,
+                    other => return Err(format!("unknown format {other:?}; json or csv")),
+                };
+            }
+            "-h" | "--help" => return Err(HELP.to_string()),
+            other if other.starts_with('-') && other.len() > 1 => {
+                return Err(format!("unknown option {other:?}\n\n{HELP}"));
+            }
+            other if command == "describe" && table.is_none() => table = Some(other.to_string()),
+            other => return Err(format!("unexpected {other:?}\n\n{HELP}")),
+        }
+    }
+    let command = match command {
+        "profiles" => Command::Profiles,
+        "tables" => Command::Tables,
+        _ => Command::Describe(table.ok_or(format!("describe needs a table\n\n{HELP}"))?),
+    };
+    if command != Command::Profiles && profile.is_none() {
+        return Err(format!("give -p: which profile\n\n{HELP}"));
+    }
+    Ok(Args {
+        command,
+        profile,
+        groups,
+        database,
+        schema,
+        format,
+    })
+}
+
+/// Against the user's config, printing as `adit query` does.
+pub async fn run(args: Args) -> i32 {
+    let cfg = match Config::load(&Config::path()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("adit: {e:#}");
+            return CANNOT_CONNECT;
+        }
+    };
+    let out = execute(cfg, args).await;
+    for n in &out.notes {
+        eprintln!("adit: {n}");
+    }
+    if !out.data.is_empty() {
+        println!("{}", out.data);
+    }
+    out.code
+}
+
+/// The same, against a config the caller supplies — for the checks.
+pub async fn execute(cfg: Config, args: Args) -> Outcome {
+    let (cfg, _) = match cfg.scoped(&args.groups, args.profile.as_deref()) {
+        Ok(x) => x,
+        Err(e) => return Outcome::failed(USAGE, format!("{e:#}")),
+    };
+    if args.command == Command::Profiles {
+        return profiles(&cfg, args.format);
+    }
+    let name = match cfg.select(args.profile.as_deref()) {
+        Ok((n, _)) => n.to_owned(),
+        Err(e) => return Outcome::failed(USAGE, format!("{e:#}")),
+    };
+    let home_database = cfg
+        .profiles
+        .get(&name)
+        .map(|p| p.database.clone())
+        .unwrap_or_default();
+    // reading the catalog never needs to write, whatever the profile says
+    let mut reg = Registry::new(cfg).read_only();
+    if !args.groups.is_empty() {
+        reg = reg.scope(args.groups.clone());
+    }
+    let db = match reg.acquire(&name).await {
+        Ok(db) => db,
+        Err(e) => return Outcome::server(CANNOT_CONNECT, &e, args.format),
+    };
+    // On Postgres another database is another connection, opened the way
+    // the tree opens one, so the access level carries over by construction.
+    let db = match (&args.database, db.connected_database()) {
+        (Some(d), Some(bound)) if d != bound => {
+            match reg.acquire(&conn_key(&name, Some(d))).await {
+                Ok(other) => other,
+                Err(e) => return Outcome::server(CANNOT_CONNECT, &e, args.format),
+            }
+        }
+        _ => db,
+    };
+    let out = match &args.command {
+        Command::Tables => tables(&db, &args).await,
+        Command::Describe(table) => describe(&db, &args, table, &home_database).await,
+        Command::Profiles => unreachable!("answered above without a connection"),
+    };
+    db.close().await;
+    out
+}
+
+/// Names and what they are, from the config alone: nothing connects, and
+/// nothing that locates or unlocks a database is printed.
+fn profiles(cfg: &Config, format: Format) -> Outcome {
+    let reg = Registry::new(cfg.clone());
+    let rows: Vec<Vec<Value>> = cfg
+        .profiles
+        .iter()
+        .map(|(name, p)| {
+            vec![
+                json!(name),
+                json!(p.group),
+                json!(adit::config_edit::backend_name(p.backend)),
+                json!(reg.access_for(name) == Access::ReadOnly),
+                json!(reg.is_production(name)),
+            ]
+        })
+        .collect();
+    let keys = ["name", "group", "backend", "read_only", "production"];
+    Outcome {
+        code: OK,
+        data: render_records("profiles", &keys, &rows, format, json!({})),
+        notes: Vec::new(),
+    }
+}
+
+async fn tables(db: &Arc<Db>, args: &Args) -> Outcome {
+    let has_schemas = db.capabilities().has_schemas;
+    if args.schema.is_some() && !has_schemas {
+        return Outcome::failed(
+            USAGE,
+            "this engine has no schemas; --database names where the tables are".into(),
+        );
+    }
+    let listed: anyhow::Result<Listing> = match (&args.schema, &args.database) {
+        // one level, the way the tree lists it
+        (Some(schema), _) => db.tables(schema).await.map(|rs| {
+            (
+                rs.into_iter()
+                    .map(|r| (database_of(db, args), schema.clone(), r))
+                    .collect(),
+                false,
+            )
+        }),
+        (None, Some(d)) if !has_schemas => db.tables(d).await.map(|rs| {
+            (
+                rs.into_iter().map(|r| (d.clone(), d.clone(), r)).collect(),
+                false,
+            )
+        }),
+        // everything this connection can see, the way the picker lists it
+        _ => db.all_tables().await,
+    };
+    let (rows, truncated) = match listed {
+        Ok(x) => x,
+        Err(e) => return Outcome::server(QUERY_FAILED, &e, args.format),
+    };
+    let records: Vec<Vec<Value>> = rows
+        .into_iter()
+        .map(|(database, qualifier, r)| {
+            let (kind, parts) = kind_of(r.kind);
+            vec![
+                json!(database),
+                // the schema where there is one; on the two-level engines
+                // the qualifier is the database again, which says nothing
+                if has_schemas {
+                    json!(qualifier)
+                } else {
+                    Value::Null
+                },
+                json!(r.name),
+                json!(kind),
+                json!(parts),
+                json!(r.readable),
+            ]
+        })
+        .collect();
+    let keys = [
+        "database",
+        "schema",
+        "name",
+        "kind",
+        "partitions",
+        "readable",
+    ];
+    let mut notes = Vec::new();
+    if truncated {
+        notes.push(
+            "the list hit the row cap and is incomplete; narrow it with --database or --schema"
+                .into(),
+        );
+    }
+    Outcome {
+        code: OK,
+        data: render_records(
+            "tables",
+            &keys,
+            &records,
+            args.format,
+            json!({ "truncated": truncated }),
+        ),
+        notes,
+    }
+}
+
+/// `s` and `S`: the very calls the tree makes, so this is what the TUI
+/// shows, as data.
+async fn describe(db: &Arc<Db>, args: &Args, table: &str, home_database: &str) -> Outcome {
+    let has_schemas = db.capabilities().has_schemas;
+    // `schema.table`, unless --schema said it already
+    let (qualifier, table) = match (args.schema.as_deref(), table.split_once('.')) {
+        (Some(s), _) => (s.to_owned(), table.to_owned()),
+        (None, Some((q, t))) => (q.to_owned(), t.to_owned()),
+        (None, None) if has_schemas => ("public".to_owned(), table.to_owned()),
+        (None, None) => match args
+            .database
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .or(Some(home_database).filter(|d| !d.is_empty()))
+        {
+            Some(d) => (d.to_owned(), table.to_owned()),
+            None => {
+                return Outcome::failed(
+                    USAGE,
+                    "which database? give --database, or database.table".into(),
+                );
+            }
+        },
+    };
+    let columns = match db.structure(&qualifier, &table).await {
+        Ok(r) => r,
+        Err(e) => return Outcome::server(QUERY_FAILED, &e, args.format),
+    };
+    if columns.rows.is_empty() {
+        return Outcome::failed(QUERY_FAILED, format!("no table {table} in {qualifier}"));
+    }
+    let indexes = match db.indexes(&qualifier, &table).await {
+        Ok(r) => r,
+        Err(e) => return Outcome::server(QUERY_FAILED, &e, args.format),
+    };
+    match args.format {
+        Format::Json => Outcome {
+            code: OK,
+            data: serde_json::to_string_pretty(&json!({
+                "table": table,
+                "qualifier": qualifier,
+                "columns": objects(&columns),
+                "indexes": objects(&indexes),
+            }))
+            .unwrap_or_default(),
+            notes: Vec::new(),
+        },
+        Format::Csv => Outcome {
+            code: OK,
+            data: query::render(&columns, Format::Csv),
+            notes: vec!["CSV holds the columns only; -f json has the indexes too".into()],
+        },
+    }
+}
+
+/// A result as one object per row, keyed by its column names, with SQL
+/// NULL as JSON null.
+fn objects(r: &QueryResult) -> Vec<Value> {
+    query::json_rows(r)
+        .into_iter()
+        .map(|row| {
+            Value::Object(
+                r.columns
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .zip(row)
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn database_of(db: &Db, args: &Args) -> String {
+    db.connected_database()
+        .map(str::to_owned)
+        .or_else(|| args.database.clone())
+        .unwrap_or_default()
+}
+
+/// The spelling for callers: a word, and the partition count apart from
+/// it rather than folded into a label.
+fn kind_of(k: Kind) -> (&'static str, Option<u32>) {
+    match k {
+        Kind::Table => ("table", None),
+        Kind::View => ("view", None),
+        Kind::MaterializedView => ("materialized view", None),
+        Kind::Foreign => ("foreign", None),
+        Kind::Partitioned { parts } => ("partitioned", Some(parts)),
+    }
+}
+
+/// Records as JSON objects under `key`, beside `extra`, or as CSV with a
+/// header. Values are already JSON; CSV writes null as an empty field.
+fn render_records(
+    key: &str,
+    keys: &[&str],
+    rows: &[Vec<Value>],
+    format: Format,
+    extra: Value,
+) -> String {
+    match format {
+        Format::Json => {
+            let mut body = extra;
+            body[key] = Value::Array(
+                rows.iter()
+                    .map(|r| {
+                        Value::Object(
+                            keys.iter()
+                                .map(|k| (*k).to_string())
+                                .zip(r.iter().cloned())
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+            );
+            serde_json::to_string_pretty(&body).unwrap_or_default()
+        }
+        Format::Csv => {
+            let text = |v: &Value| match v {
+                Value::Null => String::new(),
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let as_result = QueryResult {
+                columns: keys
+                    .iter()
+                    .map(|k| ((*k).to_string(), String::new()))
+                    .collect(),
+                rows: rows.iter().map(|r| r.iter().map(text).collect()).collect(),
+                ..QueryResult::default()
+            };
+            query::render(&as_result, Format::Csv)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(rest: &[&str]) -> Vec<String> {
+        std::iter::once("adit".to_string())
+            .chain(rest.iter().map(|s| (*s).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn the_three_commands_parse_and_nothing_else_is_taken() {
+        assert!(parse(&argv(&["query", "SELECT 1"])).is_none());
+        let a = parse(&argv(&[
+            "describe",
+            "-p",
+            "pg",
+            "-g",
+            "dev",
+            "audit.events",
+            "-f",
+            "csv",
+        ]))
+        .expect("describe")
+        .expect("valid");
+        assert_eq!(a.command, Command::Describe("audit.events".into()));
+        assert_eq!(
+            (a.profile.as_deref(), a.groups.as_slice(), a.format),
+            (Some("pg"), &["dev".to_string()][..], Format::Csv)
+        );
+        assert!(
+            parse(&argv(&["tables"])).expect("tables").is_err(),
+            "tables without -p"
+        );
+        assert!(
+            parse(&argv(&["profiles"])).expect("profiles").is_ok(),
+            "profiles needs no -p"
+        );
+    }
+
+    /// Names, never what locates or unlocks a database.
+    #[test]
+    fn profiles_print_no_url_user_or_secret() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [profiles.live]
+            backend = "postgres"
+            url = "postgres://reader:hunter2@db.internal:5432/app"
+            user = "reader"
+            password_command = "pass show db/live"
+            group = "prod"
+            "#,
+        )
+        .expect("parse");
+        let out = profiles(&cfg, Format::Json);
+        for leak in ["hunter2", "reader", "db.internal", "pass show", "5432"] {
+            assert!(
+                !out.data.contains(leak),
+                "{leak} reached the output:\n{}",
+                out.data
+            );
+        }
+        let v: Value = serde_json::from_str(&out.data).expect("json");
+        assert_eq!(v["profiles"][0]["name"], "live");
+        assert_eq!(v["profiles"][0]["group"], "prod");
+        assert_eq!(v["profiles"][0]["backend"], "postgres");
+    }
+
+    /// SQLite is the fourth engine and not in `--query-check`, so all three
+    /// commands run against a real file here.
+    #[tokio::test]
+    async fn sqlite_through_all_three() {
+        let dir = std::env::temp_dir().join(format!("adit-catalog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("c.db");
+        std::fs::File::create(&path).expect("create");
+        {
+            let db = Db::sqlite(&path.to_string_lossy(), Access::ReadWrite)
+                .await
+                .expect("open");
+            for s in [
+                "CREATE TABLE orders (id INTEGER PRIMARY KEY, note TEXT)",
+                "CREATE VIEW recent AS SELECT id FROM orders",
+                "CREATE INDEX orders_note ON orders (note)",
+            ] {
+                db.query(s).await.expect("setup");
+            }
+            db.close().await;
+        }
+        let cfg: Config = toml::from_str(&format!(
+            "[profiles.lite]\nbackend = \"sqlite\"\nurl = \"{}\"\n",
+            path.display()
+        ))
+        .expect("parse");
+        let run = |cmd: Command| {
+            execute(
+                cfg.clone(),
+                Args {
+                    command: cmd,
+                    profile: Some("lite".into()),
+                    groups: Vec::new(),
+                    database: Some("main".into()),
+                    schema: None,
+                    format: Format::Json,
+                },
+            )
+        };
+
+        let out = run(Command::Tables).await;
+        assert_eq!(out.code, OK, "{:?}", out.notes);
+        let v: Value = serde_json::from_str(&out.data).expect("json");
+        let kinds: Vec<(String, String)> = v["tables"]
+            .as_array()
+            .expect("tables")
+            .iter()
+            .map(|t| {
+                (
+                    t["name"].as_str().unwrap_or("").into(),
+                    t["kind"].as_str().unwrap_or("").into(),
+                )
+            })
+            .collect();
+        assert!(
+            kinds.contains(&("orders".into(), "table".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&("recent".into(), "view".into())),
+            "{kinds:?}"
+        );
+
+        let out = run(Command::Describe("orders".into())).await;
+        assert_eq!(out.code, OK, "{:?}", out.notes);
+        let v: Value = serde_json::from_str(&out.data).expect("json");
+        assert_eq!(v["columns"][0]["name"], "id");
+        assert!(
+            v["indexes"]
+                .as_array()
+                .is_some_and(|i| i.iter().any(|x| x["name"] == "orders_note")),
+            "{}",
+            v["indexes"]
+        );
+
+        let out = run(Command::Describe("missing".into())).await;
+        assert_eq!(
+            out.code, QUERY_FAILED,
+            "a missing table must fail, not print nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

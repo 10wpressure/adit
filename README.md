@@ -209,6 +209,24 @@ caller can branch on the SQLSTATE rather than on wording. There is no
 `--password`: passing one would put it in your shell history and the
 process table, so adit refuses it and says where it should have gone.
 
+The catalog has three commands of its own, so nobody has to read the
+config or write `information_schema` queries, differently for each engine:
+
+```
+adit profiles -g dev                       name, group, engine, read-only, production
+adit tables -g dev -p pg-dev --schema public
+adit describe -g dev -p pg-dev orders      columns, then indexes
+```
+
+`profiles` reads the config and prints no url, user or secret, and
+connects nowhere. `tables` gives each name with its `kind` (table, view,
+materialized view, foreign, partitioned with a partition count) and
+whether this role can read it. `describe` is the tree's `s` and `S` — the
+same calls — as JSON; `schema.table` works too. `--database` reaches
+another Postgres database through the same verifying constructor the
+tree uses. Same `-g`, `-p`, `-f` and exit codes as `adit query`, and
+always read-only.
+
 ## Keys
 
 Space is the leader — not `^B` or `^P`, which tmux and Zellij take before

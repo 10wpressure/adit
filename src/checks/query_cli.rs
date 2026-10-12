@@ -80,6 +80,14 @@ pub async fn query_check() -> Result<()> {
         }
     }
 
+    match catalog().await {
+        Ok(note) => println!("  {:<12} PASS ({note})", "catalog"),
+        Err(why) => {
+            println!("  {:<12} FAIL ({why:#})", "catalog");
+            failures += 1;
+        }
+    }
+
     match nulls().await {
         Ok(note) => println!("  {:<12} PASS ({note})", "null"),
         Err(why) => {
@@ -432,4 +440,108 @@ async fn nulls() -> Result<String> {
         );
     }
     Ok("NULL, 'NULL' and '' distinct on all three; big integers and decimals exact".into())
+}
+
+/// `adit profiles`, `tables` and `describe` against the real servers: the
+/// seeded table and view are listed with their kinds, `describe` gives the
+/// columns and indexes `s` and `S` show, Postgres `--database` reaches
+/// another database, and `profiles` prints nothing that locates or unlocks
+/// one.
+async fn catalog() -> Result<String> {
+    use crate::catalog_cli::{Args as CArgs, Command, execute};
+    let cargs = |command: Command, profile: Option<&str>, database: Option<&str>| CArgs {
+        command,
+        profile: profile.map(str::to_string),
+        groups: Vec::new(),
+        database: database.map(str::to_string),
+        schema: None,
+        format: Format::Json,
+    };
+
+    let out = execute(dev_config(), cargs(Command::Profiles, None, None)).await;
+    ensure!(out.code == query::OK, "profiles exited {}", out.code);
+    for leak in ["127.0.0.1", "printf", "adit:adit", "password"] {
+        ensure!(!out.data.contains(leak), "profiles printed {leak:?}");
+    }
+
+    for (profile, database, index) in [
+        ("pg-dev", None, "orders_user_id_idx"),
+        ("my-dev", Some("adit_dev"), "orders_user_id_idx"),
+        ("ch-dev", Some("adit_dev"), "(sorting key)"),
+    ] {
+        let out = execute(
+            dev_config(),
+            cargs(Command::Tables, Some(profile), database),
+        )
+        .await;
+        ensure!(
+            out.code == query::OK,
+            "{profile}: tables exited {} {:?}",
+            out.code,
+            out.notes
+        );
+        let v: serde_json::Value = serde_json::from_str(&out.data)?;
+        let kind = |n: &str| {
+            v["tables"]
+                .as_array()
+                .and_then(|t| t.iter().find(|r| r["name"] == n))
+                .map(|r| r["kind"].clone())
+        };
+        ensure!(
+            kind("orders") == Some("table".into()),
+            "{profile}: orders is {:?}",
+            kind("orders")
+        );
+        ensure!(
+            kind("recent_orders") == Some("view".into()),
+            "{profile}: recent_orders is {:?} (has the seed run?)",
+            kind("recent_orders")
+        );
+
+        let out = execute(
+            dev_config(),
+            cargs(Command::Describe("orders".into()), Some(profile), database),
+        )
+        .await;
+        ensure!(
+            out.code == query::OK,
+            "{profile}: describe exited {} {:?}",
+            out.code,
+            out.notes
+        );
+        let v: serde_json::Value = serde_json::from_str(&out.data)?;
+        ensure!(
+            v["columns"][0]["name"] == "id",
+            "{profile}: first column {:?}",
+            v["columns"][0]
+        );
+        ensure!(
+            v["indexes"]
+                .as_array()
+                .is_some_and(|i| i.iter().any(|x| x["name"] == index)),
+            "{profile}: {index} not among {}",
+            v["indexes"]
+        );
+    }
+
+    // another Postgres database is another connection, opened like the tree's
+    let out = execute(
+        dev_config(),
+        cargs(Command::Tables, Some("pg-dev"), Some("postgres")),
+    )
+    .await;
+    ensure!(
+        out.code == query::OK,
+        "pg-dev --database postgres exited {} {:?}",
+        out.code,
+        out.notes
+    );
+    let v: serde_json::Value = serde_json::from_str(&out.data)?;
+    ensure!(
+        v["tables"]
+            .as_array()
+            .is_some_and(|t| t.iter().all(|r| r["database"] == "postgres")),
+        "--database postgres listed another database's tables"
+    );
+    Ok("profiles leak nothing; tables and describe on all three; pg --database reaches another database".into())
 }

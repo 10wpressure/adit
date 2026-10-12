@@ -2,6 +2,7 @@
 // assert, and the deny exists for the running application
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+mod catalog_cli;
 mod checks;
 mod demo;
 mod query;
@@ -19,6 +20,8 @@ adit — a terminal SQL client for MySQL, PostgreSQL, ClickHouse and SQLite
 
     adit [-p PROFILE] [-g GROUP]... [--read-only] [--sql TEXT | --sql-file PATH]
     adit query ...        run one statement and print it (adit query --help)
+    adit profiles|tables|describe ...
+                          the catalog without a terminal (adit tables --help)
     adit --demo           a small sample database, no config, no server
     adit --dump           print the catalog and a sample query
     adit --key-probe      report what your terminal sends, for a bug report
@@ -76,14 +79,7 @@ async fn main() -> Result<()> {
     // Before anything opens a connection: `query` builds its own registry,
     // because the TUI's survivable-failure handling and its no-config dev
     // fallback are both wrong for a caller that is a program.
-    if let Some(parsed) = query::parse(&args) {
-        let code = match parsed {
-            Ok(a) => query::run(a).await,
-            Err(why) => {
-                eprintln!("{why}");
-                query::USAGE
-            }
-        };
+    if let Some(code) = subcommand(&args).await {
         std::process::exit(code);
     }
 
@@ -176,6 +172,28 @@ async fn main() -> Result<()> {
 }
 
 /// Value of `--name value`, if present.
+/// `adit query` and the catalog commands, which run without a terminal and
+/// exit with their own code. `None` when the arguments are for the TUI.
+async fn subcommand(args: &[String]) -> Option<i32> {
+    if let Some(parsed) = catalog_cli::parse(args) {
+        return Some(match parsed {
+            Ok(a) => catalog_cli::run(a).await,
+            Err(why) => {
+                eprintln!("{why}");
+                query::USAGE
+            }
+        });
+    }
+    let parsed = query::parse(args)?;
+    Some(match parsed {
+        Ok(a) => query::run(a).await,
+        Err(why) => {
+            eprintln!("{why}");
+            query::USAGE
+        }
+    })
+}
+
 /// Every value of a flag that may be given more than once.
 fn flags(args: &[String], names: &[&str]) -> Vec<String> {
     args.windows(2)
@@ -202,7 +220,10 @@ type Opened = (Registry, String, Result<Arc<Db>>, Settings);
 /// The subcommand has its own help and its own options; answering with
 /// the global one would hide them.
 fn wants_global_help(args: &[String]) -> bool {
-    args.iter().any(|a| a == "-h" || a == "--help") && query::parse(args).is_none()
+    // a subcommand's --help is that subcommand's
+    args.iter().any(|a| a == "-h" || a == "--help")
+        && query::parse(args).is_none()
+        && catalog_cli::parse(args).is_none()
 }
 
 /// `--sql TEXT` or `--sql-file PATH`, for a caller that has a statement
@@ -446,6 +467,8 @@ mod tests {
         assert!(wants_global_help(&argv(&["-h"])));
         assert!(!wants_global_help(&argv(&[])));
         assert!(!wants_global_help(&argv(&["-p", "pg-dev"])));
+        assert!(!wants_global_help(&argv(&["tables", "--help"])));
+        assert!(!wants_global_help(&argv(&["describe", "-h"])));
         // -g is repeatable, under either spelling
         let args = argv(&["-g", "dev", "-p", "x", "--group", "demo"]);
         assert_eq!(flags(&args, &["-g", "--group"]), ["dev", "demo"]);
