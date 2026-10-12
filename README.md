@@ -189,7 +189,11 @@ likes and the database will not change.
 
 Values are strings, in JSON as everywhere else: a `Decimal(38, 18)` or a
 `UInt64` does not survive a JSON number, and a model reasoning over a
-rounded figure is the failure this project exists to prevent. The output
+rounded figure is the failure this project exists to prevent. The one
+exception is SQL NULL, which is JSON `null` — so a NULL, the text `"NULL"`
+and an empty string `""` are three different things, as they are in the
+database. CSV has no agreed spelling for NULL and keeps writing `NULL`;
+`adit query -f csv` says so on stderr when the output contains one. The output
 carries its own caveats — `truncated`, `cancelled` and a `caveats` array
 that is always present — because an agent handed a capped result silently
 will reason over it confidently.

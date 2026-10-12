@@ -232,7 +232,10 @@ impl PgDb {
                 out.truncated = true;
                 break;
             }
-            out.rows.push(cells);
+            let nulls = (0..out.columns.len())
+                .filter(|&i| is_null(row, i))
+                .collect();
+            out.push_row(cells, nulls);
         }
         Ok(out)
     }
@@ -380,9 +383,13 @@ const FROM_RELATIONS: &str = "FROM pg_class c \
 
 /// Values become text without passing through `f64`; numerics keep their
 /// exact decimal representation.
-fn cell_to_string(row: &PgRow, i: usize) -> String {
+fn is_null(row: &PgRow, i: usize) -> bool {
     use sqlx::ValueRef;
-    if row.try_get_raw(i).is_ok_and(|v| v.is_null()) {
+    row.try_get_raw(i).is_ok_and(|v| v.is_null())
+}
+
+fn cell_to_string(row: &PgRow, i: usize) -> String {
+    if is_null(row, i) {
         return "NULL".into();
     }
     if let Ok(v) = row.try_get::<String, _>(i) {

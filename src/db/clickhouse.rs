@@ -183,7 +183,8 @@ impl ClickHouseDb {
                             out.truncated = true;
                             break;
                         }
-                        out.rows.push(cells);
+                        let nulls = (0..vals.len()).filter(|&i| vals[i].is_null()).collect();
+                        out.push_row(cells, nulls);
                     }
                 }
             }

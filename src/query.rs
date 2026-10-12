@@ -203,8 +203,11 @@ pub fn render(r: &QueryResult, format: Format) -> String {
                 "columns": columns,
                 // strings, always: a Decimal(38, 18) does not survive a
                 // JSON number, and an agent reasoning over a rounded
-                // figure is the failure this whole project exists to avoid
-                "rows": r.rows,
+                // figure is the failure this whole project exists to avoid.
+                // Except SQL NULL, which is JSON null — the grid's `NULL`
+                // is also what the text `NULL` reads, and a program must
+                // be able to tell them apart.
+                "rows": json_rows(r),
                 "row_count": r.rows.len(),
                 "truncated": r.truncated,
                 "cancelled": r.cancelled,
@@ -216,6 +219,26 @@ pub fn render(r: &QueryResult, format: Format) -> String {
             serde_json::to_string_pretty(&body).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
         }
     }
+}
+
+/// Rows for JSON: every value an exact string, SQL NULL a JSON null.
+fn json_rows(r: &QueryResult) -> Vec<Vec<serde_json::Value>> {
+    r.rows
+        .iter()
+        .enumerate()
+        .map(|(ri, row)| {
+            row.iter()
+                .enumerate()
+                .map(|(ci, cell)| {
+                    if r.is_null(ri, ci) {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::Value::String(cell.clone())
+                    }
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// What a run produced. The split is structural rather than a convention
@@ -337,10 +360,20 @@ pub async fn execute(cfg: Config, args: Args) -> Outcome {
                     // beside the data rather than inside it — JSON carries
                     // it as a field
                     notes: match args.format {
-                        Format::Csv => adit::ui::csv::caveats(&r)
-                            .into_iter()
-                            .map(str::to_string)
-                            .collect(),
+                        Format::Csv => {
+                            let mut n: Vec<String> = adit::ui::csv::caveats(&r)
+                                .into_iter()
+                                .map(str::to_string)
+                                .collect();
+                            if r.nulls.iter().any(|row| !row.is_empty()) {
+                                n.push(
+                                    "SQL NULL is written as NULL, the same as the text NULL; \
+                                     use -f json, where it is null, if the difference matters"
+                                        .into(),
+                                );
+                            }
+                            n
+                        }
                         Format::Json => Vec::new(),
                     },
                 },
@@ -528,6 +561,33 @@ mod tests {
             "CSV printed an error as if it were rows"
         );
         assert_eq!(csv.notes, json.notes);
+    }
+
+    /// SQLite is the fourth engine and not in `--query-check`, so the same
+    /// three values go through a real SQLite file here.
+    #[tokio::test]
+    async fn sqlite_keeps_null_apart_from_the_text_null() {
+        let dir = std::env::temp_dir().join(format!("adit-null-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("n.db");
+        std::fs::File::create(&path).expect("create");
+        let db = adit::db::Db::sqlite(&path.to_string_lossy(), adit::db::Access::ReadWrite)
+            .await
+            .expect("open");
+        let r = db
+            .query("SELECT NULL AS v UNION ALL SELECT 'NULL' UNION ALL SELECT ''")
+            .await
+            .expect("query");
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let v: serde_json::Value = serde_json::from_str(&render(&r, Format::Json)).expect("json");
+        let col: Vec<serde_json::Value> = v["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| row[0].clone())
+            .collect();
+        assert_eq!(col, [serde_json::Value::Null, "NULL".into(), "".into()]);
     }
 
     #[test]

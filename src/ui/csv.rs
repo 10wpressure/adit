@@ -12,7 +12,11 @@
 //! export inherits exactly what the display knows, and three things it
 //! does not:
 //!
-//! - a real `NULL` and the four-character string `NULL` are the same here
+//! - a real `NULL` and the four-character string `NULL` are the same here.
+//!   The result does know which is which (`QueryResult::nulls`), and
+//!   `adit query -f json` says so with a JSON null; CSV has no spelling of
+//!   NULL every reader agrees on, so it keeps `NULL` and `adit query` warns
+//!   on stderr when the output contains one
 //! - a cell cut by the retention cap carries `…[truncated]` and is not the
 //!   value the server sent
 //! - a result stopped by the row cap or by `esc` is a prefix
@@ -110,6 +114,7 @@ mod tests {
             truncated: false,
             cancelled: false,
             cancel_error: None,
+            nulls: Vec::new(),
         }
     }
 

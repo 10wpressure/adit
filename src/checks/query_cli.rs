@@ -80,6 +80,14 @@ pub async fn query_check() -> Result<()> {
         }
     }
 
+    match nulls().await {
+        Ok(note) => println!("  {:<12} PASS ({note})", "null"),
+        Err(why) => {
+            println!("  {:<12} FAIL ({why:#})", "null");
+            failures += 1;
+        }
+    }
+
     match scope().await {
         Ok(note) => println!("  {:<12} PASS ({note})", "-g"),
         Err(why) => {
@@ -361,4 +369,67 @@ async fn scope() -> Result<String> {
         "inside answers, outside refused before connecting, unknown group lists the real ones"
             .into(),
     )
+}
+
+/// SQL NULL, the text `NULL` and an empty string, in one nullable text
+/// column, must come out as three different things — they used to be two,
+/// with NULL and `"NULL"` identical and `caveats` empty, which is a wrong
+/// answer nothing flags. In the same query, a large integer and a decimal
+/// stay exact strings: the fix for NULL must not loosen the rule that kept
+/// those right.
+async fn nulls() -> Result<String> {
+    let cases = [
+        (
+            "pg-dev",
+            "SELECT k, v, 9007199254740993::bigint AS big, 123.456000::numeric(12,6) AS money FROM \
+             (SELECT 1 AS k, NULL::text AS v UNION ALL SELECT 2, 'NULL' UNION ALL SELECT 3, '') t \
+             ORDER BY k",
+        ),
+        (
+            "my-dev",
+            "SELECT k, v, CAST(9007199254740993 AS SIGNED) AS big, CAST(123.456 AS DECIMAL(12,6)) AS money FROM \
+             (SELECT 1 AS k, CAST(NULL AS CHAR(4)) AS v UNION ALL SELECT 2, 'NULL' UNION ALL SELECT 3, '') t \
+             ORDER BY k",
+        ),
+        (
+            "ch-dev",
+            "SELECT k, v, toInt64(9007199254740993) AS big, toDecimal64(123.456, 6) AS money FROM \
+             (SELECT arrayJoin([(1, CAST(NULL, 'Nullable(String)')), (2, 'NULL'), (3, '')]) AS p, \
+              p.1 AS k, p.2 AS v) ORDER BY k",
+        ),
+    ];
+    for (profile, sql) in cases {
+        let out = query::execute(dev_config(), args(profile, sql, false)).await;
+        ensure!(
+            out.code == query::OK,
+            "{profile}: exited {} ({:?})",
+            out.code,
+            out.notes
+        );
+        let v: serde_json::Value = serde_json::from_str(&out.data)?;
+        let col = |i: usize| -> Vec<serde_json::Value> {
+            v["rows"]
+                .as_array()
+                .map(|rows| rows.iter().map(|r| r[i].clone()).collect())
+                .unwrap_or_default()
+        };
+        ensure!(
+            col(1) == [serde_json::Value::Null, "NULL".into(), "".into()],
+            "{profile}: NULL, 'NULL' and '' came out as {:?}",
+            col(1)
+        );
+        ensure!(
+            col(2).iter().all(|c| c == "9007199254740993"),
+            "{profile}: the large integer was not kept exact: {:?}",
+            col(2)
+        );
+        ensure!(
+            col(3)
+                .iter()
+                .all(|c| c.as_str().is_some_and(|s| s.starts_with("123.456"))),
+            "{profile}: the decimal was not a string: {:?}",
+            col(3)
+        );
+    }
+    Ok("NULL, 'NULL' and '' distinct on all three; big integers and decimals exact".into())
 }

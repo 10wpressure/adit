@@ -205,7 +205,10 @@ impl MySqlDb {
                 out.truncated = true;
                 break;
             }
-            out.rows.push(cells);
+            let nulls = (0..out.columns.len())
+                .filter(|&i| is_null(row, i))
+                .collect();
+            out.push_row(cells, nulls);
         }
         Ok(out)
     }
@@ -318,9 +321,13 @@ impl MySqlDb {
 /// concerned.
 const KIND: &str = "IF(table_type IN ('VIEW', 'SYSTEM VIEW'), 'view', 'table')";
 
-fn cell_to_string(row: &MySqlRow, i: usize, declared: &str) -> String {
+fn is_null(row: &MySqlRow, i: usize) -> bool {
     use sqlx::ValueRef;
-    if row.try_get_raw(i).is_ok_and(|v| v.is_null()) {
+    row.try_get_raw(i).is_ok_and(|v| v.is_null())
+}
+
+fn cell_to_string(row: &MySqlRow, i: usize, declared: &str) -> String {
+    if is_null(row, i) {
         return "NULL".into();
     }
     // MySQL sends BOOLEAN as TINYINT(1), so an integer probe would win and

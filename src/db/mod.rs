@@ -97,6 +97,28 @@ pub struct QueryResult {
     /// may still be running server-side, which the user has to be told: a
     /// missing privilege looks exactly like a successful cancel from here.
     pub cancel_error: Option<String>,
+    /// Per row, the columns whose value is SQL NULL. The cell itself reads
+    /// `NULL` for the grid, which is what a person wants to see — and is
+    /// also exactly what the *text* `NULL` reads, so anything that hands
+    /// rows to a program has to ask here instead. Empty for a row with no
+    /// NULLs, which costs nothing; rows built without it have none.
+    pub nulls: Vec<Vec<usize>>,
+}
+
+impl QueryResult {
+    /// Add a row and the columns of it that are NULL, keeping the two in
+    /// step. The only way the engines add a row, so they cannot drift.
+    pub fn push_row(&mut self, cells: Vec<String>, nulls: Vec<usize>) {
+        self.nulls.resize_with(self.rows.len(), Vec::new);
+        self.rows.push(cells);
+        self.nulls.push(nulls);
+    }
+
+    /// Whether `row`, `col` is SQL NULL, as opposed to a value that reads
+    /// `NULL`.
+    pub fn is_null(&self, row: usize, col: usize) -> bool {
+        self.nulls.get(row).is_some_and(|n| n.contains(&col))
+    }
 }
 
 /// What an engine can and cannot do, so the UI never branches on engine.
@@ -702,6 +724,24 @@ mod backend_tests {
             "mysql://…@host:3306/db?ssl-mode=REQUIRED"
         );
         assert!(!redact_url("postgres://u:secret@h/d").contains("secret"));
+    }
+}
+
+#[cfg(test)]
+mod null_tests {
+    use super::*;
+
+    /// Rows added without null information (fixtures, older paths) must
+    /// not shift which later row a NULL belongs to.
+    #[test]
+    fn nulls_stay_with_their_row() {
+        let mut r = QueryResult::default();
+        r.rows.push(vec!["a".into()]);
+        r.push_row(vec!["NULL".into(), "NULL".into()], vec![0]);
+        assert!(!r.is_null(0, 0), "a row added without nulls has none");
+        assert!(r.is_null(1, 0), "the SQL NULL");
+        assert!(!r.is_null(1, 1), "the text NULL");
+        assert!(!r.is_null(9, 0), "past the end is not null");
     }
 }
 

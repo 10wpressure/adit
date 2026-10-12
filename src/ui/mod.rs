@@ -120,7 +120,9 @@ enum Work {
     /// without querying anything.
     PreviewDue(u64, Preview),
     /// a preview's columns, for the table it was asked about
-    Previewed(Preview, Result<QueryResult, String>),
+    /// boxed like `Query`: a result is the one large thing a message
+    /// carries, and every message is the size of the largest
+    Previewed(Preview, Box<Result<QueryResult, String>>),
     /// a profile was written, or could not be: the name, or why not
     ProfileSaved(Result<String, String>),
     /// a query outcome, success or failure — the one thing that clears
@@ -1006,7 +1008,10 @@ fn preview_due(app: &mut App, generation: u64, what: &Preview, tx: &mpsc::Sender
             .await
             .map_err(|e| format!("{e:#}"));
         let _ = tx
-            .send(Msg::Work(Origin::anywhere(), Work::Previewed(what, reply)))
+            .send(Msg::Work(
+                Origin::anywhere(),
+                Work::Previewed(what, Box::new(reply)),
+            ))
             .await;
     });
 }
@@ -1283,7 +1288,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
     match work {
         Work::PreviewDue(generation, what) => return preview_due(app, generation, &what, tx),
         Work::Previewed(what, reply) => {
-            app.previews.insert(what, reply);
+            app.previews.insert(what, *reply);
             return;
         }
         _ => {}

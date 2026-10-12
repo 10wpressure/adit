@@ -174,7 +174,10 @@ impl SqliteDb {
                 out.truncated = true;
                 break;
             }
-            out.rows.push(cells);
+            let nulls = (0..out.columns.len())
+                .filter(|&i| is_null(row, i))
+                .collect();
+            out.push_row(cells, nulls);
         }
         Ok(out)
     }
@@ -300,9 +303,13 @@ fn literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-fn cell(row: &SqliteRow, i: usize) -> String {
+fn is_null(row: &SqliteRow, i: usize) -> bool {
     use sqlx::ValueRef;
-    if row.try_get_raw(i).is_ok_and(|v| v.is_null()) {
+    row.try_get_raw(i).is_ok_and(|v| v.is_null())
+}
+
+fn cell(row: &SqliteRow, i: usize) -> String {
+    if is_null(row, i) {
         return "NULL".into();
     }
     if let Ok(v) = row.try_get::<String, _>(i) {
