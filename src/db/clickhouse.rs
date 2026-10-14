@@ -297,7 +297,7 @@ impl ClickHouseDb {
                SELECT sorting_key, partition_key FROM system.tables \
                WHERE database = '{d}' AND name = '{t}' \
              ) \
-             SELECT name, columns, unique, kind FROM ( \
+             SELECT name, columns, unique, kind, '' AS `where` FROM ( \
                SELECT 1 AS ord, '(sorting key)' AS name, sorting_key AS columns, \
                       '' AS unique, 'how rows are ordered on disk' AS kind \
                FROM t WHERE sorting_key != '' \

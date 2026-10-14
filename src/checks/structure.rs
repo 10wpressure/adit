@@ -103,7 +103,7 @@ pub async fn structure_check() -> Result<()> {
     Ok(())
 }
 
-const INDEX_HEADERS: [&str; 4] = ["name", "columns", "unique", "kind"];
+const INDEX_HEADERS: [&str; 5] = ["name", "columns", "unique", "kind", "where"];
 
 /// The index view, which is a different question from the structure one:
 /// "why is this query slow" rather than "what is in this table".

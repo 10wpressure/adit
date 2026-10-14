@@ -127,19 +127,43 @@ async fn indexes(url: &str) -> Result<String> {
         .await?;
     db.query("CREATE INDEX idx_probe_b ON idx_probe (b)")
         .await?;
+    // an expression part has no name in any pragma, and a partial index's
+    // WHERE is in none of them: both come from the kept CREATE INDEX text
+    db.query("CREATE INDEX probe_expr ON idx_probe (b, lower(c))")
+        .await?;
+    db.query("CREATE UNIQUE INDEX probe_after ON idx_probe (b) WHERE a >= '2025'")
+        .await?;
 
     let r = db.indexes("main", "idx_probe").await?;
     let got: Vec<&str> = r.columns.iter().map(|(n, _)| n.as_str()).collect();
     ensure!(
-        got == ["name", "columns", "unique", "kind"],
+        got == ["name", "columns", "unique", "kind", "where"],
         "columns are {got:?}"
     );
 
     let find = |kind: &str| r.rows.iter().find(|row| row[3] == kind).cloned();
-    let made = find("index").context("the CREATE INDEX is missing")?;
-    ensure!(made[0] == "idx_probe_b", "got {:?}", made[0]);
+    let named = |name: &str| r.rows.iter().find(|row| row[0] == name).cloned();
+    let made = named("idx_probe_b").context("the CREATE INDEX is missing")?;
+    ensure!(made[3] == "index", "it is a {:?}", made[3]);
     ensure!(made[1] == "b", "it covers {:?}", made[1]);
     ensure!(made[2].is_empty(), "a plain index claims to be unique");
+    ensure!(
+        made[4].is_empty(),
+        "a full index has a WHERE: {:?}",
+        made[4]
+    );
+
+    let expr = named("probe_expr").context("the expression index is missing")?;
+    ensure!(
+        expr[1] == "b, lower(c)",
+        "the expression index covers {:?}",
+        expr[1]
+    );
+    let partial = named("probe_after").context("the partial index is missing")?;
+    ensure!(
+        partial[1] == "b" && partial[2] == "yes" && partial[4] == "a >= '2025'",
+        "the partial index is {partial:?}"
+    );
 
     let uniq = find("unique constraint").context("the UNIQUE column is missing")?;
     ensure!(uniq[1] == "a", "the unique index covers {:?}", uniq[1]);
@@ -154,7 +178,7 @@ async fn indexes(url: &str) -> Result<String> {
 
     db.query("DROP TABLE idx_probe").await?;
     db.close().await;
-    Ok("a created index, a unique constraint, and nothing for an unindexed column".into())
+    Ok("a created index, a unique constraint, an expression, a partial index's WHERE, and nothing for an unindexed column".into())
 }
 
 /// What the two layers actually buy, stated as what can be proved.

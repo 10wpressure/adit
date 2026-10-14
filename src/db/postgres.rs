@@ -326,15 +326,27 @@ impl PgDb {
     /// `CREATE INDEX` text and what the pane wants is the parts: a name,
     /// the columns, whether it is unique, and what kind. Reconstructing
     /// those from DDL is parsing SQL to avoid asking a question.
+    ///
+    /// Each part comes from `pg_get_indexdef(index, n)`, which is the
+    /// column name for a plain part and the expression for one like
+    /// `lower(name)` — joining `indkey` to `pg_attribute` instead silently
+    /// dropped those. `where` is a partial index's predicate: a unique index
+    /// on `tx` that only holds after 2025 is not a unique index on `tx`, and
+    /// reporting it as one is a wrong answer rather than a missing one.
+    /// For the same reason `INCLUDE` columns are written as such after the
+    /// key: `UNIQUE (a) INCLUDE (b)` is unique on `a`, not on both.
     pub async fn indexes(&self, schema: &str, table: &str) -> Result<QueryResult> {
         let sql = format!(
             "SELECT c.relname AS \"name\", \
-             (SELECT string_agg(a.attname, ', ' ORDER BY k.ord) \
-              FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
-              JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum) \
+             (SELECT string_agg(pg_get_indexdef(i.indexrelid, k, false), ', ' ORDER BY k) \
+              FROM generate_series(1, i.indnkeyatts) AS k) \
+             || COALESCE(' INCLUDE (' || \
+                  (SELECT string_agg(pg_get_indexdef(i.indexrelid, k, false), ', ' ORDER BY k) \
+                   FROM generate_series(i.indnkeyatts + 1, i.indnatts) AS k) || ')', '') \
                AS \"columns\", \
              CASE WHEN i.indisunique THEN 'yes' ELSE '' END AS \"unique\", \
-             CASE WHEN i.indisprimary THEN 'primary key' ELSE am.amname END AS \"kind\" \
+             CASE WHEN i.indisprimary THEN 'primary key' ELSE am.amname END AS \"kind\", \
+             COALESCE(pg_get_expr(i.indpred, i.indrelid, false), '') AS \"where\" \
              FROM pg_index i \
              JOIN pg_class c ON c.oid = i.indexrelid \
              JOIN pg_class t ON t.oid = i.indrelid \

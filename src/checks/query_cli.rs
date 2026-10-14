@@ -97,6 +97,14 @@ pub async fn query_check() -> Result<()> {
         }
     }
 
+    match index_parts().await {
+        Ok(note) => println!("  {:<12} PASS ({note})", "index parts"),
+        Err(why) => {
+            println!("  {:<12} FAIL ({why:#})", "index parts");
+            failures += 1;
+        }
+    }
+
     match empty().await {
         Ok(note) => println!("  {:<12} PASS ({note})", "empty"),
         Err(why) => {
@@ -395,6 +403,116 @@ async fn scope() -> Result<String> {
             .into(),
     )
 }
+
+/// `adit describe` says what an index covers when a part is an expression,
+/// and under what condition when it is partial. Both used to vanish: an
+/// expression part was dropped from `columns` (all of it, on MySQL, which
+/// printed `null`), and a partial unique index read as a plain unique one.
+/// The table is made with writes allowed and dropped again after.
+async fn index_parts() -> Result<String> {
+    use crate::catalog_cli::{Args as CArgs, Command, execute};
+    // an index's name, its columns, and its WHERE
+    type Want = &'static [(&'static str, &'static str, &'static str)];
+    let cases: [(&str, Option<&str>, &str, Want); 2] = [
+        (
+            "pg-dev",
+            None,
+            "CREATE TABLE adit_idx_probe (id int PRIMARY KEY, name text, at date, tx int); \
+             CREATE UNIQUE INDEX probe_after ON adit_idx_probe (tx) WHERE at >= '2025-01-01'; \
+             CREATE INDEX probe_mixed ON adit_idx_probe (name, lower(name)) INCLUDE (tx); \
+             CREATE UNIQUE INDEX probe_covering ON adit_idx_probe (id) INCLUDE (name, tx)",
+            &[
+                ("probe_after", "tx", "(at >= '2025-01-01'::date)"),
+                ("probe_mixed", "name, lower(name) INCLUDE (tx)", ""),
+                ("probe_covering", "id INCLUDE (name, tx)", ""),
+            ],
+        ),
+        (
+            "my-dev",
+            Some("adit_dev"),
+            "CREATE TABLE adit_idx_probe (id int PRIMARY KEY, name varchar(20), at date, tx int); \
+             CREATE UNIQUE INDEX probe_after ON adit_idx_probe \
+               ((CASE WHEN at >= '2025-01-01' THEN tx END)); \
+             CREATE INDEX probe_mixed ON adit_idx_probe (name, (lower(name)))",
+            &[
+                (
+                    "probe_after",
+                    "(case when (`at` >= _utf8mb4'2025-01-01') then `tx` end)",
+                    "",
+                ),
+                ("probe_mixed", "name, lower(`name`)", ""),
+            ],
+        ),
+    ];
+    for (profile, database, make, want) in cases {
+        let mut setup = args(
+            profile,
+            &format!("DROP TABLE IF EXISTS adit_idx_probe; {make}"),
+            true,
+        );
+        setup.batch = true;
+        let out = query::execute(dev_config(), setup).await;
+        ensure!(
+            out.code == query::OK,
+            "{profile}: setup failed: {}",
+            out.data
+        );
+
+        let out = execute(
+            dev_config(),
+            CArgs {
+                command: Command::Describe("adit_idx_probe".into()),
+                profile: Some(profile.to_string()),
+                groups: Vec::new(),
+                database: database.map(str::to_string),
+                schema: None,
+                format: Format::Json,
+            },
+        )
+        .await;
+        let _ = query::execute(dev_config(), args(profile, DROP_IDX, true)).await;
+        ensure!(
+            out.code == query::OK,
+            "{profile}: describe exited {}",
+            out.code
+        );
+        let v: serde_json::Value = serde_json::from_str(&out.data)?;
+        for (name, columns, predicate) in want {
+            let Some(ix) = v["indexes"]
+                .as_array()
+                .and_then(|i| i.iter().find(|x| x["name"] == *name))
+            else {
+                anyhow::bail!("{profile}: {name} not among {}", v["indexes"]);
+            };
+            ensure!(
+                ix["columns"] == *columns && ix["where"] == *predicate,
+                "{profile}: {name} described as columns {} where {}, not {columns:?} where {predicate:?}",
+                ix["columns"],
+                ix["where"]
+            );
+        }
+    }
+    // a server older than 8.0.13 has no `expression` column, and the
+    // fallback for it is keyed on the code this fails with
+    let out = query::execute(
+        dev_config(),
+        args(
+            "my-dev",
+            "SELECT no_such_column FROM information_schema.statistics",
+            false,
+        ),
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_str(&out.data)?;
+    ensure!(
+        v["error"]["code"] == adit::db::mysql::UNKNOWN_COLUMN,
+        "an unknown column fails with {}, not the code the index fallback waits for",
+        v["error"]["code"]
+    );
+    Ok("expression parts, INCLUDE and a partial index's WHERE on Postgres and MySQL; the old-MySQL fallback's code is real".into())
+}
+
+const DROP_IDX: &str = "DROP TABLE adit_idx_probe";
 
 /// A SELECT that matches nothing still says what it would have returned.
 /// It used to answer `columns: []` on Postgres and MySQL, because the

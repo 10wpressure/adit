@@ -437,3 +437,23 @@ async fn a_failed_table_list_says_why() {
     db.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// No rows still draws the header: "this query matched nothing" and "this
+/// statement returns nothing" must not look the same. The engines used to
+/// hand the grid no columns at all for an empty SELECT.
+#[test]
+fn an_empty_result_still_draws_its_header() {
+    let r = QueryResult {
+        columns: vec![
+            ("order_id".into(), "INT4".into()),
+            ("status".into(), "TEXT".into()),
+        ],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, r);
+    let out = render(&mut a, 80, 20);
+    assert!(
+        out.contains("order_id") && out.contains("status"),
+        "no header for an empty result:\n{out}"
+    );
+}

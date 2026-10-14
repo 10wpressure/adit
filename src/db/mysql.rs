@@ -292,12 +292,34 @@ impl MySqlDb {
     /// `information_schema.statistics` rather than `SHOW INDEX`, because
     /// it is one row per column and that needs grouping, which `SHOW` is
     /// not a subquery for.
+    ///
+    /// A functional index part (8.0.13 on) has no `column_name`, only an
+    /// `expression`, and `GROUP_CONCAT` skips NULLs — so an index on
+    /// `(CASE WHEN created_at >= … THEN tx END)` listed no columns at all.
+    /// The expression is stored with its quotes backslash-escaped, which is
+    /// undone here. A server older than that has no such column and no
+    /// such indexes, and gets the plain query.
     pub async fn indexes(&self, database: &str, table: &str) -> Result<QueryResult> {
+        let part = "COALESCE(column_name, \
+                    REPLACE(expression, CONCAT(CHAR(92), CHAR(39)), CHAR(39)))";
+        let r = self.index_query(database, table, part).await;
+        match r {
+            Err(e)
+                if super::ServerError::from_error(&e).code.as_deref() == Some(UNKNOWN_COLUMN) =>
+            {
+                self.index_query(database, table, "column_name").await
+            }
+            r => r,
+        }
+    }
+
+    async fn index_query(&self, database: &str, table: &str, part: &str) -> Result<QueryResult> {
         let sql = format!(
             "SELECT index_name AS `name`, \
-             GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR ', ') AS `columns`, \
+             GROUP_CONCAT({part} ORDER BY seq_in_index SEPARATOR ', ') AS `columns`, \
              IF(MAX(non_unique) = 0, 'yes', '') AS `unique`, \
-             IF(index_name = 'PRIMARY', 'primary key', LOWER(MAX(index_type))) AS `kind` \
+             IF(index_name = 'PRIMARY', 'primary key', LOWER(MAX(index_type))) AS `kind`, \
+             '' AS `where` \
              FROM information_schema.statistics \
              WHERE table_schema = '{}' AND table_name = '{}' \
              GROUP BY index_name \
@@ -328,6 +350,11 @@ impl MySqlDb {
 /// no materialized views; `SYSTEM VIEW` is a view as far as a reader is
 /// concerned.
 const KIND: &str = "IF(table_type IN ('VIEW', 'SYSTEM VIEW'), 'view', 'table')";
+
+/// The code an unknown column fails with, as `ServerError` carries it: the
+/// SQLSTATE, not MySQL's own 1054. `--query-check` asserts the server
+/// really sends it, since the index fallback for old servers hangs on it.
+pub const UNKNOWN_COLUMN: &str = "42S22";
 
 fn is_null(row: &MySqlRow, i: usize) -> bool {
     use sqlx::ValueRef;

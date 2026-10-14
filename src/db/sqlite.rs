@@ -249,22 +249,53 @@ impl SqliteDb {
     /// `CREATE INDEX`. Reporting that rather than flattening it is the
     /// same discipline as the structure view — what SQLite says, not what
     /// the other engines would have said.
+    ///
+    /// An expression part has no name in `pragma_index_xinfo`, and a
+    /// partial index's `WHERE` is not in any pragma, so for those two the
+    /// parts are read from the `CREATE INDEX` text SQLite kept — the one
+    /// place either is recorded. Every other index is described by the
+    /// pragmas alone.
     pub async fn indexes(&self, database: &str, table: &str) -> Result<QueryResult> {
         let sql = format!(
             "SELECT l.name AS \"name\", \
-             (SELECT group_concat(i.name, ', ') \
-              FROM pragma_index_info(l.name) AS i) AS \"columns\", \
+             (SELECT group_concat(COALESCE(x.name, '(expression)'), ', ') \
+              FROM (SELECT name FROM pragma_index_xinfo(l.name, {db}) \
+                    WHERE key = 1 ORDER BY seqno) AS x) AS \"columns\", \
              CASE l.\"unique\" WHEN 1 THEN 'yes' ELSE '' END AS \"unique\", \
              CASE l.origin WHEN 'pk' THEN 'primary key' \
                            WHEN 'u' THEN 'unique constraint' \
-                           ELSE 'index' END AS \"kind\" \
-             FROM pragma_index_list({}, {}) AS l \
+                           ELSE 'index' END AS \"kind\", \
+             '' AS \"where\", \
+             CASE WHEN l.partial = 1 OR EXISTS ( \
+                    SELECT 1 FROM pragma_index_xinfo(l.name, {db}) \
+                    WHERE key = 1 AND name IS NULL) \
+               THEN (SELECT m.sql FROM {schema}.sqlite_master AS m \
+                     WHERE m.type = 'index' AND m.name = l.name) \
+             END AS \"definition\" \
+             FROM pragma_index_list({t}, {db}) AS l \
              ORDER BY l.origin = 'pk' DESC, l.name",
-            literal(table),
-            literal(database)
+            t = literal(table),
+            db = literal(database),
+            schema = quote(database),
         );
-        self.query_cancellable(&sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
-            .await
+        let mut r = self
+            .query_cancellable(&sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
+            .await?;
+        // the definition is only fetched for an index that needs it, so
+        // a NULL one is every ordinary index
+        for (n, row) in r.rows.iter_mut().enumerate() {
+            let def = (!r.nulls[n].contains(&5)).then(|| row[5].clone());
+            if let Some((columns, predicate)) = def.as_deref().and_then(index_parts) {
+                row[1] = columns;
+                row[4] = predicate;
+            }
+            row.truncate(5);
+        }
+        r.columns.truncate(5);
+        for nulls in &mut r.nulls {
+            nulls.retain(|&i| i < 5);
+        }
+        Ok(r)
     }
 
     /// The same five columns every other engine answers with, from
@@ -311,6 +342,55 @@ fn quote(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
+/// The key list and the `WHERE` of a `CREATE INDEX … ON t (…) [WHERE …]`.
+///
+/// The list is the first bracket after `ON`, matched to its close with
+/// strings and quoted names skipped, so `lower(name)` or `')'` inside it
+/// does not end it early.
+fn index_parts(def: &str) -> Option<(String, String)> {
+    let mut quote: Option<char> = None;
+    let (mut after_on, mut depth, mut open) = (false, 0usize, None);
+    let mut word = String::new();
+    for (i, ch) in def.char_indices() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            word.push(ch);
+            continue;
+        }
+        after_on |= word.eq_ignore_ascii_case("on");
+        word.clear();
+        match ch {
+            '\'' | '"' | '`' => quote = Some(ch),
+            '[' => quote = Some(']'),
+            '(' if after_on => {
+                if depth == 0 {
+                    open = Some(i);
+                }
+                depth += 1;
+            }
+            ')' if open.is_some() => {
+                depth -= 1;
+                if depth == 0 {
+                    let start = open? + 1;
+                    let rest = def[i + 1..].trim();
+                    let predicate = match rest.get(..5) {
+                        Some(w) if w.eq_ignore_ascii_case("where") => rest[5..].trim(),
+                        _ => "",
+                    };
+                    return Some((def[start..i].trim().to_string(), predicate.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
@@ -351,6 +431,20 @@ mod tests {
         assert!(options("/tmp/x.db").is_ok());
         assert!(options("sqlite:///tmp/x.db").is_ok());
         assert!(options("file:/tmp/x.db").is_ok());
+    }
+
+    #[test]
+    fn an_index_definition_gives_its_parts_and_its_where() {
+        assert_eq!(
+            index_parts("CREATE INDEX i ON t (a, lower(b), ')x(') WHERE c > 0 AND d = ')'"),
+            Some(("a, lower(b), ')x('".into(), "c > 0 AND d = ')'".into()))
+        );
+        assert_eq!(
+            index_parts("create unique index \"on (\" on \"t (\" (a)"),
+            Some(("a".into(), String::new())),
+            "a quoted name with ON and a bracket in it"
+        );
+        assert_eq!(index_parts("CREATE INDEX i ON t"), None);
     }
 
     #[test]
