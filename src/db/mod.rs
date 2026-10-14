@@ -84,6 +84,20 @@ pub const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounded wait for the kill we issue while shutting down.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
+/// Name and type of each column, as the grid and the CLI carry them.
+///
+/// The sqlx engines take these from the first row when there is one, and
+/// from the prepared statement when there is not — reading them off a row
+/// alone made an empty result `columns: []`, indistinguishable from a
+/// statement that returns no result set at all.
+pub(crate) fn columns_of<C: sqlx::Column>(columns: &[C]) -> Vec<(String, String)> {
+    use sqlx::TypeInfo;
+    columns
+        .iter()
+        .map(|c| (c.name().to_string(), c.type_info().name().to_string()))
+        .collect()
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct QueryResult {
     /// (column name, declared type)

@@ -656,6 +656,37 @@ mod tests {
         assert_eq!(col, [serde_json::Value::Null, "NULL".into(), "".into()]);
     }
 
+    /// The empty-result half of `--query-check`'s `empty`, for SQLite: no
+    /// rows still names the columns, from a real table so they have types.
+    #[tokio::test]
+    async fn sqlite_names_the_columns_of_an_empty_result() {
+        let dir = std::env::temp_dir().join(format!("adit-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("e.db");
+        std::fs::File::create(&path).expect("create");
+        let db = adit::db::Db::sqlite(&path.to_string_lossy(), adit::db::Access::ReadWrite)
+            .await
+            .expect("open");
+        db.query("CREATE TABLE t (id INTEGER, name TEXT)")
+            .await
+            .expect("create table");
+        let r = db
+            .query("SELECT id, name, id AS id FROM t WHERE 0")
+            .await
+            .expect("query");
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(r.rows.len(), 0);
+        let names: Vec<&str> = r.columns.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["id", "name", "id"]);
+        assert!(
+            r.columns.iter().all(|(_, t)| !t.is_empty()),
+            "{:?}",
+            r.columns
+        );
+        assert_eq!(render(&r, Format::Csv).trim_end(), "id,name,id");
+    }
+
     #[test]
     fn csv_is_the_same_encoder_the_export_key_uses() {
         assert_eq!(

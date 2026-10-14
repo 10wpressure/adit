@@ -7,8 +7,8 @@ use super::access::{Access, PG_BEGIN_READ_ONLY};
 use super::{QueryResult, ROW_CAP, Relation, Schema};
 use anyhow::{Context, Result};
 use sqlx::{
-    AssertSqlSafe, Column, Connection, PgConnection, Row, TypeInfo, postgres::PgConnectOptions,
-    postgres::PgPoolOptions, postgres::PgRow,
+    AssertSqlSafe, Connection, Executor, PgConnection, Row, SqlSafeStr, Statement,
+    postgres::PgConnectOptions, postgres::PgPoolOptions, postgres::PgRow,
 };
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -214,14 +214,22 @@ impl PgDb {
             },
         };
 
-        let mut out = QueryResult::default();
-        if let Some(first) = rows.first() {
-            out.columns = first
-                .columns()
-                .iter()
-                .map(|c| (c.name().to_string(), c.type_info().name().to_string()))
-                .collect();
-        }
+        let columns = match rows.first() {
+            Some(first) => super::columns_of(first.columns()),
+            // no row to read them from, but the statement knows: sqlx
+            // cached it when it ran, so preparing it again is a lookup, not
+            // a round trip. Should that fail, an empty column list is the
+            // old answer, not a reason to fail a query that succeeded.
+            None => (&mut *conn)
+                .prepare(AssertSqlSafe(sql.to_owned()).into_sql_str())
+                .await
+                .map(|s| super::columns_of(s.columns()))
+                .unwrap_or_default(),
+        };
+        let mut out = QueryResult {
+            columns,
+            ..Default::default()
+        };
         out.truncated = rows.len() > ROW_CAP;
         let mut budget = super::Budget::default();
         for row in rows.iter().take(ROW_CAP) {

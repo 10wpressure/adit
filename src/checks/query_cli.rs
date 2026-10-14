@@ -97,6 +97,14 @@ pub async fn query_check() -> Result<()> {
         }
     }
 
+    match empty().await {
+        Ok(note) => println!("  {:<12} PASS ({note})", "empty"),
+        Err(why) => {
+            println!("  {:<12} FAIL ({why:#})", "empty");
+            failures += 1;
+        }
+    }
+
     match nulls().await {
         Ok(note) => println!("  {:<12} PASS ({note})", "null"),
         Err(why) => {
@@ -386,6 +394,93 @@ async fn scope() -> Result<String> {
         "inside answers, outside refused before connecting, unknown group lists the real ones"
             .into(),
     )
+}
+
+/// A SELECT that matches nothing still says what it would have returned.
+/// It used to answer `columns: []` on Postgres and MySQL, because the
+/// columns were read off the first row — so "no rows" looked the same as
+/// "a statement with no result set", and CSV lost its header. Duplicate
+/// names stay two columns (`ClickHouse` refuses those, so it gets distinct
+/// ones), and the batch path, which renders its own entries, is checked
+/// beside the single query.
+async fn empty() -> Result<String> {
+    let cases = [
+        (
+            "pg-dev",
+            "SELECT 1::int AS a, 'x'::text AS a, now() AS at WHERE false",
+            ["a", "a", "at"],
+        ),
+        (
+            "my-dev",
+            "SELECT CAST(1 AS SIGNED) AS a, 'x' AS a, NOW() AS at FROM DUAL WHERE 1=0",
+            ["a", "a", "at"],
+        ),
+        (
+            "ch-dev",
+            "SELECT toInt32(1) AS a, 'x' AS b, now() AS at WHERE 0",
+            ["a", "b", "at"],
+        ),
+    ];
+    for (profile, sql, names) in cases {
+        let out = query::execute(dev_config(), args(profile, sql, false)).await;
+        ensure!(
+            out.code == query::OK,
+            "{profile}: exited {} ({:?})",
+            out.code,
+            out.notes
+        );
+        let v: serde_json::Value = serde_json::from_str(&out.data)?;
+        ensure!(v["row_count"] == 0, "{profile}: expected no rows: {v}");
+        let got: Vec<(String, String)> = v["columns"]
+            .as_array()
+            .map(|cs| {
+                cs.iter()
+                    .map(|c| {
+                        (
+                            c["name"].as_str().unwrap_or_default().to_string(),
+                            c["type"].as_str().unwrap_or_default().to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        ensure!(
+            got.iter().map(|(n, _)| n.as_str()).eq(names),
+            "{profile}: an empty result named its columns {got:?}, not {names:?}"
+        );
+        ensure!(
+            got.iter().all(|(_, t)| !t.is_empty()),
+            "{profile}: an empty result lost its column types: {got:?}"
+        );
+
+        let mut csv = args(profile, sql, false);
+        csv.format = Format::Csv;
+        let out = query::execute(dev_config(), csv).await;
+        ensure!(
+            out.data.trim_end() == names.join(","),
+            "{profile}: CSV of an empty result was {:?}, not just its header",
+            out.data
+        );
+
+        let mut batch = args(profile, &format!("{sql}; {sql}"), false);
+        batch.batch = true;
+        let out = query::execute(dev_config(), batch).await;
+        let v: serde_json::Value = serde_json::from_str(&out.data)?;
+        let counts: Vec<usize> = v["statements"]
+            .as_array()
+            .map(|ss| {
+                ss.iter()
+                    .map(|s| s["columns"].as_array().map_or(0, Vec::len))
+                    .collect()
+            })
+            .unwrap_or_default();
+        ensure!(
+            counts == [names.len(), names.len()],
+            "{profile}: batch entries had {counts:?} columns, not {}",
+            names.len()
+        );
+    }
+    Ok("names, types and the CSV header kept with no rows, single and batch, on all three".into())
 }
 
 /// SQL NULL, the text `NULL` and an empty string, in one nullable text
