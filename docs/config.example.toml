@@ -138,9 +138,10 @@ password_command = "printf adit"
 # backend = "sqlite"
 # url = "~/notes/library.db"          # a path, or sqlite:// , or file:
 #
-# read_only is enforced twice and the stronger half is not adit's: the file
-# is opened with SQLITE_OPEN_READONLY, so the operating system refuses the
-# write, and PRAGMA query_only sits behind it. adit never creates a SQLite
+# read_only is enforced by the file handle, not by adit: the file is opened
+# with SQLITE_OPEN_READONLY, so the write is refused whatever a statement
+# does. (PRAGMA query_only is set too, but a statement can clear it, so it
+# is not counted as a guard.) adit never creates a SQLite
 # file, so a typo in the path is an error rather than a new empty database.
 #
 # `adit --demo` opens a small invented one with no config at all.

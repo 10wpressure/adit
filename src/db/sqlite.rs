@@ -7,13 +7,13 @@
 //! `SQLITE_OPEN_READONLY`, so the refusal happens in the operating
 //! system's file handle, outside this process entirely.
 //!
-//! `PRAGMA query_only = 1` sits behind it, and `--sqlite-check` measured
-//! what each is worth. **The handle does the real work.** With a writable
-//! handle the pragma can be cleared from inside the session and the write
-//! goes through — which makes it, on its own, exactly the kind of
-//! client-side flag this project exists to reject. What it adds is that on
-//! a read-only handle it *cannot* be cleared, so there is no state in
-//! which only one of the two is holding.
+//! `PRAGMA query_only = 1` is set as well, and `--sqlite-check` measured
+//! what it is worth: nothing on its own. It is per connection and any
+//! statement can clear it, on a read-only handle as on a writable one — an
+//! earlier version of the check said otherwise only because its re-read
+//! landed on a different pooled connection. **The handle does the work**:
+//! with the pragma cleared on the very connection that then writes, the
+//! write is still refused.
 //!
 //! That is a stronger guarantee than any connection to a server can make,
 //! and worth saying out loud: it is the clearest demonstration of what
@@ -132,7 +132,11 @@ impl SqliteDb {
                 ..Default::default()
             });
         }
-        let run = sqlx::query(AssertSqlSafe(sql.to_owned())).fetch_all(&self.pool);
+        // one connection for the statement and for describing it after: a
+        // pooled one each would put the description on a connection that
+        // never saw the session's temp tables or ATTACHes
+        let mut conn = self.pool.acquire().await.context("opening the file")?;
+        let run = sqlx::query(AssertSqlSafe(sql.to_owned())).fetch_all(&mut *conn);
         let rows: Vec<SqliteRow> = tokio::select! {
             biased;
             () = cancel.cancelled() => {
@@ -161,10 +165,10 @@ impl SqliteDb {
         let columns = match rows.first() {
             Some(first) => super::columns_of(first.columns()),
             // no row to read them from, but the statement knows: sqlx
-            // cached it when it ran, so preparing it again is a lookup, not
-            // a round trip. Should that fail, an empty column list is the
-            // old answer, not a reason to fail a query that succeeded.
-            None => (&self.pool)
+            // cached it on this connection when it ran, so preparing it
+            // again is a lookup. Should that fail, an empty column list is
+            // the old answer, not a reason to fail a query that succeeded.
+            None => (&mut *conn)
                 .prepare(AssertSqlSafe(sql.to_owned()).into_sql_str())
                 .await
                 .map(|s| super::columns_of(s.columns()))

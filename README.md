@@ -155,11 +155,10 @@ url = "~/notes/library.db"
 No user and no password: a file has neither. This is the engine where
 adit's read-only claim is strongest, and the strong half is not adit's —
 the file is opened `SQLITE_OPEN_READONLY`, so the *operating system*
-refuses the write, with `PRAGMA query_only` behind it. `--sqlite-check`
-measured what each is worth: on a writable handle the pragma can be
-cleared from inside the session, which makes it on its own exactly the
-sort of client-side flag this tool exists to reject; on a read-only handle
-it cannot, so there is no state where only one of the two is holding.
+refuses the write. `PRAGMA query_only` is set as well, but it is not a
+guard: it is per connection and any statement can clear it, on a read-only
+handle as on a writable one. `--sqlite-check` clears it on the very
+connection it then writes from, and the handle still refuses.
 
 adit never creates a SQLite file. A typo in a path is an error, not a new
 empty database.

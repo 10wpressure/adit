@@ -159,13 +159,14 @@ async fn indexes(url: &str) -> Result<String> {
 
 /// What the two layers actually buy, stated as what can be proved.
 ///
-/// The first version of this tried to defeat the pragma and show the
-/// handle refusing anyway. It could not: a read-only handle will not let
-/// you clear `query_only` either. That is a *better* property than the one
-/// it set out to show — the layers cannot be separated, so there is no
-/// state in which only one of them is holding — but it is a different
-/// claim, and the check says this one instead of the one it could not
-/// reach.
+/// An earlier version claimed a read-only handle will not let you clear
+/// `query_only`. It does: the pragma is per connection, and that check
+/// only passed because its re-read landed on another pooled connection
+/// where the pragma was still set. Each statement pair below is one
+/// query, so one connection, which is what makes the answer mean anything.
+///
+/// So the pragma is a request, and the handle is the guard: with the
+/// pragma cleared on this very connection, the write is still refused.
 async fn layers(url: &str) -> Result<String> {
     let db = Db::sqlite(url, Access::ReadOnly).await?;
 
@@ -181,9 +182,9 @@ async fn layers(url: &str) -> Result<String> {
         "query_only is {got:?} on a read-only connection"
     );
 
-    // try to turn the inner layer off, and confirm it stays on
-    let _ = db.query("PRAGMA query_only = 0").await;
-    let after = db.query("PRAGMA query_only").await?;
+    // the control: the pragma really is cleared here, so the refusal
+    // below cannot be the pragma's doing
+    let after = db.query("PRAGMA query_only = 0; PRAGMA query_only").await?;
     let now = after
         .rows
         .first()
@@ -191,12 +192,12 @@ async fn layers(url: &str) -> Result<String> {
         .cloned()
         .unwrap_or_default();
     ensure!(
-        now == "1",
-        "query_only was cleared to {now:?} from inside the session, so the \
-         pragma is a request rather than a guard"
+        now == "0",
+        "query_only read {now:?} straight after clearing it on the same \
+         connection; the check is not measuring what it says"
     );
 
-    let refused = db.query(WRITE).await;
+    let refused = db.query(&format!("PRAGMA query_only = 0; {WRITE}")).await;
     ensure!(refused.is_err(), "the write went through");
     let why = format!("{:#}", refused.err().unwrap_or_else(|| anyhow::anyhow!("")));
     ensure!(
@@ -222,7 +223,10 @@ async fn layers(url: &str) -> Result<String> {
     );
     rw.close().await;
 
-    Ok("query_only cannot be cleared from inside a read-only session".into())
+    Ok(
+        "with query_only cleared on the connection, the read-only handle still refuses the write"
+            .into(),
+    )
 }
 
 /// adit will not create a database, so the check makes its own.
