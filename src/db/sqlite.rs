@@ -181,7 +181,14 @@ impl SqliteDb {
         out.truncated = rows.len() > ROW_CAP;
         let mut budget = super::Budget::default();
         for row in rows.iter().take(ROW_CAP) {
-            let mut cells: Vec<String> = (0..out.columns.len()).map(|i| cell(row, i)).collect();
+            let mut cells: Vec<String> = (0..out.columns.len())
+                .map(|i| {
+                    cell(row, i).unwrap_or_else(|| {
+                        out.mark_unreadable(i);
+                        String::new()
+                    })
+                })
+                .collect();
             if !budget.accept(&mut cells) {
                 out.truncated = true;
                 break;
@@ -400,26 +407,31 @@ fn is_null(row: &SqliteRow, i: usize) -> bool {
     row.try_get_raw(i).is_ok_and(|v| v.is_null())
 }
 
-fn cell(row: &SqliteRow, i: usize) -> String {
+/// The cell's text. SQLite has five storage classes and all are read
+/// here, so `None` — a type adit cannot read — should not happen; it is
+/// reported rather than shown as an empty value if it does.
+fn cell(row: &SqliteRow, i: usize) -> Option<String> {
     if is_null(row, i) {
-        return "NULL".into();
+        return Some("NULL".into());
     }
     if let Ok(v) = row.try_get::<String, _>(i) {
-        return v;
+        return Some(v);
     }
     if let Ok(v) = row.try_get::<i64, _>(i) {
-        return v.to_string();
+        return Some(v.to_string());
     }
     // SQLite's REAL is an f64 and nothing is lost by saying so; it is the
     // one engine where a float really is the stored type rather than a
     // conversion adit chose.
     if let Ok(v) = row.try_get::<f64, _>(i) {
-        return v.to_string();
+        return Some(v.to_string());
     }
+    // the bytes, as MySQL and Postgres show theirs: `<4 bytes>` was a
+    // size posing as a value
     if let Ok(v) = row.try_get::<Vec<u8>, _>(i) {
-        return format!("<{} bytes>", v.len());
+        return Some(super::hex(&v));
     }
-    String::new()
+    None
 }
 
 #[cfg(test)]

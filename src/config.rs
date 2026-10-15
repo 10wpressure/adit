@@ -937,6 +937,26 @@ password_env = "ADIT_TEST_PW"
     }
 
     #[test]
+    fn no_engine_puts_a_placeholder_where_a_value_goes() {
+        // spelled in pieces, so this test is not its own match
+        let fakes = [
+            concat!("<unsup", "ported>"),
+            concat!("bytes>\"", ", v.len()"),
+        ];
+        let db = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/db");
+        for e in std::fs::read_dir(&db).expect("src/db").flatten() {
+            let text = std::fs::read_to_string(e.path()).unwrap_or_default();
+            for fake in fakes {
+                assert!(
+                    !text.contains(fake),
+                    "{} renders {fake:?} as a cell: say the type could not be read instead",
+                    e.path().display()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_crate_mentions_no_private_tracker() {
         let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut found = Vec::new();

@@ -137,6 +137,14 @@ pub async fn query_check() -> Result<()> {
         }
     }
 
+    match super::types::types().await {
+        Ok(note) => println!("  {:<12} PASS ({note})", "types"),
+        Err(why) => {
+            println!("  {:<12} FAIL ({why:#})", "types");
+            failures += 1;
+        }
+    }
+
     match connect_failures().await {
         Ok(note) => println!("  {:<12} PASS ({note})", "connect"),
         Err(why) => {

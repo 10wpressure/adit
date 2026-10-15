@@ -209,7 +209,12 @@ impl MySqlDb {
         let mut budget = super::Budget::default();
         for row in rows.iter().take(ROW_CAP) {
             let mut cells: Vec<String> = (0..out.columns.len())
-                .map(|i| cell_to_string(row, i, &out.columns[i].1))
+                .map(|i| {
+                    cell_to_string(row, i, &out.columns[i].1).unwrap_or_else(|| {
+                        out.mark_unreadable(i);
+                        String::new()
+                    })
+                })
                 .collect();
             if !budget.accept(&mut cells) {
                 out.truncated = true;
@@ -363,22 +368,40 @@ fn is_null(row: &MySqlRow, i: usize) -> bool {
     row.try_get_raw(i).is_ok_and(|v| v.is_null())
 }
 
-fn cell_to_string(row: &MySqlRow, i: usize, declared: &str) -> String {
+/// The cell's text. `None` for a type adit cannot read, which the caller
+/// records and reports rather than showing a placeholder as the value.
+fn cell_to_string(row: &MySqlRow, i: usize, declared: &str) -> Option<String> {
     if is_null(row, i) {
-        return "NULL".into();
+        return Some("NULL".into());
     }
     // MySQL sends BOOLEAN as TINYINT(1), so an integer probe would win and
     // render 1/0 where the other engines render true/false
     let is_bool = declared.eq_ignore_ascii_case("boolean") || declared.eq_ignore_ascii_case("bool");
     if is_bool && let Ok(v) = row.try_get::<bool, _>(i) {
-        return v.to_string();
+        return Some(v.to_string());
+    }
+    // TIME is a duration, -838:59:59 to 838:59:59, which chrono's
+    // NaiveTime cannot hold; MySqlTime can, and writes hours unpadded
+    if declared.eq_ignore_ascii_case("time") {
+        return row
+            .try_get::<sqlx::mysql::types::MySqlTime, _>(i)
+            .ok()
+            .map(|t| pad_hours(&t.to_string()));
+    }
+    // the server's internal form, a 4-byte SRID and then WKB: shown as
+    // bytes, which is what it is, and what `ST_AsText` turns into words
+    if declared.eq_ignore_ascii_case("geometry") {
+        return row
+            .try_get_unchecked::<Vec<u8>, _>(i)
+            .ok()
+            .map(|v| super::hex(&v));
     }
     if let Ok(v) = row.try_get::<String, _>(i) {
-        return v;
+        return Some(v);
     }
     // decimals must not pass through f64
     if let Ok(v) = row.try_get::<rust_decimal::Decimal, _>(i) {
-        return v.to_string();
+        return Some(v.to_string());
     }
     for f in [
         |r: &MySqlRow, i: usize| r.try_get::<i64, _>(i).map(|v| v.to_string()),
@@ -392,19 +415,23 @@ fn cell_to_string(row: &MySqlRow, i: usize, declared: &str) -> String {
         },
         |r: &MySqlRow, i: usize| r.try_get::<chrono::NaiveDate, _>(i).map(|v| v.to_string()),
         |r: &MySqlRow, i: usize| r.try_get::<serde_json::Value, _>(i).map(|v| v.to_string()),
-        |r: &MySqlRow, i: usize| r.try_get::<Vec<u8>, _>(i).map(|v| format!("0x{}", hex(&v))),
+        |r: &MySqlRow, i: usize| r.try_get::<Vec<u8>, _>(i).map(|v| super::hex(&v)),
     ] {
         if let Ok(v) = f(row, i) {
-            return v;
+            return Some(v);
         }
     }
-    "<unsupported>".into()
+    None
 }
 
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02X}");
-        s
-    })
+/// `1:02:03` as the server writes it, `01:02:03`.
+fn pad_hours(t: &str) -> String {
+    let (sign, rest) = match t.strip_prefix('-') {
+        Some(r) => ("-", r),
+        None => ("", t),
+    };
+    match rest.split_once(':') {
+        Some((h, tail)) if h.len() < 2 => format!("{sign}0{h}:{tail}"),
+        _ => t.to_string(),
+    }
 }

@@ -13,6 +13,7 @@ pub mod sqlite_file;
 pub mod stream;
 pub mod structure;
 pub mod switch;
+pub mod types;
 
 use adit::config::{Backend, Config, Profile};
 

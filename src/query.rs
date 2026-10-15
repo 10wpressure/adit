@@ -220,7 +220,8 @@ pub fn result_json(r: &QueryResult) -> serde_json::Value {
         // number, and an agent reasoning over a rounded figure is the
         // failure this whole project exists to avoid. Except SQL NULL,
         // which is JSON null — the grid's `NULL` is also what the text
-        // `NULL` reads, and a program must be able to tell them apart.
+        // `NULL` reads, and a program must be able to tell them apart —
+        // and a value adit could not read, which a caveat names.
         "rows": json_rows(r),
         "row_count": r.rows.len(),
         "truncated": r.truncated,
@@ -271,7 +272,7 @@ pub(crate) fn json_rows(r: &QueryResult) -> Vec<Vec<serde_json::Value>> {
             row.iter()
                 .enumerate()
                 .map(|(ci, cell)| {
-                    if r.is_null(ri, ci) {
+                    if r.is_null(ri, ci) || r.unreadable.contains(&ci) {
                         serde_json::Value::Null
                     } else {
                         serde_json::Value::String(cell.clone())
@@ -427,10 +428,7 @@ pub async fn execute(cfg: Config, args: Args) -> Outcome {
                     // it as a field
                     notes: match args.format {
                         Format::Csv => {
-                            let mut n: Vec<String> = adit::ui::csv::caveats(&r)
-                                .into_iter()
-                                .map(str::to_string)
-                                .collect();
+                            let mut n: Vec<String> = adit::ui::csv::caveats(&r);
                             if r.nulls.iter().any(|row| !row.is_empty()) {
                                 n.push(
                                     "SQL NULL is written as NULL, the same as the text NULL; \
@@ -654,6 +652,37 @@ mod tests {
             .map(|row| row[0].clone())
             .collect();
         assert_eq!(col, [serde_json::Value::Null, "NULL".into(), "".into()]);
+    }
+
+    /// A BLOB is its bytes, as the other engines show theirs. It was
+    /// `<2 bytes>`: a size, in the place a value goes.
+    #[tokio::test]
+    async fn sqlite_shows_a_blob_as_its_bytes() {
+        let dir = std::env::temp_dir().join(format!("adit-blob-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("b.db");
+        std::fs::File::create(&path).expect("create");
+        let db = adit::db::Db::sqlite(&path.to_string_lossy(), adit::db::Access::ReadWrite)
+            .await
+            .expect("open");
+        let r = db.query("SELECT x'dead' AS b").await.expect("query");
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(r.rows, [["0xDEAD"]]);
+        assert_eq!(r.unreadable, Vec::<usize>::new());
+    }
+
+    /// A column adit cannot read is null in JSON and named in a caveat,
+    /// and is not SQL NULL: `nulls` keeps meaning only that.
+    #[test]
+    fn an_unreadable_column_is_null_in_json_and_named() {
+        let mut r = result();
+        r.mark_unreadable(0);
+        let v: serde_json::Value = serde_json::from_str(&render(&r, Format::Json)).expect("json");
+        assert!(v["rows"][0][0].is_null(), "{v}");
+        let caveats = v["caveats"].to_string();
+        assert!(caveats.contains(&r.columns[0].0), "{caveats}");
+        assert!(!r.is_null(0, 0), "an unreadable cell was made SQL NULL");
     }
 
     /// The empty-result half of `--query-check`'s `empty`, for SQLite: no

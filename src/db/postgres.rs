@@ -236,7 +236,12 @@ impl PgDb {
         let mut budget = super::Budget::default();
         for row in rows.iter().take(ROW_CAP) {
             let mut cells: Vec<String> = (0..out.columns.len())
-                .map(|i| cell_to_string(row, i))
+                .map(|i| {
+                    cell_to_string(row, i).unwrap_or_else(|| {
+                        out.mark_unreadable(i);
+                        String::new()
+                    })
+                })
                 .collect();
             if !budget.accept(&mut cells) {
                 out.truncated = true;
@@ -410,42 +415,45 @@ fn is_null(row: &PgRow, i: usize) -> bool {
     row.try_get_raw(i).is_ok_and(|v| v.is_null())
 }
 
-fn cell_to_string(row: &PgRow, i: usize) -> String {
+/// The cell's text, read from the column's declared type. `None` when
+/// the type is one adit cannot read — the caller records that and says
+/// so, rather than putting a placeholder where a value would go.
+fn cell_to_string(row: &PgRow, i: usize) -> Option<String> {
+    use sqlx::ValueRef;
     if is_null(row, i) {
-        return "NULL".into();
+        return Some("NULL".into());
     }
-    if let Ok(v) = row.try_get::<String, _>(i) {
-        return v;
-    }
-    if let Ok(v) = row.try_get::<rust_decimal::Decimal, _>(i) {
-        return v.to_string();
-    }
-    for f in [
-        |r: &PgRow, i: usize| r.try_get::<i64, _>(i).map(|v| v.to_string()),
-        |r: &PgRow, i: usize| r.try_get::<i32, _>(i).map(|v| v.to_string()),
-        |r: &PgRow, i: usize| r.try_get::<bool, _>(i).map(|v| v.to_string()),
-        |r: &PgRow, i: usize| r.try_get::<f64, _>(i).map(|v| v.to_string()),
-        |r: &PgRow, i: usize| {
-            r.try_get::<chrono::DateTime<chrono::Utc>, _>(i)
-                .map(|v| v.to_rfc3339())
-        },
-        |r: &PgRow, i: usize| {
-            r.try_get::<chrono::NaiveDateTime, _>(i)
-                .map(|v| v.to_string())
-        },
-        // text arrays render like ClickHouse's, so the same value looks the
-        // same in both engines
-        |r: &PgRow, i: usize| {
-            r.try_get::<Vec<String>, _>(i)
-                .map(|v| serde_json::to_string(&v).unwrap_or_default())
-        },
-        |r: &PgRow, i: usize| r.try_get::<chrono::NaiveDate, _>(i).map(|v| v.to_string()),
-        |r: &PgRow, i: usize| r.try_get::<uuid::Uuid, _>(i).map(|v| v.to_string()),
-        |r: &PgRow, i: usize| r.try_get::<serde_json::Value, _>(i).map(|v| v.to_string()),
-    ] {
-        if let Ok(v) = f(row, i) {
-            return v;
+    let raw = row.try_get_raw(i).ok()?;
+    let ty = raw.type_info().into_owned();
+    let bytes = raw.as_bytes().ok()?;
+    render(&ty, bytes)
+}
+
+/// One value of `ty`, by its kind: a domain is its base type, an enum is
+/// its label, and arrays and ranges are read element by element with the
+/// element's own type.
+fn render(ty: &sqlx::postgres::PgTypeInfo, bytes: &[u8]) -> Option<String> {
+    use sqlx::TypeInfo;
+    use sqlx::postgres::PgTypeKind;
+    match ty.kind() {
+        PgTypeKind::Domain(base) => render(base, bytes),
+        PgTypeKind::Enum(_) => String::from_utf8(bytes.to_vec()).ok(),
+        PgTypeKind::Array(elem) => {
+            let oid = elem.oid().map_or(0, |o| o.0);
+            super::pg_text::array(bytes, &|b| render(elem, b), &|t| {
+                super::pg_text::json_bare(oid, t)
+            })
+        }
+        PgTypeKind::Range(elem) => super::pg_text::range(bytes, &|b| render(elem, b)),
+        PgTypeKind::Simple | PgTypeKind::Pseudo | PgTypeKind::Composite(_) => {
+            let oid = ty.oid()?.0;
+            super::pg_text::scalar(oid, bytes).or_else(|| {
+                // an extension's text type: its oid is not fixed, but its
+                // name is, and its binary form is the text
+                (ty.name() == "citext")
+                    .then(|| String::from_utf8(bytes.to_vec()).ok())
+                    .flatten()
+            })
         }
     }
-    "<unsupported>".into()
 }

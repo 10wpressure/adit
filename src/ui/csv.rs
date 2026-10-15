@@ -72,16 +72,24 @@ fn push_field(out: &mut String, s: &str) {
 
 /// What this export is not, in the user's words. Empty when it is the
 /// whole truth.
-pub fn caveats(r: &QueryResult) -> Vec<&'static str> {
+pub fn caveats(r: &QueryResult) -> Vec<String> {
     let mut out = Vec::new();
     if r.truncated {
-        out.push("stopped at the row cap — this is not the whole result");
+        out.push("stopped at the row cap — this is not the whole result".into());
     }
     if r.cancelled {
-        out.push("cancelled — this is a prefix");
+        out.push("cancelled — this is a prefix".into());
     }
     if r.rows.iter().flatten().any(|c| c.ends_with(ELIDED)) {
-        out.push("some cells were cut by the size cap");
+        out.push("some cells were cut by the size cap".into());
+    }
+    for &col in &r.unreadable {
+        if let Some((name, kind)) = r.columns.get(col) {
+            out.push(format!(
+                "{name} ({kind}) is a type adit cannot read, so its values are left out; \
+                 cast it to text in the query to see them"
+            ));
+        }
     }
     out
 }
@@ -115,6 +123,7 @@ mod tests {
             cancelled: false,
             cancel_error: None,
             nulls: Vec::new(),
+            unreadable: Vec::new(),
         }
     }
 

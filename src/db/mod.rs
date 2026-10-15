@@ -8,6 +8,7 @@ pub mod clickhouse;
 pub mod dsn;
 pub mod error;
 pub mod mysql;
+pub mod pg_text;
 pub mod postgres;
 pub mod sqlite;
 
@@ -98,6 +99,29 @@ pub(crate) fn columns_of<C: sqlx::Column>(columns: &[C]) -> Vec<(String, String)
         .collect()
 }
 
+/// `0x` and the bytes, at most `limit` of them, then the elision mark: hex
+/// is twice the value's size, and building all of it for a cell the
+/// budget is about to cut wastes that twice over.
+pub fn hex_capped(b: &[u8], limit: usize) -> String {
+    let shown = &b[..b.len().min(limit)];
+    let mut out = String::with_capacity(2 + shown.len() * 2);
+    out.push_str("0x");
+    for byte in shown {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02X}");
+    }
+    if shown.len() < b.len() {
+        out.push_str(ELIDED);
+    }
+    out
+}
+
+/// A binary value as a cell: `0x` and uppercase hex, capped at what a
+/// cell can hold.
+pub(crate) fn hex(b: &[u8]) -> String {
+    hex_capped(b, (CELL_CAP - 2) / 2)
+}
+
 /// One connection opened directly, before any pool exists.
 ///
 /// sqlx's pool treats a refused connect as a server still starting up and
@@ -140,6 +164,11 @@ pub struct QueryResult {
     /// rows to a program has to ask here instead. Empty for a row with no
     /// NULLs, which costs nothing; rows built without it have none.
     pub nulls: Vec<Vec<usize>>,
+    /// Columns of a type adit cannot read, in order of first sight. Their
+    /// cells are empty rather than a placeholder that reads as data, are
+    /// null in JSON, and a caveat names each with the cast that fixes it.
+    /// Apart from `nulls`, which means SQL NULL and nothing else.
+    pub unreadable: Vec<usize>,
 }
 
 impl QueryResult {
@@ -149,6 +178,13 @@ impl QueryResult {
         self.nulls.resize_with(self.rows.len(), Vec::new);
         self.rows.push(cells);
         self.nulls.push(nulls);
+    }
+
+    /// Record that `col` holds a type adit cannot read.
+    pub fn mark_unreadable(&mut self, col: usize) {
+        if !self.unreadable.contains(&col) {
+            self.unreadable.push(col);
+        }
     }
 
     /// Whether `row`, `col` is SQL NULL, as opposed to a value that reads
@@ -773,6 +809,15 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Capped before it is built, and marked as cut so the caveat fires.
+    #[test]
+    fn hex_is_capped_before_it_is_built() {
+        assert_eq!(hex_capped(&[0xde, 0xad], 10), "0xDEAD");
+        assert_eq!(hex_capped(&[1, 2, 3], 2), format!("0x0102{ELIDED}"));
+        let big = vec![0_u8; CELL_CAP];
+        assert!(hex(&big).len() <= CELL_CAP + ELIDED.len());
+    }
 
     #[tokio::test]
     async fn identifiers_are_quoted_per_engine() {

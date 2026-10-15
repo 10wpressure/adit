@@ -1519,7 +1519,18 @@ fn describe(r: &QueryResult) -> String {
         } else {
             String::new()
         }
-    )
+    ) + &unreadable(r)
+}
+
+/// Said on the status line as well as in exports, since the grid shows
+/// those cells empty and an empty cell is otherwise a value.
+fn unreadable(r: &QueryResult) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (name, kind) in r.unreadable.iter().filter_map(|&c| r.columns.get(c)) {
+        let _ = write!(out, " · {name} ({kind}) not readable — cast it to text");
+    }
+    out
 }
 
 fn sweep_idle(reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
