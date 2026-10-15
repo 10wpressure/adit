@@ -891,7 +891,8 @@ fn save_profile(
         let name = draft.name.trim().to_owned();
         if test_first && let Err(e) = test_connection(&draft).await {
             let work = Work::ProfileSaved(Err(format!(
-                "{e:#} — ^S saves it anyway if the server is simply down"
+                "{} — ^S saves it anyway if the server is simply down",
+                crate::db::error::chain(&e)
             )));
             let _ = tx.send(Msg::Work(origin, work)).await;
             return;
@@ -1896,7 +1897,7 @@ fn spawn_catalog_view(
             Catalogue::Indexes => db.indexes(&database, &table).await,
         };
         let work = Work::Query(Box::new(
-            got.map_err(|e| crate::db::scrub_known(&format!("{e:#}"))),
+            got.map_err(|e| crate::db::scrub_known(&crate::db::error::chain(&e))),
         ));
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
@@ -1988,7 +1989,7 @@ fn request_switch(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<M
                 guard.release_all_but(&name);
                 Work::Connected(name, db)
             }
-            Err(e) => Work::SwitchFailed(name, format!("{e:#}")),
+            Err(e) => Work::SwitchFailed(name, crate::db::error::chain(&e)),
         };
         drop(guard);
         let _ = tx.send(Msg::Work(origin, work)).await;
@@ -2524,7 +2525,7 @@ fn reopen(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, acc
     tokio::spawn(async move {
         let work = match reg.lock().await.reopen_with(&name, access).await {
             Ok(db) => Work::Reopened(access, db),
-            Err(e) => Work::ReopenFailed(access, format!("{e:#}")),
+            Err(e) => Work::ReopenFailed(access, crate::db::error::chain(&e)),
         };
         let _ = tx.send(Msg::Work(origin, work)).await;
     });

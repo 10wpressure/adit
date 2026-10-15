@@ -117,7 +117,7 @@ async fn main() -> Result<()> {
         // not fatal: the tunnel may be down or a password command may have
         // failed, and exiting to the shell is the least useful response.
         // Start, say why, and offer the picker.
-        Err(e) => (None, Some(format!("{e:#}"))),
+        Err(e) => (None, Some(adit::db::error::chain(&e))),
     };
     // connecting is network and possibly a GPG prompt, so it is reported
     // apart from the frame: the 100 ms target is ours, not the server's
