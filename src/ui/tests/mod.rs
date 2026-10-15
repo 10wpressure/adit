@@ -10,6 +10,7 @@ mod filter;
 mod groups;
 mod layout;
 mod marks;
+mod paste;
 mod performance;
 mod picker;
 mod profiles;

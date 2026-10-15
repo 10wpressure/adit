@@ -270,6 +270,15 @@ the leader is normal-mode only — in insert mode space is a character you
 are typing — and running a query mid-sentence is the point of it. `^C`
 is the terminal's convention rather than ours.
 
+**Paste** — a paste is text, never keys. In the editor it goes in at the
+cursor in any mode and leaves the mode as it was, as in nvim: after the
+cursor in normal mode, over the selection in visual. It never opens or
+accepts a completion, and one `u` takes it back. In the connection form,
+the `␣f` prompt or a `/` filter it goes into the field, on one line. In
+the tree and the results it does nothing, and the status line says so.
+That relies on bracketed paste, which current terminals have; one without
+it still sends a paste as keystrokes.
+
 **Find** — `␣f` opens a picker over every table on every open connection.
 It asks each connection for its whole table list once, rather than
 searching the part of the tree you happened to expand, so a table in a

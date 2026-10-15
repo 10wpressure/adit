@@ -5,7 +5,7 @@ use crate::ui::complete;
 
 /// An app in the editor, mid-insert, with a catalog that knows one
 /// database, two tables and one table's columns.
-fn editing(sql: &str) -> App {
+pub(super) fn editing(sql: &str) -> App {
     let mut a = app(Focus::Editor, EditorMode::Insert);
     let g = a.origin("ch-dev");
     apply_t(

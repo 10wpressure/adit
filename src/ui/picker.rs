@@ -146,6 +146,12 @@ impl Picker {
         self.rank();
     }
 
+    /// A paste: all of it, ranked once rather than once a character.
+    pub fn push_str(&mut self, s: &str) {
+        self.filter.push_str(s);
+        self.rank();
+    }
+
     pub fn pop(&mut self) {
         self.filter.pop();
         self.rank();

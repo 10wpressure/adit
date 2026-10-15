@@ -20,6 +20,7 @@ mod keys;
 pub mod langmap;
 mod leader;
 mod marks;
+mod paste;
 pub mod picker;
 mod restore;
 mod sql;
@@ -1154,7 +1155,7 @@ pub async fn run(
     // installed before init, so a panic between here and the first frame is
     // still cleaned up
     let restore = restore::Restore::install();
-    let mut terminal = ratatui::init();
+    let mut terminal = restore::take();
     let (tx, mut rx) = mpsc::channel::<Msg>(32);
 
     let notes = std::mem::take(&mut settings.theme_notes);
@@ -1192,8 +1193,8 @@ pub async fn run(
             // editor has it, and comes back afterwards
             restore.now();
             let outcome = edit_config_file();
-            terminal = ratatui::init();
-            // the guard was spent by the `now` above, and `init` has just
+            terminal = restore::take();
+            // the guard was spent by the `now` above, and `take` has just
             // taken the terminal again
             restore.rearm();
             terminal.clear()?;
@@ -1239,6 +1240,8 @@ pub async fn run(
                         if app.quit { break; }
                     }
                 }
+                // one piece of text, never keys: see `ui::paste`
+                Some(Ok(Event::Paste(text))) => keys::handle_paste(&mut app, &text, &tx),
                 Some(Ok(_)) => {}        // resize, focus, mouse: redraw only
                 Some(Err(e)) => { app.status = format!("input error: {e}"); }
                 None => break,           // terminal closed

@@ -261,6 +261,60 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
     }
 }
 
+/// A paste, which is text and never keys: it goes into whatever is taking
+/// text right now, in the order `handle_key` gives the keyboard out, and
+/// nowhere else. `translate` is never applied, so a Cyrillic paste stays
+/// Cyrillic even where a typed `р` would be the h key.
+pub fn handle_paste(app: &mut App, text: &str, tx: &mpsc::Sender<Msg>) {
+    use crate::ui::paste;
+    // a question is answered with y or n, and a paste must not be either
+    if app.confirm.is_some() {
+        app.status = "paste ignored: answer the question first".into();
+        return;
+    }
+    if let Some(p) = app.picker.as_mut() {
+        p.push_str(&paste::one_line(text));
+        app.arm_preview(tx);
+        return;
+    }
+    if let Some(f) = app.form.as_mut() {
+        if app.saving {
+            return;
+        }
+        if f.current().is_text() {
+            for c in paste::one_line(text).chars() {
+                f.push(c);
+            }
+        } else {
+            app.status = "paste ignored: this row is chosen with ← →, not typed".into();
+        }
+        return;
+    }
+    // a pending leader is waiting for a key, and a paste is not one
+    app.leader = false;
+    match app.focus {
+        Focus::Editor => {
+            paste::into_editor(&mut app.editor, text);
+            // no completion: the menu is for what is being typed, and a
+            // newline in the paste must not have accepted it either
+            app.menu = None;
+            // the user's own text now, so opening a table must not
+            // replace it
+            app.autofilled = false;
+            app.status.clear();
+        }
+        Focus::Catalog if app.workspace.filter.as_ref().is_some_and(|f| f.typing) => {
+            if let Some(f) = app.workspace.filter.as_mut() {
+                f.push_str(&paste::one_line(text));
+            }
+            app.rebuild_workspace();
+        }
+        Focus::Catalog | Focus::Results => {
+            app.status = "paste ignored: only the editor and a filter take text".into();
+        }
+    }
+}
+
 /// The one chord left, and why it is not on the leader.
 ///
 /// Everything global lives under `␣` now. Running a query cannot,

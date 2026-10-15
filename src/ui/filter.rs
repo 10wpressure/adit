@@ -67,6 +67,10 @@ impl Filter {
         self.query.push(c);
     }
 
+    pub fn push_str(&mut self, s: &str) {
+        self.query.push_str(s);
+    }
+
     pub fn pop(&mut self) {
         self.query.pop();
     }

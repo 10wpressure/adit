@@ -6,8 +6,42 @@
 //!
 //! Three ways out, and only the first used to be covered: a clean return, an
 //! error propagating out of the render loop with `?`, and a panic.
+//!
+//! adit also turns on bracketed paste, so that a paste arrives as one piece
+//! of text rather than as keystrokes that run as commands. That is a
+//! terminal mode too, and a shell left with it on wraps every paste in
+//! `\e[200~`…`\e[201~`. So it is turned on by `take` and off by `give_back`,
+//! the only ways in and out, and every path above goes through them.
 
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use std::cell::Cell;
+use std::io::Write;
+
+/// Take the terminal: raw mode, the alternate screen and bracketed paste.
+/// Used at start and on the way back from `$EDITOR`, so the two cannot
+/// drift apart.
+pub fn take() -> ratatui::DefaultTerminal {
+    let terminal = ratatui::init();
+    // a terminal that does not know the mode ignores it, and pastes then
+    // arrive as keys, as they always did
+    let _ = paste_on(&mut std::io::stdout());
+    terminal
+}
+
+/// Put back everything `take` changed. Errors are ignored: this runs on
+/// the way out, possibly inside a panic, with nobody left to tell.
+fn give_back() {
+    let _ = paste_off(&mut std::io::stdout());
+    ratatui::restore();
+}
+
+fn paste_on(out: &mut impl Write) -> std::io::Result<()> {
+    crossterm::execute!(out, EnableBracketedPaste)
+}
+
+fn paste_off(out: &mut impl Write) -> std::io::Result<()> {
+    crossterm::execute!(out, DisableBracketedPaste)
+}
 
 pub struct Restore {
     armed: Cell<bool>,
@@ -21,7 +55,7 @@ impl Restore {
     pub fn install() -> Self {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            ratatui::restore();
+            give_back();
             previous(info);
         }));
         Self {
@@ -37,7 +71,7 @@ impl Restore {
     /// testable without a terminal to look at.
     pub fn now(&self) -> bool {
         if self.armed.replace(false) {
-            ratatui::restore();
+            give_back();
             return true;
         }
         false
@@ -67,6 +101,18 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// On, and off again: a shell left in bracketed paste wraps every
+    /// paste in `^[[200~`, which is as broken as a shell left in raw mode.
+    #[test]
+    fn bracketed_paste_is_turned_on_and_off_again() {
+        let mut on = Vec::new();
+        paste_on(&mut on).unwrap();
+        assert_eq!(on, b"\x1b[?2004h");
+        let mut off = Vec::new();
+        paste_off(&mut off).unwrap();
+        assert_eq!(off, b"\x1b[?2004l");
+    }
 
     /// One test, not two: the panic hook is process-global, so anything that
     /// swaps it has to put it back before another test looks.
