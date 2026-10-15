@@ -23,9 +23,11 @@ pub fn lines(text: &str) -> String {
 }
 
 /// For a field that holds one line: the line breaks become spaces, which
-/// is what a URL broken across two lines by a chat client wants back.
+/// is what a URL broken across two lines by a chat client wants back. The
+/// one a copied line ends with goes, rather than becoming a space that
+/// narrows a filter to nothing.
 pub fn one_line(text: &str) -> String {
-    lines(text).replace('\n', " ")
+    lines(text).trim_end_matches('\n').replace('\n', " ")
 }
 
 /// Insert a paste into the editor, in whatever mode it is in, as one undo
@@ -35,7 +37,7 @@ pub fn one_line(text: &str) -> String {
 /// `p`. In visual mode it replaces the selection. In search mode it is
 /// more of the pattern.
 pub fn into_editor(ed: &mut EditorState, text: &str) {
-    let text = lines(text);
+    let mut text = lines(text);
     if text.is_empty() {
         return;
     }
@@ -55,11 +57,22 @@ pub fn into_editor(ed: &mut EditorState, text: &str) {
     ed.execute(SwitchMode(EditorMode::Insert));
     ed.cursor = at;
 
+    let mut linewise = false;
     match mode {
         EditorMode::Visual => {
             if let Some(sel) = ed.selection.take() {
+                let to_the_end = sel.end().row + 1 >= ed.lines.len();
                 let _ = sel.extract_from(&mut ed.lines);
                 ed.cursor = sel.start();
+                if sel.line_mode {
+                    ed.cursor.col = 0;
+                    linewise = true;
+                    // the rows are gone, and with nothing after them the
+                    // paste needs a row of its own, not the one above
+                    if to_the_end && ed.cursor.row >= ed.lines.len() {
+                        ed.lines.push(Vec::new());
+                    }
+                }
             }
         }
         // after the character under the cursor, unless there is none
@@ -72,12 +85,23 @@ pub fn into_editor(ed: &mut EditorState, text: &str) {
     }
     ed.cursor.row = ed.cursor.row.min(ed.lines.len() - 1);
     ed.cursor.col = ed.cursor.col.min(row_len(ed));
+    // whole lines are replaced by lines: the row that followed the
+    // selection is now under the cursor, and must not be joined on
+    let parted = linewise && row_len(ed) > 0 && !text.ends_with('\n');
+    if parted {
+        text.push('\n');
+    }
+
     for c in text.chars() {
         if c == '\n' {
             ed.execute(LineBreak(1));
         } else {
             ed.execute(InsertChar(c));
         }
+    }
+    if parted {
+        ed.cursor.row -= 1;
+        ed.cursor.col = row_len(ed);
     }
 
     if mode == EditorMode::Insert {

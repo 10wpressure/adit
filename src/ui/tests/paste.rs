@@ -92,6 +92,41 @@ fn a_paste_in_visual_mode_replaces_the_selection() {
     assert_eq!(a.sql(), "SELECT 1");
 }
 
+/// `V` selects whole lines, and what replaces them is lines too: the row
+/// after the selection must not be joined onto the paste.
+#[test]
+fn a_paste_over_whole_lines_keeps_the_next_line_its_own() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    a.editor = EditorState::new(Lines::from("first\nsecond"));
+    press_keys(
+        &mut a,
+        &[KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT)],
+    );
+    paste(&mut a, "x");
+    assert_eq!(a.sql(), "x\nsecond");
+    press(&mut a, "u");
+    assert_eq!(a.sql(), "first\nsecond");
+
+    // and on the last line, where nothing follows
+    a.editor = EditorState::new(Lines::from("first\nsecond"));
+    press(&mut a, "j");
+    press_keys(
+        &mut a,
+        &[KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT)],
+    );
+    paste(&mut a, "x");
+    assert_eq!(a.sql(), "first\nx");
+
+    // and over the only line there is
+    a.editor = EditorState::new(Lines::from("only"));
+    press_keys(
+        &mut a,
+        &[KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT)],
+    );
+    paste(&mut a, "x");
+    assert_eq!(a.sql(), "x");
+}
+
 /// Typed in normal mode, `р` is the h key. Pasted, it is a letter, and
 /// the cursor counts it as one.
 #[test]
@@ -132,9 +167,10 @@ fn a_paste_fills_the_forms_url_field_on_one_line() {
     }
     paste(&mut a, "http://localhost:18123\n");
     let f = a.form.as_ref().unwrap();
+    // a copied line usually ends in its newline, which is not a space
     assert_eq!(
         f.value(crate::ui::form::Field::Url),
-        "http://localhost:18123 "
+        "http://localhost:18123"
     );
 }
 
@@ -151,7 +187,7 @@ fn a_paste_goes_into_the_pickers_prompt() {
 fn a_paste_goes_into_an_open_filter() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
     press_catalog(&mut a, "/");
-    paste(&mut a, "dev");
+    paste(&mut a, "dev\r\n");
     assert_eq!(a.workspace.filter.as_ref().unwrap().query, "dev");
 }
 
