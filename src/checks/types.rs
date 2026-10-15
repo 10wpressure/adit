@@ -70,6 +70,9 @@ const PG: &[(&str, Expect)] = &[
     ),
     ("'NaN'::numeric", Server),
     ("'2026-01-01'::date", Server),
+    // past chrono's last year, and before year 1, which has no year 0
+    ("'300000-01-01'::date", Server),
+    ("'0044-03-15 BC'::date", Server),
     ("'infinity'::timestamp", Server),
     ("'[1,5)'::int4range", Server),
     ("'empty'::int4range", Server),
@@ -171,18 +174,76 @@ fn sql(engine: &str, cases: &[(&str, Expect)]) -> String {
     format!("SELECT {}", cols.join(", "))
 }
 
+fn run(profile: &str, sql: String, allow_writes: bool) -> Args {
+    Args {
+        profile: Some(profile.into()),
+        format: Format::Json,
+        sql: Source::Literal(sql),
+        allow_writes,
+        groups: Vec::new(),
+        batch: false,
+    }
+}
+
+/// One value that cannot be read does not take the readable ones in its
+/// column with it: a timestamp past chrono's range, beside one inside it.
+async fn mixed() -> Result<()> {
+    let sql = "SELECT t FROM (VALUES ('2026-01-01'::timestamp), ('290000-01-01'::timestamp)) v(t)";
+    let out = query::execute(dev_config(), run("pg-dev", sql.into(), false)).await;
+    let v: serde_json::Value = serde_json::from_str(&out.data)?;
+    ensure!(
+        v["rows"][0][0] == "2026-01-01 00:00:00" && v["rows"][1][0].is_null(),
+        "a column with one unreadable value read as {}",
+        v["rows"]
+    );
+    let caveats = v["caveats"].to_string();
+    ensure!(
+        caveats.contains("1 value of t"),
+        "the unreadable value is not named: {caveats}"
+    );
+    Ok(())
+}
+
+/// The kinds a built-in type never has: an enum, which is its label, and
+/// a domain, which is its base type — and arrays of each, which are read
+/// by the element's kind rather than the header's OID. Made on the dev
+/// stack for the check, and dropped again.
+async fn custom() -> Result<()> {
+    let ddl = [
+        "DROP TYPE IF EXISTS adit_mood",
+        "DROP DOMAIN IF EXISTS adit_pos",
+        "CREATE TYPE adit_mood AS ENUM ('ok', 'sad')",
+        "CREATE DOMAIN adit_pos AS int CHECK (VALUE > 0)",
+    ];
+    for sql in ddl {
+        let out = query::execute(dev_config(), run("pg-dev", sql.into(), true)).await;
+        ensure!(
+            out.code == query::OK,
+            "{sql}: exited {}: {}",
+            out.code,
+            out.data
+        );
+    }
+    let sql = "SELECT 'ok'::adit_mood, ARRAY['ok', 'sad']::adit_mood[], 5::adit_pos, ARRAY[5]::adit_pos[]";
+    let out = query::execute(dev_config(), run("pg-dev", sql.into(), false)).await;
+    for sql in ["DROP TYPE adit_mood", "DROP DOMAIN adit_pos"] {
+        let _ = query::execute(dev_config(), run("pg-dev", sql.into(), true)).await;
+    }
+    let v: serde_json::Value = serde_json::from_str(&out.data)?;
+    ensure!(
+        v["rows"][0] == serde_json::json!(["ok", r#"["ok","sad"]"#, "5", "[5]"]),
+        "an enum, its array, a domain and its array read as {}",
+        v["rows"][0]
+    );
+    Ok(())
+}
+
 pub async fn types() -> Result<String> {
+    mixed().await?;
+    custom().await?;
     let mut seen = 0;
     for (profile, cases) in [("pg-dev", PG), ("my-dev", MY), ("ch-dev", CH)] {
-        let args = Args {
-            profile: Some(profile.into()),
-            format: Format::Json,
-            sql: Source::Literal(sql(profile, cases)),
-            allow_writes: false,
-            groups: Vec::new(),
-            batch: false,
-        };
-        let out = query::execute(dev_config(), args).await;
+        let out = query::execute(dev_config(), run(profile, sql(profile, cases), false)).await;
         ensure!(
             out.code == query::OK,
             "{profile}: exited {}: {}",
@@ -224,6 +285,6 @@ pub async fn types() -> Result<String> {
         ensure!(wrong.is_empty(), "{profile}:\n    {}", wrong.join("\n    "));
     }
     Ok(format!(
-        "{seen} values on three engines read as the server writes them, or as documented; an unreadable type is null and named"
+        "{seen} values on three engines read as the server writes them, or as documented; enums, domains and their arrays; an unreadable value is null and named, and only it"
     ))
 }

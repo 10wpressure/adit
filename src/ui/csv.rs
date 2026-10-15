@@ -83,11 +83,16 @@ pub fn caveats(r: &QueryResult) -> Vec<String> {
     if r.rows.iter().flatten().any(|c| c.ends_with(ELIDED)) {
         out.push("some cells were cut by the size cap".into());
     }
-    for &col in &r.unreadable {
+    for (col, n) in r.unreadable_columns() {
         if let Some((name, kind)) = r.columns.get(col) {
+            let what = if n == 1 {
+                "1 value".to_string()
+            } else {
+                format!("{n} values")
+            };
             out.push(format!(
-                "{name} ({kind}) is a type adit cannot read, so its values are left out; \
-                 cast it to text in the query to see them"
+                "{what} of {name} ({kind}) could not be read and are left out; \
+                 cast the column to text in the query to see them"
             ));
         }
     }

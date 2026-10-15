@@ -20,9 +20,6 @@
 
 use std::fmt::Write;
 
-/// The Postgres epoch, which dates, times and timestamps count from.
-const EPOCH_DAYS_FROM_CE: i32 = 730_120;
-
 /// A scalar of a built-in type, by OID. `None` for a type this does not
 /// know, or bytes that are not that type's layout.
 pub fn scalar(oid: u32, b: &[u8]) -> Option<String> {
@@ -50,7 +47,7 @@ pub fn scalar(oid: u32, b: &[u8]) -> Option<String> {
         701 => float8(f64::from_be_bytes(b.try_into().ok()?)),
         790 => money(i64::from_be_bytes(b.try_into().ok()?)),
         1700 => numeric(b)?,
-        1082 => date(i32::from_be_bytes(b.try_into().ok()?))?,
+        1082 => date(i32::from_be_bytes(b.try_into().ok()?)),
         1083 => time(i64::from_be_bytes(b.try_into().ok()?)),
         1266 => timetz(b)?,
         1114 => timestamp(i64::from_be_bytes(b.try_into().ok()?))?,
@@ -218,14 +215,30 @@ pub fn numeric(b: &[u8]) -> Option<String> {
     Some(out)
 }
 
-fn date(days: i32) -> Option<String> {
+/// The calendar date `days` after 2000-01-01, worked out here rather than
+/// through chrono, whose years end at 262143: Postgres's run to 5874897
+/// and back to 4713 BC, which it writes with a ` BC` suffix and no year 0.
+fn date(days: i32) -> String {
     match days {
-        i32::MAX => Some("infinity".into()),
-        i32::MIN => Some("-infinity".into()),
-        d => Some(
-            chrono::NaiveDate::from_num_days_from_ce_opt(d.checked_add(EPOCH_DAYS_FROM_CE)?)?
-                .to_string(),
-        ),
+        i32::MAX => return "infinity".into(),
+        i32::MIN => return "-infinity".into(),
+        _ => {}
+    }
+    // Hinnant's civil_from_days, which counts from 1970-01-01: 10957 days
+    // before the Postgres epoch, and 719468 after 0000-03-01
+    let z = i64::from(days) + 10_957 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    if year > 0 {
+        format!("{year:04}-{month:02}-{day:02}")
+    } else {
+        format!("{:04}-{month:02}-{day:02} BC", 1 - year)
     }
 }
 
@@ -508,6 +521,21 @@ mod tests {
         assert_eq!(interval_of(-7_200_000_000, 1, 0), "1 day -02:00:00");
         assert_eq!(interval_of(0, 0, -14), "-1 years -2 mons");
         assert_eq!(interval_of(90_000_000_000, 0, 0), "25:00:00");
+    }
+
+    /// Against the server's own text, including past chrono's range and
+    /// before year 1, which has no year 0.
+    #[test]
+    fn a_date_reads_across_the_whole_range() {
+        assert_eq!(date(0), "2000-01-01");
+        assert_eq!(date(9497), "2026-01-01");
+        assert_eq!(date(-1), "1999-12-31");
+        assert_eq!(date(59), "2000-02-29");
+        assert_eq!(date(108_842_265), "300000-01-01");
+        assert_eq!(date(-730_119), "0001-01-01");
+        assert_eq!(date(-730_120), "0001-12-31 BC");
+        assert_eq!(date(-2_451_507), "4713-01-01 BC");
+        assert_eq!(date(i32::MAX), "infinity");
     }
 
     #[test]

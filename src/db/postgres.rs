@@ -429,6 +429,15 @@ fn cell_to_string(row: &PgRow, i: usize) -> Option<String> {
     render(&ty, bytes)
 }
 
+/// The OID of the type a domain is built on, through any number of them,
+/// so an array of a domain over `int` is numbers like one of `int`.
+fn base_oid(ty: &sqlx::postgres::PgTypeInfo) -> u32 {
+    match ty.kind() {
+        sqlx::postgres::PgTypeKind::Domain(base) => base_oid(base),
+        _ => ty.oid().map_or(0, |o| o.0),
+    }
+}
+
 /// One value of `ty`, by its kind: a domain is its base type, an enum is
 /// its label, and arrays and ranges are read element by element with the
 /// element's own type.
@@ -439,7 +448,7 @@ fn render(ty: &sqlx::postgres::PgTypeInfo, bytes: &[u8]) -> Option<String> {
         PgTypeKind::Domain(base) => render(base, bytes),
         PgTypeKind::Enum(_) => String::from_utf8(bytes.to_vec()).ok(),
         PgTypeKind::Array(elem) => {
-            let oid = elem.oid().map_or(0, |o| o.0);
+            let oid = base_oid(elem);
             super::pg_text::array(bytes, &|b| render(elem, b), &|t| {
                 super::pg_text::json_bare(oid, t)
             })

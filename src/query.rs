@@ -265,6 +265,8 @@ async fn run_batch(db: &adit::db::Db, statements: &[String]) -> Outcome {
 
 /// Rows for JSON: every value an exact string, SQL NULL a JSON null.
 pub(crate) fn json_rows(r: &QueryResult) -> Vec<Vec<serde_json::Value>> {
+    let unreadable: std::collections::HashSet<(usize, usize)> =
+        r.unreadable.iter().copied().collect();
     r.rows
         .iter()
         .enumerate()
@@ -272,7 +274,7 @@ pub(crate) fn json_rows(r: &QueryResult) -> Vec<Vec<serde_json::Value>> {
             row.iter()
                 .enumerate()
                 .map(|(ci, cell)| {
-                    if r.is_null(ri, ci) || r.unreadable.contains(&ci) {
+                    if r.is_null(ri, ci) || unreadable.contains(&(ri, ci)) {
                         serde_json::Value::Null
                     } else {
                         serde_json::Value::String(cell.clone())
@@ -669,20 +671,25 @@ mod tests {
         db.close().await;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(r.rows, [["0xDEAD"]]);
-        assert_eq!(r.unreadable, Vec::<usize>::new());
+        assert_eq!(r.unreadable, Vec::<(usize, usize)>::new());
     }
 
-    /// A column adit cannot read is null in JSON and named in a caveat,
-    /// and is not SQL NULL: `nulls` keeps meaning only that.
+    /// A value adit cannot read is null in JSON and its column named in a
+    /// caveat — that value only, not the readable ones beside it in the
+    /// column — and it is not SQL NULL: `nulls` keeps meaning only that.
     #[test]
-    fn an_unreadable_column_is_null_in_json_and_named() {
+    fn an_unreadable_value_is_null_in_json_and_named() {
         let mut r = result();
         r.mark_unreadable(0);
+        r.push_row(vec![String::new(), "2".into()], Vec::new());
+        r.push_row(vec!["3".into(), "3".into()], Vec::new());
         let v: serde_json::Value = serde_json::from_str(&render(&r, Format::Json)).expect("json");
-        assert!(v["rows"][0][0].is_null(), "{v}");
+        assert_eq!(v["rows"][0][0], "1", "{v}");
+        assert!(v["rows"][1][0].is_null(), "{v}");
+        assert_eq!(v["rows"][2][0], "3", "{v}");
         let caveats = v["caveats"].to_string();
-        assert!(caveats.contains(&r.columns[0].0), "{caveats}");
-        assert!(!r.is_null(0, 0), "an unreadable cell was made SQL NULL");
+        assert!(caveats.contains("1 value of id"), "{caveats}");
+        assert!(!r.is_null(1, 0), "an unreadable cell was made SQL NULL");
     }
 
     /// The empty-result half of `--query-check`'s `empty`, for SQLite: no

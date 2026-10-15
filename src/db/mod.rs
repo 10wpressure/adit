@@ -164,11 +164,14 @@ pub struct QueryResult {
     /// rows to a program has to ask here instead. Empty for a row with no
     /// NULLs, which costs nothing; rows built without it have none.
     pub nulls: Vec<Vec<usize>>,
-    /// Columns of a type adit cannot read, in order of first sight. Their
-    /// cells are empty rather than a placeholder that reads as data, are
-    /// null in JSON, and a caveat names each with the cast that fixes it.
-    /// Apart from `nulls`, which means SQL NULL and nothing else.
-    pub unreadable: Vec<usize>,
+    /// `(row, column)` of each value adit could not read: a type it does
+    /// not know, or one value of a known type it cannot represent, such as
+    /// a date past chrono's range. Per cell, so one bad value does not
+    /// take the readable rows of its column with it. The cells are empty
+    /// rather than a placeholder that reads as data, are null in JSON, and
+    /// a caveat names the column with the cast that fixes it. Apart from
+    /// `nulls`, which means SQL NULL and nothing else.
+    pub unreadable: Vec<(usize, usize)>,
 }
 
 impl QueryResult {
@@ -180,11 +183,27 @@ impl QueryResult {
         self.nulls.push(nulls);
     }
 
-    /// Record that `col` holds a type adit cannot read.
+    /// Record that `col` of the row about to be pushed could not be read.
     pub fn mark_unreadable(&mut self, col: usize) {
-        if !self.unreadable.contains(&col) {
-            self.unreadable.push(col);
+        self.unreadable.push((self.rows.len(), col));
+    }
+
+    /// The columns with a value adit could not read, and how many, in
+    /// column order. Marks on a row the budget then refused are not
+    /// counted: that row is not in the result.
+    pub fn unreadable_columns(&self) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for &(row, col) in &self.unreadable {
+            if row >= self.rows.len() {
+                continue;
+            }
+            match out.iter_mut().find(|(c, _)| *c == col) {
+                Some((_, n)) => *n += 1,
+                None => out.push((col, 1)),
+            }
         }
+        out.sort_unstable();
+        out
     }
 
     /// Whether `row`, `col` is SQL NULL, as opposed to a value that reads

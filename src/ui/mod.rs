@@ -1527,8 +1527,13 @@ fn describe(r: &QueryResult) -> String {
 fn unreadable(r: &QueryResult) -> String {
     use std::fmt::Write;
     let mut out = String::new();
-    for (name, kind) in r.unreadable.iter().filter_map(|&c| r.columns.get(c)) {
-        let _ = write!(out, " · {name} ({kind}) not readable — cast it to text");
+    for (col, n) in r.unreadable_columns() {
+        if let Some((name, kind)) = r.columns.get(col) {
+            let _ = write!(
+                out,
+                " · {n} of {name} ({kind}) not readable — cast it to text"
+            );
+        }
     }
     out
 }
