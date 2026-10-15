@@ -499,7 +499,9 @@ async fn open(name: &str, profile: &Profile, access: Access) -> Result<Db> {
 /// own text with every secret cut out. Losing the code in that case is the
 /// right trade: an error that carries a password is not one to keep.
 fn scrubbed(e: anyhow::Error, secrets: &[String]) -> anyhow::Error {
-    let text = format!("{e:#}");
+    // the chain as `ServerError` words it, so flattening does not keep
+    // sqlx's habit of repeating the cause after its own message
+    let text = crate::db::error::chain(&e);
     let clean = crate::db::scrub(&text, secrets);
     if clean == text {
         e
@@ -529,6 +531,18 @@ mod tests {
             kept.downcast_ref::<std::io::Error>().is_some(),
             "a clean error lost its type"
         );
+    }
+
+    /// sqlx's io error prints its cause and then has it as its source, so
+    /// `{:#}` said `Connection refused` twice once a scrub flattened it.
+    #[test]
+    fn a_scrubbed_error_names_its_cause_once() {
+        let secrets = vec!["S3cret".to_string()];
+        let io = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "Connection refused");
+        let e = anyhow::Error::new(sqlx::Error::Io(io)).context("connecting to S3cret@host");
+        let out = format!("{:#}", scrubbed(e, &secrets));
+        assert_eq!(out.matches("Connection refused").count(), 1, "{out}");
+        assert!(!out.contains("S3cret"), "{out}");
     }
 
     /// prod is read-only and production; dev only groups; one profile in

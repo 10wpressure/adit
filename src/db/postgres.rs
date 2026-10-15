@@ -44,16 +44,18 @@ impl PgDb {
         if !creds.database.is_empty() {
             opts = opts.database(creds.database);
         }
+        // the first connection proves the server is there and answers the
+        // one question asked at open; the pool opens its own on first use
+        let mut first: PgConnection = super::first_connection(&opts, deadline, url).await?;
+        let database: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(&mut first)
+            .await
+            .context("asking which database this connection is bound to")?;
+        let _ = first.close().await;
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .acquire_timeout(deadline)
-            .connect_with(opts)
-            .await
-            .with_context(|| format!("connecting to {}", super::redact_url(url)))?;
-        let database: String = sqlx::query_scalar("SELECT current_database()")
-            .fetch_one(&pool)
-            .await
-            .context("asking which database this connection is bound to")?;
+            .connect_lazy_with(opts);
         Ok(Self {
             pool,
             access,

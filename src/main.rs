@@ -102,6 +102,11 @@ async fn main() -> Result<()> {
             std::process::exit(query::USAGE);
         }
     };
+    // before `open`, which would otherwise spend its own deadline on a
+    // default profile pointing at the stopped stack
+    if std::env::args().any(|a| checks::NEEDS_STACK.contains(&a.as_str())) {
+        checks::stack_is_up().await?;
+    }
     let (reg, active, opened, mut settings) = open(profile.as_deref(), read_only, &groups).await?;
     // set here rather than inside `open`, which has four exits and no
     // business knowing about command-line flags

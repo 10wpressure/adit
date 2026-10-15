@@ -137,6 +137,14 @@ pub async fn query_check() -> Result<()> {
         }
     }
 
+    match connect_failures().await {
+        Ok(note) => println!("  {:<12} PASS ({note})", "connect"),
+        Err(why) => {
+            println!("  {:<12} FAIL ({why:#})", "connect");
+            failures += 1;
+        }
+    }
+
     match codes().await {
         Ok(note) => println!("  {:<12} PASS ({note})", "exit codes"),
         Err(why) => {
@@ -308,7 +316,6 @@ fn leaky_profiles() -> (Config, Vec<(&'static str, bool)>) {
 
 async fn no_secret_escapes() -> Result<String> {
     let (cfg, names) = leaky_profiles();
-    // together, because each waits out the pool's timeout before failing.
     // Port 1 on loopback: --allow-writes here has nothing to write to.
     let runs = names.iter().map(|&(name, writes)| {
         let cfg = cfg.clone();
@@ -334,6 +341,142 @@ async fn no_secret_escapes() -> Result<String> {
         "{} credential shapes, inline and from commands, reach neither stdout nor stderr",
         names.len()
     ))
+}
+
+/// A connection that cannot open says why, and says it at once.
+///
+/// sqlx's pool retried a refused connect for the whole 30 s deadline and
+/// then reported only `pool timed out`, so a stopped server, a wrong port
+/// and a wrong password were one message after one wait. Refused and
+/// rejected are asserted fast and in their own words; a host that never
+/// answers is the one case that should wait, and is given a short
+/// deadline so it can be asserted to.
+async fn connect_failures() -> Result<String> {
+    use std::time::{Duration, Instant};
+    const FAST: Duration = Duration::from_secs(2);
+
+    let mut cfg = Config::default();
+    for (name, backend, url) in [
+        (
+            "pg-refused",
+            Backend::Postgres,
+            "postgres://adit@127.0.0.1:1/adit_dev",
+        ),
+        (
+            "my-refused",
+            Backend::MySql,
+            "mysql://adit@127.0.0.1:1/adit_dev",
+        ),
+        // no password in the url: the url's own would be scrubbed out of a
+        // message naming user "adit", and the code with it
+        (
+            "pg-badpass",
+            Backend::Postgres,
+            "postgres://adit@127.0.0.1:15432/adit_dev",
+        ),
+        (
+            "my-badpass",
+            Backend::MySql,
+            "mysql://adit@127.0.0.1:13306/adit_dev?ssl-mode=REQUIRED",
+        ),
+    ] {
+        cfg.profiles.insert(
+            name.into(),
+            Profile {
+                backend,
+                url: url.into(),
+                password_command: Some("printf NotAditsPassword".into()),
+                ..Profile::default()
+            },
+        );
+    }
+
+    for name in ["pg-refused", "my-refused"] {
+        let t0 = Instant::now();
+        let out = query::execute(cfg.clone(), args(name, "SELECT 1", false)).await;
+        let took = t0.elapsed();
+        let said = format!("{}\n{}", out.notes.join("\n"), out.data);
+        ensure!(
+            out.code == query::CANNOT_CONNECT,
+            "{name}: exited {}, not {}",
+            out.code,
+            query::CANNOT_CONNECT
+        );
+        ensure!(took < FAST, "{name}: a refused port took {took:?} to fail");
+        ensure!(
+            said.to_lowercase().contains("refused"),
+            "{name}: the refusal is not named:\n{said}"
+        );
+    }
+
+    // the server's own code, so a caller can tell a credential from a route
+    for (name, code) in [("pg-badpass", "28P01"), ("my-badpass", "28000")] {
+        let t0 = Instant::now();
+        let out = query::execute(cfg.clone(), args(name, "SELECT 1", false)).await;
+        let took = t0.elapsed();
+        ensure!(
+            out.code == query::CANNOT_CONNECT,
+            "{name}: exited {}, not {}",
+            out.code,
+            query::CANNOT_CONNECT
+        );
+        ensure!(
+            took < FAST,
+            "{name}: a wrong password took {took:?} to fail"
+        );
+        let v: serde_json::Value = serde_json::from_str(&out.data)
+            .map_err(|e| anyhow::anyhow!("{name}: stdout is not an error object: {e}"))?;
+        ensure!(
+            v["error"]["code"] == code,
+            "{name}: the code is {}, not {code}: {v}",
+            v["error"]["code"]
+        );
+    }
+
+    unanswering().await?;
+
+    Ok("refused in under 2s and named · 28P01 / 28000 on a wrong password · an unanswering host times out connecting".into())
+}
+
+/// TEST-NET-1 black-holes rather than refusing, so only the deadline ends
+/// this, and it has to say that is what happened.
+async fn unanswering() -> Result<()> {
+    use adit::db::access::Access;
+    use std::time::{Duration, Instant};
+
+    let deadline = Duration::from_secs(2);
+    let creds = super::dev_creds();
+    let t0 = Instant::now();
+    let pg = adit::db::postgres::PgDb::connect(
+        "postgres://192.0.2.1:5432/adit_dev",
+        creds,
+        deadline,
+        Access::ReadOnly,
+    )
+    .await
+    .err();
+    let my = adit::db::mysql::MySqlDb::connect(
+        "mysql://192.0.2.1:3306/adit_dev",
+        creds,
+        deadline,
+        Access::ReadOnly,
+    )
+    .await
+    .err();
+    let took = t0.elapsed();
+    for (name, e) in [("postgres", pg), ("mysql", my)] {
+        let why = e.map(|e| format!("{e:#}")).unwrap_or_default();
+        ensure!(
+            why.contains("timed out after 2s connecting to"),
+            "{name}: an unanswering host said {why:?}"
+        );
+    }
+    ensure!(
+        took < 2 * deadline + Duration::from_secs(1),
+        "two 2s deadlines took {took:?}"
+    );
+
+    Ok(())
 }
 
 /// A caller that cannot tell a bad query from a bad tunnel will retry the

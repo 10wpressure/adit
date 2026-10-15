@@ -20,6 +20,44 @@ pub const CH_URL: &str = "http://127.0.0.1:18123";
 pub const PG_URL: &str = "postgres://adit:adit@127.0.0.1:15432/adit_dev";
 pub const MY_URL: &str = "mysql://adit:adit@127.0.0.1:13306/adit_dev?ssl-mode=REQUIRED";
 
+/// The checks that talk to the compose stack; `--sqlite-check` builds its
+/// own file and `--key-probe` reads the terminal.
+pub const NEEDS_STACK: [&str; 8] = [
+    "--cancel-check",
+    "--switch-check",
+    "--cross-engine-check",
+    "--stream-check",
+    "--query-check",
+    "--index-check",
+    "--structure-check",
+    "--readonly-check",
+];
+
+/// Refuses to start when the stack is not listening.
+///
+/// With it stopped, `--query-check` sat for over five minutes: every
+/// connection it opened waited out its own deadline. One look at the three
+/// ports first turns that into one line, at once, that says what to run.
+pub async fn stack_is_up() -> anyhow::Result<()> {
+    use std::time::Duration;
+    let mut down = Vec::new();
+    for (engine, port) in [("postgres", 15432), ("mysql", 13306), ("clickhouse", 18123)] {
+        let probe = tokio::net::TcpStream::connect(("127.0.0.1", port));
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(1), probe).await,
+            Ok(Ok(_))
+        ) {
+            down.push(format!("{engine} on 127.0.0.1:{port}"));
+        }
+    }
+    anyhow::ensure!(
+        down.is_empty(),
+        "the dev stack is down ({}): run `mise run up`",
+        down.join(", ")
+    );
+    Ok(())
+}
+
 fn profile(backend: Backend, url: &str) -> Profile {
     Profile {
         backend,

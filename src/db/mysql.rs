@@ -64,12 +64,14 @@ impl MySqlDb {
         if !creds.database.is_empty() {
             opts = opts.database(creds.database);
         }
+        // the first connection proves the server is there; the pool opens
+        // its own on first use
+        let first: MySqlConnection = super::first_connection(&opts, deadline, url).await?;
+        let _ = first.close().await;
         let pool = MySqlPoolOptions::new()
             .max_connections(4)
             .acquire_timeout(deadline)
-            .connect_with(opts)
-            .await
-            .with_context(|| format!("connecting to {}", super::redact_url(url)))?;
+            .connect_lazy_with(opts);
         Ok(Self { pool, access })
     }
 

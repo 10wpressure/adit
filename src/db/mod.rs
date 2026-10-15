@@ -98,6 +98,29 @@ pub(crate) fn columns_of<C: sqlx::Column>(columns: &[C]) -> Vec<(String, String)
         .collect()
 }
 
+/// One connection opened directly, before any pool exists.
+///
+/// sqlx's pool treats a refused connect as a server still starting up and
+/// retries it until the acquire deadline, then reports only `pool timed
+/// out`: a stopped server, a wrong port and a firewall all took 30 s and
+/// read the same. Opened here, the refusal arrives at once and says what
+/// it was, and an address that never answers says it timed out connecting.
+pub(crate) async fn first_connection<C: sqlx::Connection>(
+    opts: &C::Options,
+    deadline: Duration,
+    url: &str,
+) -> anyhow::Result<C> {
+    use anyhow::Context;
+    match tokio::time::timeout(deadline, C::connect_with(opts)).await {
+        Ok(opened) => opened.with_context(|| format!("connecting to {}", redact_url(url))),
+        Err(_) => anyhow::bail!(
+            "timed out after {}s connecting to {}",
+            deadline.as_secs(),
+            redact_url(url)
+        ),
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct QueryResult {
     /// (column name, declared type)

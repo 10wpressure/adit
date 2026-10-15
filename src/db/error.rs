@@ -101,7 +101,7 @@ impl fmt::Display for ServerError {
 
 /// The chain, joined, without a cause that only repeats what the error
 /// above it already said.
-fn chain(e: &anyhow::Error) -> String {
+pub(crate) fn chain(e: &anyhow::Error) -> String {
     let mut out: Vec<String> = Vec::new();
     for cause in e.chain() {
         let text = cause.to_string();
