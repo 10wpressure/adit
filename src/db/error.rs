@@ -35,6 +35,16 @@ impl ServerError {
     /// above it — `running query`, `submitting query` — name the step, not
     /// the news.
     pub fn from_error(e: &anyhow::Error) -> Self {
+        let mut found = Self::unscrubbed(e);
+        // the one funnel query-time errors pass through on their way to
+        // text, so the one place a resolved secret is cut out of them
+        found.message = super::scrub_known(&found.message);
+        found.detail = found.detail.map(|d| super::scrub_known(&d));
+        found.hint = found.hint.map(|h| super::scrub_known(&h));
+        found
+    }
+
+    fn unscrubbed(e: &anyhow::Error) -> Self {
         for cause in e.chain() {
             if let Some(sqlx::Error::Database(d)) = cause.downcast_ref::<sqlx::Error>() {
                 return Self::from_database(d.as_ref());
@@ -136,6 +146,18 @@ fn clickhouse_exception(text: &str) -> Option<ServerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An error raised long after `open`, from code that never saw the
+    /// profile, still has the secret cut out on its way to text.
+    #[test]
+    fn a_later_error_is_scrubbed_of_a_secret_resolved_earlier() {
+        super::super::remember_secrets(&["S3cretResolvedEarlier".into()]);
+        let e =
+            anyhow::anyhow!("handshake with S3cretResolvedEarlier failed").context("running query");
+        let got = ServerError::from_error(&e).to_string();
+        assert!(!got.contains("S3cret"), "{got}");
+        assert!(got.contains("handshake with … failed"), "{got}");
+    }
 
     #[test]
     fn a_clickhouse_exception_is_read_out_of_its_framing() {

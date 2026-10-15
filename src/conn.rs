@@ -480,6 +480,7 @@ async fn open(name: &str, profile: &Profile, access: Access) -> Result<Db> {
     // error: the password, and whatever the url carries
     let mut secrets = crate::db::url_secrets(url);
     secrets.push(resolved.password.expose().to_string());
+    crate::db::remember_secrets(&secrets);
     let opened = match profile.backend {
         Backend::ClickHouse => Db::clickhouse(url, creds, access).await,
         Backend::Postgres => Db::postgres(url, creds, access).await,

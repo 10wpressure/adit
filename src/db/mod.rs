@@ -345,38 +345,46 @@ pub struct Creds<'a> {
 /// this knew only the first — so the other two went out whole, in the
 /// `connecting to …` line an agent then pasted into a task:
 ///
-/// - the userinfo of a url, up to the *last* `@` before the query, since a
-///   password may hold an `@` of its own (`u:p@ss@host`)
+/// - the userinfo of a url
 /// - a Go/`DataGrip` DSN, `user:pass@tcp(host)/db`, which has no `://` at all
 /// - a `password=` (or `pass`, `pwd`, …) query parameter
+///
+/// The userinfo is taken to run to the *last* `@` in the whole string, not
+/// to the first `?`, `/` or `(`: a password may hold any of those, and
+/// stopping at one printed the rest. That over-redacts a url whose query
+/// has an `@` in it, which is the right way round to be wrong.
 pub fn redact_url(url: &str) -> String {
-    let (head, query) = match url.split_once('?') {
-        Some((h, q)) => (h, Some(q)),
-        None => (url, None),
+    let (head, rest) = match userinfo(url) {
+        Some((start, at)) => (format!("{}…@", &url[..start]), &url[at + 1..]),
+        None => (String::new(), url),
     };
-    let head = match userinfo(head) {
-        Some((start, end)) => format!("{}…{}", &head[..start], &head[end..]),
-        None => head.to_string(),
-    };
-    match query {
-        Some(q) => format!("{head}?{}", redact_params(q)),
-        None => head,
+    match rest.split_once('?') {
+        Some((path, q)) => format!("{head}{path}?{}", redact_params(q)),
+        None => format!("{head}{rest}"),
     }
 }
 
 /// Every credential value a connection string holds, for scrubbing error
-/// text that came from somewhere other than `redact_url`: the password in
-/// its userinfo and in its query, raw and percent-decoded.
+/// text that came from somewhere other than `redact_url`: the userinfo and
+/// the password in it, and secret query parameters, raw and
+/// percent-decoded. The same span `redact_url` hides, so the two cannot
+/// disagree about where a password ends.
 pub fn url_secrets(url: &str) -> Vec<String> {
-    let (head, query) = url.split_once('?').unwrap_or((url, ""));
     let mut out = Vec::new();
-    if let Some((start, end)) = userinfo(head) {
-        // `user:password`; the user is not a secret, the rest is
-        let info = &head[start..end];
-        if let Some((_, pw)) = info.split_once(':') {
-            out.push(pw.to_string());
+    let rest = match userinfo(url) {
+        Some((start, at)) => {
+            let info = &url[start..at];
+            // the user alone is not a secret, but `user:password` is, and
+            // so is the password after the first `:`
+            if let Some((_, pw)) = info.split_once(':') {
+                out.push(info.to_string());
+                out.push(pw.to_string());
+            }
+            &url[at + 1..]
         }
-    }
+        None => url,
+    };
+    let query = rest.split_once('?').map_or("", |(_, q)| q);
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
             && is_secret_param(k)
@@ -392,17 +400,15 @@ pub fn url_secrets(url: &str) -> Vec<String> {
     out
 }
 
-/// Where the userinfo is, `[start, end)` excluding its `@`.
-fn userinfo(head: &str) -> Option<(usize, usize)> {
-    if let Some(s) = head.find("://") {
-        let at = head[s + 3..].rfind('@')?;
-        return Some((s + 3, s + 3 + at));
-    }
-    // a Go DSN: whatever precedes `tcp(`, `unix(` and the like
-    let paren = head.find('(')?;
-    let at = head[..paren].rfind('@')?;
-    // a jdbc: prefix is not part of the credential
-    let start = if head.starts_with("jdbc:") { 5 } else { 0 };
+/// The userinfo as `[start, at)`, `at` being the last `@` in the string:
+/// after `scheme://`, or from the start (past a `jdbc:`) for a Go DSN.
+fn userinfo(url: &str) -> Option<(usize, usize)> {
+    let at = url.rfind('@')?;
+    let start = match url.find("://") {
+        Some(s) if s < at => s + 3,
+        _ if url.starts_with("jdbc:") => 5,
+        _ => 0,
+    };
     Some((start, at))
 }
 
@@ -442,6 +448,37 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Every secret a connection in this process has resolved.
+///
+/// `open` scrubs its own errors, but a connection's later errors — a
+/// query, a catalog read, a pool reconnecting, a read-write `ClickHouse`
+/// client that does no IO until its first query — are raised long after,
+/// from code that never saw the profile. Kept here, the text funnel every
+/// one of those passes through (`ServerError::from_error`) can scrub them
+/// too. Never printed, never written anywhere: it lives as long as the
+/// process and only ever shrinks text.
+static KNOWN_SECRETS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Add to [`KNOWN_SECRETS`].
+pub fn remember_secrets(secrets: &[String]) {
+    if let Ok(mut known) = KNOWN_SECRETS.lock() {
+        for s in secrets {
+            if !s.is_empty() && !known.contains(s) {
+                known.push(s.clone());
+            }
+        }
+    }
+}
+
+/// `text` with every secret this process has resolved cut out.
+pub fn scrub_known(text: &str) -> String {
+    match KNOWN_SECRETS.lock() {
+        Ok(known) => scrub(text, &known),
+        // a poisoned lock is a panic elsewhere; err towards saying less
+        Err(_) => "(error text withheld)".into(),
+    }
 }
 
 /// `text` with every secret in it replaced by `…`.
@@ -877,6 +914,10 @@ mod backend_tests {
                 "user=u&password=…&sslmode=require",
             ),
             ("mysql://u:p%40S3cretPct@h/d", "mysql://…@h/d"),
+            // a `?` or `(` inside the password must not end the search early
+            ("postgres://u:S3c?ret@h/d", "postgres://…@h/d"),
+            ("u:S3c(ret@tcp(h:3306)/d", "@tcp(h:3306)/d"),
+            ("u:S3c?ret@tcp(h:3306)/d", "@tcp(h:3306)/d"),
         ] {
             let r = redact_url(url);
             assert!(!r.contains("S3cret"), "{url} -> {r}");

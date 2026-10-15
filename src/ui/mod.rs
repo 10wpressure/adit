@@ -1895,7 +1895,9 @@ fn spawn_catalog_view(
             Catalogue::Columns => db.structure(&database, &table).await,
             Catalogue::Indexes => db.indexes(&database, &table).await,
         };
-        let work = Work::Query(Box::new(got.map_err(|e| format!("{e:#}"))));
+        let work = Work::Query(Box::new(
+            got.map_err(|e| crate::db::scrub_known(&format!("{e:#}"))),
+        ));
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
 }

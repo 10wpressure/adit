@@ -209,7 +209,9 @@ async fn one(e: &Engine) -> Result<String> {
 /// stderr: with `-f json` the error is data too. The first version only
 /// knew the inline url, and three of these went out whole to a prod
 /// diagnostic.
-async fn no_secret_escapes() -> Result<String> {
+/// The profiles `no_secret_escapes` runs, each failing on loopback port 1,
+/// and whether each is opened read-write.
+fn leaky_profiles() -> (Config, Vec<(&'static str, bool)>) {
     // profile, backend, url, url_command, password_command
     type Case = (
         &'static str,
@@ -275,13 +277,45 @@ async fn no_secret_escapes() -> Result<String> {
             },
         );
     }
-    // together, because each waits out the pool's timeout before failing
-    let runs = cases.map(|(name, ..)| {
+    // read-write ClickHouse does no IO to open, so its first failure comes
+    // from the query, outside `open`: the case the process-wide scrub is for
+    for (name, url, password_command) in [
+        ("ch-inline", "http://adit:S3cretChInline@127.0.0.1:1", None),
+        (
+            "ch-command",
+            "http://127.0.0.1:1",
+            Some("printf S3cretChCommand"),
+        ),
+    ] {
+        cfg.profiles.insert(
+            name.into(),
+            Profile {
+                backend: Backend::ClickHouse,
+                url: url.into(),
+                user: "adit".into(),
+                password_command: password_command.map(str::to_string),
+                ..Profile::default()
+            },
+        );
+    }
+    let names: Vec<(&'static str, bool)> = cases
+        .iter()
+        .map(|c| (c.0, false))
+        .chain([("ch-inline", true), ("ch-command", true)])
+        .collect();
+    (cfg, names)
+}
+
+async fn no_secret_escapes() -> Result<String> {
+    let (cfg, names) = leaky_profiles();
+    // together, because each waits out the pool's timeout before failing.
+    // Port 1 on loopback: --allow-writes here has nothing to write to.
+    let runs = names.iter().map(|&(name, writes)| {
         let cfg = cfg.clone();
         async move {
             (
                 name,
-                query::execute(cfg, args(name, "SELECT 1", false)).await,
+                query::execute(cfg, args(name, "SELECT 1", writes)).await,
             )
         }
     });
@@ -292,13 +326,13 @@ async fn no_secret_escapes() -> Result<String> {
             "{name}: a password reached the output:\n{said}"
         );
         ensure!(
-            said.contains("127.0.0.1") && out.code == query::CANNOT_CONNECT,
+            out.code != query::OK && (said.contains("127.0.0.1") || said.contains("refused")),
             "{name}: no connect failure was reported, so this proves nothing:\n{said}"
         );
     }
     Ok(format!(
         "{} credential shapes, inline and from commands, reach neither stdout nor stderr",
-        cases.len()
+        names.len()
     ))
 }
 
