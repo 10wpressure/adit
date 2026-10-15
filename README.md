@@ -169,7 +169,9 @@ empty database.
 `adit --sql-file q.sql` reads it from a file, which is what you want for
 anything long enough to fight the shell over. Text you supply is treated
 as yours: opening a table inserts the name beside it rather than
-replacing it, which only happens to the placeholder adit writes itself.
+replacing it. Only text adit wrote itself — the placeholder, a table's
+`SELECT *` — is replaced, and only until you change it: edit a preview
+and it is yours too.
 
 ## For scripts and agents
 

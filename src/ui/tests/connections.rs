@@ -250,7 +250,7 @@ async fn connecting_after_a_failed_start_recovers() {
 async fn each_connection_keeps_its_own_query() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
     a.editor = EditorState::new(Lines::from("SELECT * FROM events"));
-    a.autofilled = false;
+    a.ours = None;
 
     let g = a.invalidate("ch-dev");
     apply_t(
@@ -262,7 +262,7 @@ async fn each_connection_keeps_its_own_query() {
     assert_eq!(a.sql(), "SELECT * FROM events");
 
     a.editor = EditorState::new(Lines::from("SELECT * FROM reporting.daily"));
-    a.autofilled = false;
+    a.ours = None;
 
     let g = a.invalidate("pg-dev");
     apply_t(
@@ -297,7 +297,7 @@ async fn opening_a_table_never_destroys_a_written_query() {
     // ours to replace
     let mut a = app(Focus::Catalog, EditorMode::Normal);
     a.editor = EditorState::new(Lines::from("SELECT *\nFROM `db`.`old`\nLIMIT 200"));
-    a.autofilled = true;
+    a.wrote();
     keys::open_table(&mut a, &tx, "`db`.`new`");
     assert!(a.sql().contains("`db`.`new`"));
     assert!(
@@ -308,11 +308,72 @@ async fn opening_a_table_never_destroys_a_written_query() {
     // theirs, so insert instead
     let mut a = app(Focus::Catalog, EditorMode::Normal);
     a.editor = EditorState::new(Lines::from("SELECT a, b FROM "));
-    a.autofilled = false;
+    a.ours = None;
     a.editor.cursor.col = 17;
     keys::open_table(&mut a, &tx, "`db`.`users`");
     assert_eq!(a.sql(), "SELECT a, b FROM `db`.`users`");
     assert!(a.running.is_none(), "an inserted name should not run");
+}
+
+/// A preview the user has edited is theirs, whatever the edit was. It used
+/// to stay adit's until something remembered to say otherwise, and only a
+/// recall and a paste did — so a `WHERE` typed into a preview vanished,
+/// undo history and all, the moment another table was opened.
+#[tokio::test]
+async fn an_edited_preview_is_the_users_and_survives_opening_a_table() {
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+    let preview = || {
+        let (tx, _rx) = mpsc::channel::<Msg>(8);
+        let mut a = app(Focus::Editor, EditorMode::Normal);
+        keys::open_table(&mut a, &tx, "`db`.`old`");
+        a.running = None;
+        a
+    };
+
+    // typed
+    let mut a = preview();
+    press(&mut a, "i-- mine\n\u{1b}");
+    keys::open_table(&mut a, &tx, "`db`.`new`");
+    let sql = a.sql();
+    assert!(
+        sql.contains("-- mine") && sql.contains("`db`.`old`"),
+        "{sql}"
+    );
+    assert!(sql.contains("`db`.`new`"), "the name should go in: {sql}");
+
+    // a normal-mode edit, which no typing hook would have seen
+    let mut a = preview();
+    press(&mut a, "dd");
+    assert_eq!(a.sql(), "FROM `db`.`old`\nLIMIT 200");
+    keys::open_table(&mut a, &tx, "`db`.`new`");
+    let sql = a.sql();
+    assert!(!sql.starts_with("SELECT"), "the dd was undone: {sql}");
+    assert!(
+        sql.contains("`db`.`old`") && sql.contains("`db`.`new`"),
+        "{sql}"
+    );
+
+    // through a tab and back: the parked buffer is still the user's
+    let mut a = preview();
+    press(&mut a, "i-- mine\n\u{1b}");
+    press(&mut a, " t");
+    press(&mut a, " 1");
+    keys::open_table(&mut a, &tx, "`db`.`new`");
+    assert!(a.sql().contains("-- mine"), "lost across tabs: {}", a.sql());
+}
+
+/// The comparison is with the text, so undoing back to exactly what adit
+/// wrote makes it adit's again, and replaceable.
+#[tokio::test]
+async fn a_preview_undone_back_to_itself_is_replaced() {
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    keys::open_table(&mut a, &tx, "`db`.`old`");
+    press(&mut a, "dd");
+    press(&mut a, "u");
+    assert_eq!(a.sql(), "SELECT *\nFROM `db`.`old`\nLIMIT 200");
+    keys::open_table(&mut a, &tx, "`db`.`new`");
+    assert_eq!(a.sql(), "SELECT *\nFROM `db`.`new`\nLIMIT 200");
 }
 
 /// With no config `␣p` used to show a one-item picker with nothing to

@@ -239,13 +239,13 @@ fn a_supplied_statement_seeds_the_editor_as_the_users_own_text() {
     );
     assert_eq!(seeded.sql(), "SELECT seeded");
     assert!(
-        !seeded.autofilled,
+        !seeded.replaceable(),
         "text the caller supplied must not be adit's to replace"
     );
 
     let plain = crate::ui::build_app("ch-dev", crate::ui::Settings::default(), &[], None, None);
     assert_eq!(plain.sql(), "SELECT 1");
-    assert!(plain.autofilled, "the placeholder is adit's to replace");
+    assert!(plain.replaceable(), "the placeholder is adit's to replace");
 }
 
 /// `␣p` used to print the config path and a profile count — a fact nobody

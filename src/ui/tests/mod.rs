@@ -28,6 +28,8 @@ use ratatui::{Terminal, backend::TestBackend};
 fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
     let mut editor = EditorState::new(Lines::from("SELECT 1"));
     editor.mode = mode;
+    // the placeholder, which is adit's, as `build_app` makes it
+    let ours = Some(text_of(&editor));
     let widths = draw::column_widths(&result);
     App {
         catalogs: HashMap::new(),
@@ -74,7 +76,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         history: history::History::default(),
         editor,
         tabs: HashMap::new(),
-        autofilled: true,
+        ours,
         events: EditorEventHandler::default(),
         result,
         result_from: "ch-dev".into(),

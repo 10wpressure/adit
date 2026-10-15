@@ -268,11 +268,14 @@ fn the_leader_steps_through_whole_buffers_and_back_to_the_draft() {
 fn a_recalled_query_is_not_overwritten_by_opening_a_table() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
     a.history.remember("SELECT recalled", "ch-dev");
-    a.autofilled = true;
+    a.wrote();
 
     press(&mut a, " [");
     assert_eq!(a.sql(), "SELECT recalled");
-    assert!(!a.autofilled, "a recalled query is not adit's to replace");
+    assert!(
+        !a.replaceable(),
+        "a recalled query is not adit's to replace"
+    );
 }
 
 /// Running a query is what puts it in the history. Nothing covered

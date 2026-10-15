@@ -40,8 +40,8 @@ pub const MAX: usize = 9;
 /// people open one for: comparing two results.
 pub struct Parked {
     pub editor: EditorState,
-    /// whether the text is still adit's to replace
-    pub autofilled: bool,
+    /// the text adit wrote, while it may still be replaced: see `App::ours`
+    pub ours: Option<String>,
     pub grid: Grid,
 }
 
@@ -87,7 +87,8 @@ pub struct Tabs {
 fn blank() -> Parked {
     Parked {
         editor: EditorState::new(Lines::from("")),
-        autofilled: true,
+        // empty, which opening a table replaces anyway
+        ours: None,
         grid: Grid::default(),
     }
 }
@@ -216,7 +217,7 @@ mod tests {
     fn buffer(text: &str) -> Parked {
         Parked {
             editor: EditorState::new(Lines::from(text)),
-            autofilled: false,
+            ours: None,
             grid: Grid::default(),
         }
     }

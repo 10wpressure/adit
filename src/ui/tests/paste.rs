@@ -145,7 +145,7 @@ async fn a_paste_into_a_preview_survives_opening_a_table() {
     let (tx, _rx) = mpsc::channel::<Msg>(8);
     let mut a = app(Focus::Editor, EditorMode::Normal);
     a.editor = EditorState::new(Lines::from("SELECT *\nFROM `db`.`old`\nLIMIT 200"));
-    a.autofilled = true;
+    a.wrote();
     paste(&mut a, " -- mine");
     keys::open_table(&mut a, &tx, "`db`.`new`");
     // the name goes in at the cursor, as it does into any written query,

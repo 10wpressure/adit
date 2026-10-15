@@ -245,9 +245,15 @@ struct App {
     /// keeps its own undo history too.
     /// several buffers per connection; the live one is `editor`
     tabs: HashMap<String, tabs::Tabs>,
-    /// whether the current text was written by us rather than by the user.
-    /// An auto-filled preview may be replaced freely; typed SQL may not.
-    autofilled: bool,
+    /// The text adit wrote into the buffer: a table's preview, the
+    /// placeholder, a query carried to a new connection. While the buffer
+    /// still reads exactly this it is adit's to replace; once it differs,
+    /// by any edit at all, it is the user's.
+    ///
+    /// Text rather than a flag, because a flag has to be cleared by every
+    /// path that edits — typing, `dd`, `p`, undo — and the one that was
+    /// missed lost the user's query for good.
+    ours: Option<String>,
     events: EditorEventHandler,
     result: QueryResult,
     /// which profile produced `result`, so a stale grid is labelled rather
@@ -348,7 +354,21 @@ impl App {
     }
 
     fn sql(&self) -> String {
-        self.editor.lines.flatten(&Some('\n')).into_iter().collect()
+        text_of(&self.editor)
+    }
+
+    /// The buffer is adit's from here on, as it reads now: read back from
+    /// the editor rather than taken from the string it was built from, so
+    /// anything `Lines` does to that string cannot make the two differ.
+    fn wrote(&mut self) {
+        self.ours = Some(self.sql());
+    }
+
+    /// Whether opening a table may replace the buffer: it is empty, or it
+    /// is still exactly what adit wrote.
+    fn replaceable(&self) -> bool {
+        let sql = self.sql();
+        sql.trim().is_empty() || self.ours.as_deref() == Some(sql.as_str())
     }
 
     /// Recompute the drawn tree. Cheap, and done every frame and before
@@ -370,12 +390,7 @@ impl App {
         }
         let live = self.take_live();
         // read after `take_live`, which may have restored an abandoned draft
-        let carried = live
-            .editor
-            .lines
-            .flatten(&Some('\n'))
-            .into_iter()
-            .collect::<String>();
+        let carried = text_of(&live.editor);
         self.tabs.entry(self.active.clone()).or_default().park(live);
 
         // A connection never visited inherits what is on screen rather
@@ -387,13 +402,18 @@ impl App {
             .entry(to.to_owned())
             .or_default()
             .take_current()
-            .unwrap_or_else(|| tabs::Parked {
-                editor: EditorState::new(Lines::from(carried.as_str())),
-                autofilled: true,
-                // the text carries over; the grid does not. It belongs to
-                // the connection that produced it, which is the one being
-                // left.
-                grid: tabs::Grid::default(),
+            .unwrap_or_else(|| {
+                let editor = EditorState::new(Lines::from(carried.as_str()));
+                tabs::Parked {
+                    // adit put it there, so until it is edited a table
+                    // opened here may replace it, as it always could
+                    ours: Some(text_of(&editor)),
+                    editor,
+                    // the text carries over; the grid does not. It belongs
+                    // to the connection that produced it, which is the one
+                    // being left.
+                    grid: tabs::Grid::default(),
+                }
             });
         self.put_live(next);
     }
@@ -480,11 +500,11 @@ impl App {
         if let Some(draft) = self.history.end_walk(&self.sql()) {
             self.editor = EditorState::new(Lines::from(draft.as_str()));
             // the draft is the user's own text, not something adit wrote
-            self.autofilled = false;
+            self.ours = None;
         }
         tabs::Parked {
             editor: std::mem::replace(&mut self.editor, EditorState::new(Lines::from(""))),
-            autofilled: self.autofilled,
+            ours: self.ours.take(),
             grid: self.take_grid(),
         }
     }
@@ -504,7 +524,7 @@ impl App {
 
     fn put_live(&mut self, parked: tabs::Parked) {
         self.editor = parked.editor;
-        self.autofilled = parked.autofilled;
+        self.ours = parked.ours;
         self.put_grid(parked.grid);
     }
 
@@ -1062,7 +1082,8 @@ fn build_app(
         scope,
     } = settings;
     let profiles = profiles.to_vec();
-    App {
+    let placeholder = initial_sql.is_none();
+    let mut app = App {
         catalogs: HashMap::new(),
         workspace: workspace::Workspace::default(),
         // loaded by `run`, which can report a file it cannot read
@@ -1100,9 +1121,7 @@ fn build_app(
         history: history::History::with_limit(history_limit),
         editor: EditorState::new(Lines::from(initial_sql.as_deref().unwrap_or("SELECT 1"))),
         tabs: HashMap::new(),
-        // text the caller supplied is the user's, so opening a table must
-        // insert beside it rather than replace it
-        autofilled: initial_sql.is_none(),
+        ours: None,
         events: EditorEventHandler::default(),
         result: QueryResult::default(),
         result_from: active.to_owned(),
@@ -1126,7 +1145,18 @@ fn build_app(
         menu: None,
         leader: false,
         quit: false,
+    };
+    // text the caller supplied is the user's, so opening a table must
+    // insert beside it rather than replace it; the placeholder is ours
+    if placeholder {
+        app.wrote();
     }
+    app
+}
+
+/// A buffer's text, lines joined by `\n`.
+fn text_of(ed: &EditorState) -> String {
+    ed.lines.flatten(&Some('\n')).into_iter().collect()
 }
 
 pub async fn run(
@@ -2248,7 +2278,7 @@ fn step_history(app: &mut App, back: bool) {
     app.editor = EditorState::new(Lines::from(entry.sql.as_str()));
     // it is no longer something adit wrote, so opening a table must not
     // quietly replace it
-    app.autofilled = false;
+    app.ours = None;
     let where_from = if entry.connection == app.active {
         String::new()
     } else {

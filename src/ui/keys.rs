@@ -300,7 +300,7 @@ pub fn handle_paste(app: &mut App, text: &str, tx: &mpsc::Sender<Msg>) {
             app.menu = None;
             // the user's own text now, so opening a table must not
             // replace it
-            app.autofilled = false;
+            app.ours = None;
             app.status.clear();
         }
         Focus::Catalog if app.workspace.filter.as_ref().is_some_and(|f| f.typing) => {
@@ -339,8 +339,9 @@ fn global_chord(app: &mut App, code: KeyCode, tx: &mpsc::Sender<Msg>) -> bool {
 
 /// `⏎` on a table.
 ///
-/// Replaces and runs when the buffer is ours to replace — empty, or a
-/// preview we wrote earlier. When the user has written SQL, the name is
+/// Replaces and runs when the buffer is ours to replace — empty, or still
+/// exactly the text adit wrote there. Any edit makes it the user's, and
+/// then the name is
 /// inserted at the cursor instead and nothing runs, which is harlequin's
 /// behaviour and is usually what was wanted anyway: you were reaching for
 /// that table's name.
@@ -349,10 +350,10 @@ fn global_chord(app: &mut App, code: KeyCode, tx: &mpsc::Sender<Msg>) -> bool {
 /// text, so a query lost this way was unrecoverable. Inserting goes
 /// through `Lines`, which leaves the history intact.
 pub fn open_table(app: &mut App, tx: &mpsc::Sender<Msg>, quoted: &str) {
-    if app.autofilled || app.sql().trim().is_empty() {
+    if app.replaceable() {
         let sql = format!("SELECT *\nFROM {quoted}\nLIMIT 200");
         app.editor = EditorState::new(Lines::from(sql.as_str()));
-        app.autofilled = true;
+        app.wrote();
         start_query(app, tx, sql);
         return;
     }
