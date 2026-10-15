@@ -203,32 +203,103 @@ async fn one(e: &Engine) -> Result<String> {
 /// the one place it could escape is a connect error quoting the url back.
 ///
 /// Captured rather than eyeballed: "I did not see it in the output" is how
-/// a leak ships.
+/// a leak ships. Every shape a credential arrives in, inline and through
+/// the commands that resolve it, against port 1 so each fails to connect
+/// and the error quotes what it was given. stdout is checked as well as
+/// stderr: with `-f json` the error is data too. The first version only
+/// knew the inline url, and three of these went out whole to a prod
+/// diagnostic.
 async fn no_secret_escapes() -> Result<String> {
-    const SECRET: &str = "hunter2correcthorse";
+    // profile, backend, url, url_command, password_command
+    type Case = (
+        &'static str,
+        Backend,
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+    );
+    let cases: [Case; 6] = [
+        (
+            "inline",
+            Backend::Postgres,
+            "postgres://adit:S3cretInline@127.0.0.1:1/adit_dev",
+            None,
+            None,
+        ),
+        (
+            "go-dsn",
+            Backend::MySql,
+            "",
+            Some("printf 'adit:S3cretGoDsn@tcp(127.0.0.1:1)/adit_dev'"),
+            None,
+        ),
+        (
+            "at-sign",
+            Backend::Postgres,
+            "",
+            Some("printf 'postgres://adit:S3cret@AtSign@127.0.0.1:1/adit_dev'"),
+            None,
+        ),
+        (
+            "query",
+            Backend::Postgres,
+            "",
+            Some("printf 'postgres://127.0.0.1:1/adit_dev?user=adit&password=S3cretQuery'"),
+            None,
+        ),
+        (
+            "jdbc",
+            Backend::MySql,
+            "",
+            Some("printf 'jdbc:mysql://adit:S3cretJdbc@127.0.0.1:1/adit_dev'"),
+            None,
+        ),
+        (
+            "command",
+            Backend::MySql,
+            "mysql://adit@127.0.0.1:1/adit_dev",
+            None,
+            Some("printf S3cretCommand"),
+        ),
+    ];
     let mut cfg = Config::default();
-    cfg.profiles.insert(
-        "leaky".into(),
-        Profile {
-            backend: Backend::Postgres,
-            // port 1, so this fails to connect and the error quotes the url
-            url: format!("postgres://adit:{SECRET}@127.0.0.1:1/adit_dev"),
-            user: "adit".into(),
-            ..Profile::default()
-        },
-    );
-
-    let out = query::execute(cfg, args("leaky", "SELECT 1", false)).await;
-    let said = out.notes.join("\n");
-    ensure!(
-        !said.contains(SECRET),
-        "the password reached a diagnostic:\n{said}"
-    );
-    ensure!(
-        said.contains("127.0.0.1"),
-        "nothing was reported at all, so this proves nothing:\n{said}"
-    );
-    Ok("an inline url password does not reach an error".into())
+    for (name, backend, url, url_command, password_command) in cases {
+        cfg.profiles.insert(
+            name.into(),
+            Profile {
+                backend,
+                url: url.into(),
+                url_command: url_command.map(str::to_string),
+                password_command: password_command.map(str::to_string),
+                ..Profile::default()
+            },
+        );
+    }
+    // together, because each waits out the pool's timeout before failing
+    let runs = cases.map(|(name, ..)| {
+        let cfg = cfg.clone();
+        async move {
+            (
+                name,
+                query::execute(cfg, args(name, "SELECT 1", false)).await,
+            )
+        }
+    });
+    for (name, out) in futures::future::join_all(runs).await {
+        let said = format!("{}\n{}", out.notes.join("\n"), out.data);
+        ensure!(
+            !said.contains("S3cret") && !said.contains("AtSign"),
+            "{name}: a password reached the output:\n{said}"
+        );
+        ensure!(
+            said.contains("127.0.0.1") && out.code == query::CANNOT_CONNECT,
+            "{name}: no connect failure was reported, so this proves nothing:\n{said}"
+        );
+    }
+    Ok(format!(
+        "{} credential shapes, inline and from commands, reach neither stdout nor stderr",
+        cases.len()
+    ))
 }
 
 /// A caller that cannot tell a bad query from a bad tunnel will retry the

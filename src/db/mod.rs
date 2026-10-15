@@ -340,11 +340,126 @@ pub struct Creds<'a> {
 }
 
 /// Never let a password reach an error message.
-pub(crate) fn redact_url(url: &str) -> String {
-    match (url.find("://"), url.find('@')) {
-        (Some(s), Some(a)) if a > s => format!("{}://…@{}", &url[..s], &url[a + 1..]),
-        _ => url.to_string(),
+///
+/// Three places a connection string carries one, and the first version of
+/// this knew only the first — so the other two went out whole, in the
+/// `connecting to …` line an agent then pasted into a task:
+///
+/// - the userinfo of a url, up to the *last* `@` before the query, since a
+///   password may hold an `@` of its own (`u:p@ss@host`)
+/// - a Go/`DataGrip` DSN, `user:pass@tcp(host)/db`, which has no `://` at all
+/// - a `password=` (or `pass`, `pwd`, …) query parameter
+pub fn redact_url(url: &str) -> String {
+    let (head, query) = match url.split_once('?') {
+        Some((h, q)) => (h, Some(q)),
+        None => (url, None),
+    };
+    let head = match userinfo(head) {
+        Some((start, end)) => format!("{}…{}", &head[..start], &head[end..]),
+        None => head.to_string(),
+    };
+    match query {
+        Some(q) => format!("{head}?{}", redact_params(q)),
+        None => head,
     }
+}
+
+/// Every credential value a connection string holds, for scrubbing error
+/// text that came from somewhere other than `redact_url`: the password in
+/// its userinfo and in its query, raw and percent-decoded.
+pub fn url_secrets(url: &str) -> Vec<String> {
+    let (head, query) = url.split_once('?').unwrap_or((url, ""));
+    let mut out = Vec::new();
+    if let Some((start, end)) = userinfo(head) {
+        // `user:password`; the user is not a secret, the rest is
+        let info = &head[start..end];
+        if let Some((_, pw)) = info.split_once(':') {
+            out.push(pw.to_string());
+        }
+    }
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && is_secret_param(k)
+        {
+            out.push(v.to_string());
+        }
+    }
+    let decoded: Vec<String> = out.iter().map(|s| percent_decode(s)).collect();
+    out.extend(decoded);
+    out.retain(|s| !s.is_empty());
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Where the userinfo is, `[start, end)` excluding its `@`.
+fn userinfo(head: &str) -> Option<(usize, usize)> {
+    if let Some(s) = head.find("://") {
+        let at = head[s + 3..].rfind('@')?;
+        return Some((s + 3, s + 3 + at));
+    }
+    // a Go DSN: whatever precedes `tcp(`, `unix(` and the like
+    let paren = head.find('(')?;
+    let at = head[..paren].rfind('@')?;
+    // a jdbc: prefix is not part of the credential
+    let start = if head.starts_with("jdbc:") { 5 } else { 0 };
+    Some((start, at))
+}
+
+fn is_secret_param(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "password" | "pass" | "pwd" | "passwd" | "sslpassword" | "secret" | "token"
+    )
+}
+
+fn redact_params(query: &str) -> String {
+    query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((k, _)) if is_secret_param(k) => format!("{k}=…"),
+            _ => pair.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            out.push(u8::try_from(h * 16 + l).unwrap_or(b'?'));
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `text` with every secret in it replaced by `…`.
+///
+/// The backstop behind `redact_url`: an error is text from sqlx, a server
+/// or a TLS library, and none of those promise to leave a credential out.
+/// Secrets shorter than four characters are left to the structural
+/// redaction above — replacing every `ab` in a message garbles it for a
+/// password nobody should have.
+pub fn scrub(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    let mut long: Vec<&String> = secrets.iter().filter(|s| s.chars().count() >= 4).collect();
+    // longest first, so a secret that contains another is replaced whole
+    long.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for s in long {
+        out = out.replace(s.as_str(), "…");
+    }
+    out
 }
 
 /// Every constructor below verifies a read-only guard before returning, which
@@ -738,6 +853,60 @@ mod backend_tests {
             "mysql://…@host:3306/db?ssl-mode=REQUIRED"
         );
         assert!(!redact_url("postgres://u:secret@h/d").contains("secret"));
+    }
+
+    /// The shapes the first version let through whole, each with the part
+    /// that must survive so the message still says where it was going.
+    #[test]
+    fn every_shape_of_credential_is_redacted() {
+        for (url, keeps) in [
+            (
+                "user:S3cretGo@tcp(db.example:3306)/x",
+                "@tcp(db.example:3306)/x",
+            ),
+            (
+                "jdbc:mysql://u:S3cretJdbc@h:3306/d",
+                "jdbc:mysql://…@h:3306/d",
+            ),
+            (
+                "postgres://u:S3cret@AtSign@h:5432/d",
+                "postgres://…@h:5432/d",
+            ),
+            (
+                "postgres://h/d?user=u&password=S3cretQ&sslmode=require",
+                "user=u&password=…&sslmode=require",
+            ),
+            ("mysql://u:p%40S3cretPct@h/d", "mysql://…@h/d"),
+        ] {
+            let r = redact_url(url);
+            assert!(!r.contains("S3cret"), "{url} -> {r}");
+            assert!(r.contains(keeps), "{url} -> {r}, lost {keeps:?}");
+        }
+        // and nothing to hide is left alone
+        assert_eq!(
+            redact_url("postgres://h:5432/d?sslmode=require"),
+            "postgres://h:5432/d?sslmode=require"
+        );
+        assert_eq!(redact_url("/data/app.db"), "/data/app.db");
+    }
+
+    #[test]
+    fn a_secret_is_scrubbed_wherever_the_text_came_from() {
+        let secrets = url_secrets("mysql://u:p%40ss-word@h/d?pwd=t0ken-xyz");
+        for want in ["p%40ss-word", "p@ss-word", "t0ken-xyz"] {
+            assert!(
+                secrets.iter().any(|s| s == want),
+                "{want} not in {secrets:?}"
+            );
+        }
+        assert!(!secrets.iter().any(|s| s == "u"), "a user is not a secret");
+        let text = "access denied for p@ss-word (also t0ken-xyz)";
+        assert_eq!(scrub(text, &secrets), "access denied for … (also …)");
+        assert_eq!(
+            scrub("port 3306", &["33".into()]),
+            "port 3306",
+            "too short to scrub"
+        );
     }
 }
 

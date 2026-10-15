@@ -476,20 +476,59 @@ async fn open(name: &str, profile: &Profile, access: Access) -> Result<Db> {
         database: &profile.database,
     };
     let url = resolved.url.expose();
-    match profile.backend {
+    // what this connection must never print, whichever library writes the
+    // error: the password, and whatever the url carries
+    let mut secrets = crate::db::url_secrets(url);
+    secrets.push(resolved.password.expose().to_string());
+    let opened = match profile.backend {
         Backend::ClickHouse => Db::clickhouse(url, creds, access).await,
         Backend::Postgres => Db::postgres(url, creds, access).await,
         Backend::MySql => Db::mysql(url, creds, access).await,
         // no creds: a file has no user and no password, and passing them
         // would imply a profile could set them usefully
         Backend::Sqlite => Db::sqlite(url, access).await,
+    };
+    opened
+        .map_err(|e| scrubbed(e, &secrets))
+        .with_context(|| format!("opening profile {name:?}"))
+}
+
+/// The error unchanged when no secret is in it — so a server's SQLSTATE is
+/// still there for `ServerError` to find — and otherwise replaced by its
+/// own text with every secret cut out. Losing the code in that case is the
+/// right trade: an error that carries a password is not one to keep.
+fn scrubbed(e: anyhow::Error, secrets: &[String]) -> anyhow::Error {
+    let text = format!("{e:#}");
+    let clean = crate::db::scrub(&text, secrets);
+    if clean == text {
+        e
+    } else {
+        anyhow::anyhow!(clean)
     }
-    .with_context(|| format!("opening profile {name:?}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The backstop, apart from `redact_url`: a library quoting a secret
+    /// in its own words still does not get it out, and an error with no
+    /// secret in it keeps its type so the server's code survives.
+    #[test]
+    fn a_connect_error_is_scrubbed_only_when_it_holds_a_secret() {
+        let secrets = vec!["S3cretFromALibrary".to_string()];
+        let leaky = anyhow::anyhow!("tls: bad key S3cretFromALibrary").context("connecting");
+        let out = format!("{:#}", scrubbed(leaky, &secrets));
+        assert!(!out.contains("S3cret"), "{out}");
+        assert!(out.contains("tls: bad key"), "{out}");
+
+        let clean = anyhow::Error::new(std::io::Error::other("refused"));
+        let kept = scrubbed(clean, &secrets);
+        assert!(
+            kept.downcast_ref::<std::io::Error>().is_some(),
+            "a clean error lost its type"
+        );
+    }
 
     /// prod is read-only and production; dev only groups; one profile in
     /// prod asks to be writable and is not let.
