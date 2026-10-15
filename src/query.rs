@@ -51,7 +51,9 @@ failure does not stop the rest. Without it, more than one is refused.
 Exit codes: 0 ok · 1 the query failed · 2 could not connect · 3 usage
 
 A failure prints the server's code and message on stderr, and with -f json
-also {\"error\": {\"code\", \"message\", \"detail\", \"hint\"}} on stdout.";
+also {\"error\": {\"code\", \"message\", \"detail\", \"hint\"}} on stdout.
+The code adit:gpg-blocked (exit 2) means GPG could not reach ~/.gnupg or
+its agent, as in a sandbox: the key is fine, rerun outside it.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -601,6 +603,27 @@ mod tests {
         assert_eq!(v["caveats"].as_array().map(Vec::len), Some(0));
         assert_eq!(v["row_count"], serde_json::json!(1));
         assert_eq!(v["cancelled"], serde_json::Value::Bool(false));
+    }
+
+    /// A sandboxed GPG is reported as that, with a code a caller can
+    /// branch on, and gpg's own lines kept as the detail rather than
+    /// leading with `No secret key`.
+    #[test]
+    fn a_blocked_gpg_has_a_code_and_one_line_of_its_own() {
+        let said = "secret command failed (exit status: 2): gpg: can't connect to the \
+                    gpg-agent: IPC connect call failed\ngpg: decryption failed: No secret key";
+        let e = anyhow::Error::new(adit::config::GpgBlocked { said: said.into() })
+            .context("resolving profile orders-prod");
+        let json = Outcome::server(CANNOT_CONNECT, &e, Format::Json);
+        let v: serde_json::Value = serde_json::from_str(&json.data).expect("valid json");
+        assert_eq!(v["error"]["code"], "adit:gpg-blocked");
+        assert_eq!(v["error"]["message"], adit::config::GpgBlocked::LEAD);
+        assert_eq!(v["error"]["detail"], said);
+        let first = json.notes[0].lines().next().unwrap_or_default();
+        assert!(
+            first.starts_with("[adit:gpg-blocked] GPG is blocked: "),
+            "{first}"
+        );
     }
 
     /// JSON callers get the failure as data; CSV has nowhere to put one,

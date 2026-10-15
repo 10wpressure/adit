@@ -671,7 +671,11 @@ fn run_secret_command_within(cmd: &str, limit: Duration) -> Result<Secret> {
     if !out.status.success() {
         // stderr may name the secret store entry; the value itself is not here
         let err = String::from_utf8_lossy(&out.stderr);
-        bail!("secret command failed ({}): {}", out.status, err.trim());
+        let said = format!("secret command failed ({}): {}", out.status, err.trim());
+        if GpgBlocked::seen_in(&err) {
+            return Err(GpgBlocked { said }.into());
+        }
+        bail!(said);
     }
     let v = String::from_utf8(out.stdout)
         .context("secret command produced non-utf8 output")?
@@ -682,6 +686,46 @@ fn run_secret_command_within(cmd: &str, limit: Duration) -> Result<Secret> {
     }
     Ok(Secret(v))
 }
+
+/// A secret command that failed because GPG was kept away from its home
+/// directory or its agent — which is what an agent's sandbox does, and
+/// nothing to do with the key or the entry.
+///
+/// gpg says so in ten lines that end in `No secret key` and `Decryption
+/// failed`, and an agent reading those concludes the credential is broken
+/// and stops. This leads with the one line that is true, and keeps gpg's
+/// own words as the detail. `adit query` reports it with a code of its
+/// own, `adit:gpg-blocked`, so a caller can branch on that rather than on
+/// wording; no SQLSTATE or server code has a colon in it.
+#[derive(Debug)]
+pub struct GpgBlocked {
+    /// the failure as it would have been reported without this
+    pub said: String,
+}
+
+impl GpgBlocked {
+    pub const CODE: &'static str = "adit:gpg-blocked";
+    pub const LEAD: &'static str = "GPG is blocked: it cannot reach ~/.gnupg or gpg-agent, which \
+         is what a sandbox does. The key and the entry are fine; rerun outside the sandbox.";
+
+    /// The signature: the operating system refusing gpg its own files, or
+    /// gpg failing to reach its agent at all. A wrong passphrase, a missing
+    /// entry or a missing key say something else, and keep their own words.
+    fn seen_in(stderr: &str) -> bool {
+        stderr.lines().any(|l| {
+            (l.contains("Operation not permitted") && l.contains(".gnupg"))
+                || l.contains("can't connect to the gpg-agent")
+        })
+    }
+}
+
+impl std::fmt::Display for GpgBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}\n{}", Self::LEAD, self.said)
+    }
+}
+
+impl std::error::Error for GpgBlocked {}
 
 #[cfg(unix)]
 fn warn_if_world_readable(path: &Path) {
@@ -846,6 +890,81 @@ password_env = "ADIT_TEST_PW"
             format!("{e:#}").contains("no output"),
             "expected empty output, got {e:#}"
         );
+    }
+
+    /// What gpg prints when a sandbox keeps it from `~/.gnupg` and its
+    /// agent, as an agent saw it on 2026-10-15.
+    const SANDBOXED: &str = "\
+gpg: failed to create temporary file '/Users/u/.gnupg/.#lk0x00006000.host.4242': Operation not permitted
+gpg: keyblock resource '/Users/u/.gnupg/pubring.kbx': Operation not permitted
+gpg: can't connect to the gpg-agent: IPC connect call failed
+gpg: encrypted with rsa3072 key, ID 0123456789ABCDEF
+gpg: public key decryption failed: No agent running
+gpg: decryption failed: No secret key";
+
+    fn fail_with(stderr: &str) -> anyhow::Error {
+        // tests run in parallel, so each gets a file of its own
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("adit-gpg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = dir.join(format!("stderr-{n}"));
+        std::fs::write(&file, stderr).unwrap();
+        let cmd = format!("cat '{}' >&2; exit 2", file.display());
+        let e =
+            run_secret_command_within(&cmd, Duration::from_secs(5)).expect_err("the command fails");
+        let _ = std::fs::remove_file(&file);
+        e
+    }
+
+    #[test]
+    fn a_sandboxed_gpg_is_named_in_one_line_with_its_own_words_kept() {
+        let e = fail_with(SANDBOXED);
+        let blocked = e.downcast_ref::<GpgBlocked>().expect("labelled as blocked");
+        let text = format!("{e:#}");
+        assert!(text.starts_with("GPG is blocked: "), "{text}");
+        assert_eq!(
+            text.lines().next(),
+            Some(GpgBlocked::LEAD.lines().next().unwrap())
+        );
+        assert!(
+            blocked.said.contains("No secret key"),
+            "gpg's words were lost"
+        );
+        assert!(blocked.said.starts_with("secret command failed"));
+    }
+
+    /// Either half of the signature is enough: an agent socket refused
+    /// with no lock file in the way, and the other way round.
+    #[test]
+    fn either_half_of_the_signature_is_enough() {
+        let agent = "gpg: can't connect to the gpg-agent: IPC connect call failed\n\
+                     gpg: decryption failed: No secret key";
+        assert!(fail_with(agent).downcast_ref::<GpgBlocked>().is_some());
+        let lock = "gpg: failed to create temporary file '/h/.gnupg/.#lk1': Operation not permitted\n\
+                    gpg: decryption failed: No secret key";
+        assert!(fail_with(lock).downcast_ref::<GpgBlocked>().is_some());
+    }
+
+    /// The control: gpg failing for its ordinary reasons keeps its own
+    /// words and no sandbox label, because the advice to rerun outside a
+    /// sandbox would be wrong there.
+    #[test]
+    fn an_ordinary_gpg_failure_is_not_called_a_sandbox() {
+        for stderr in [
+            "gpg: decryption failed: Bad passphrase",
+            "Error: db/orders is not in the password store.",
+            "gpg: decryption failed: No secret key",
+            // not gpg's home, so not this
+            "cat: /etc/secret: Operation not permitted",
+        ] {
+            let e = fail_with(stderr);
+            assert!(
+                e.downcast_ref::<GpgBlocked>().is_none(),
+                "labelled: {stderr}"
+            );
+            assert!(format!("{e:#}").contains(stderr.trim()), "{e:#}");
+        }
     }
 
     /// The deadline has to leave the ordinary case alone.

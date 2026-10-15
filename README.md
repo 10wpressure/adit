@@ -212,7 +212,11 @@ the server said, code first — `[42501] permission denied for table t`,
 with Postgres's `detail:` and `hint:` lines when it sends them — and
 with `-f json` it is also data: one
 `{"error": {"code", "message", "detail", "hint"}}` object on stdout, so a
-caller can branch on the SQLSTATE rather than on wording. There is no
+caller can branch on the SQLSTATE rather than on wording. One code is
+adit's own: `adit:gpg-blocked`, exit `2`, when the password command's GPG
+could not reach `~/.gnupg` or its agent — which is what an agent's
+sandbox does, though gpg words it as `No secret key`. The key is fine;
+rerun outside the sandbox. gpg's own lines are in `detail`. There is no
 `--password`: passing one would put it in your shell history and the
 process table, so adit refuses it and says where it should have gone.
 

@@ -46,6 +46,16 @@ impl ServerError {
 
     fn unscrubbed(e: &anyhow::Error) -> Self {
         for cause in e.chain() {
+            // not a server's error, but one with a code of adit's own,
+            // because what it tells an agent to do is different
+            if let Some(g) = cause.downcast_ref::<crate::config::GpgBlocked>() {
+                return Self {
+                    code: Some(crate::config::GpgBlocked::CODE.to_owned()),
+                    message: crate::config::GpgBlocked::LEAD.to_owned(),
+                    detail: Some(g.said.clone()),
+                    hint: None,
+                };
+            }
             if let Some(sqlx::Error::Database(d)) = cause.downcast_ref::<sqlx::Error>() {
                 return Self::from_database(d.as_ref());
             }
