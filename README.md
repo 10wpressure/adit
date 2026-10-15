@@ -194,9 +194,10 @@ and an empty string `""` are three different things, as they are in the
 database. A value reads as the server's own text of it, with a few
 deliberate exceptions so the engines agree: bytes are `0x…`, a Postgres
 array is JSON as a ClickHouse one is, `money` has no currency sign and a
-`reg*` type is its OID. A type adit cannot read (a `tsvector`, a row
-value) is never shown as a stand-in string: it is `null`, and a caveat
-names the column and says to cast it to text. CSV has no agreed spelling for NULL and keeps writing `NULL`;
+`reg*` type is its OID. A value adit cannot read (a `tsvector`, a row
+value, a timestamp past what it can represent) is never shown as a
+stand-in string: it is `null`, and a caveat names its column and says to
+cast it to text. CSV has no agreed spelling for NULL and keeps writing `NULL`;
 `adit query -f csv` says so on stderr when the output contains one. The output
 carries its own caveats — `truncated`, `cancelled` and a `caveats` array
 that is always present — because an agent handed a capped result silently
