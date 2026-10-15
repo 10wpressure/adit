@@ -85,13 +85,13 @@ pub fn caveats(r: &QueryResult) -> Vec<String> {
     }
     for (col, n) in r.unreadable_columns() {
         if let Some((name, kind)) = r.columns.get(col) {
-            let what = if n == 1 {
-                "1 value".to_string()
+            let (what, verb) = if n == 1 {
+                ("1 value".to_string(), "is")
             } else {
-                format!("{n} values")
+                (format!("{n} values"), "are")
             };
             out.push(format!(
-                "{what} of {name} ({kind}) could not be read and are left out; \
+                "{what} of {name} ({kind}) could not be read and {verb} left out; \
                  cast the column to text in the query to see them"
             ));
         }
