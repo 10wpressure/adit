@@ -708,14 +708,16 @@ impl GpgBlocked {
     pub const LEAD: &'static str = "GPG is blocked: it cannot reach ~/.gnupg or gpg-agent, which \
          is what a sandbox does. The key and the entry are fine; rerun outside the sandbox.";
 
-    /// The signature: the operating system refusing gpg its own files, or
-    /// gpg failing to reach its agent at all. A wrong passphrase, a missing
-    /// entry or a missing key say something else, and keep their own words.
+    /// The signature: gpg itself reporting `Operation not permitted`, the
+    /// operating system's refusal, on its lock files or its agent's socket.
+    /// An agent that is merely not running fails with `IPC connect call
+    /// failed` instead, and a wrong passphrase, a missing entry or a
+    /// missing key say something else again; all of those keep their own
+    /// words, because "rerun outside the sandbox" would be wrong advice.
     fn seen_in(stderr: &str) -> bool {
-        stderr.lines().any(|l| {
-            (l.contains("Operation not permitted") && l.contains(".gnupg"))
-                || l.contains("can't connect to the gpg-agent")
-        })
+        stderr
+            .lines()
+            .any(|l| l.starts_with("gpg:") && l.contains("Operation not permitted"))
     }
 }
 
@@ -892,14 +894,16 @@ password_env = "ADIT_TEST_PW"
         );
     }
 
-    /// What gpg prints when a sandbox keeps it from `~/.gnupg` and its
-    /// agent, as an agent saw it on 2026-10-15.
+    /// What gpg printed when `sandbox-exec` denied it writes to its home
+    /// and the connection to its agent's socket, captured on 2026-10-16
+    /// with a throwaway key; only the home path and host are shortened.
     const SANDBOXED: &str = "\
-gpg: failed to create temporary file '/Users/u/.gnupg/.#lk0x00006000.host.4242': Operation not permitted
-gpg: keyblock resource '/Users/u/.gnupg/pubring.kbx': Operation not permitted
-gpg: can't connect to the gpg-agent: IPC connect call failed
-gpg: encrypted with rsa3072 key, ID 0123456789ABCDEF
-gpg: public key decryption failed: No agent running
+gpg: failed to create temporary file '/Users/u/.gnupg/.#lk0x000000010190e3b0.host.84680': Operation not permitted
+gpg: can't connect to the gpg-agent: Operation not permitted
+gpg: failed to create temporary file '/Users/u/.gnupg/.#lk0x000000010190dd00.host.84680': Operation not permitted
+gpg: can't connect to the gpg-agent: Operation not permitted
+gpg: keydb_search failed: No agent running
+gpg: public key decryption failed: No secret key
 gpg: decryption failed: No secret key";
 
     fn fail_with(stderr: &str) -> anyhow::Error {
@@ -938,7 +942,7 @@ gpg: decryption failed: No secret key";
     /// with no lock file in the way, and the other way round.
     #[test]
     fn either_half_of_the_signature_is_enough() {
-        let agent = "gpg: can't connect to the gpg-agent: IPC connect call failed\n\
+        let agent = "gpg: can't connect to the gpg-agent: Operation not permitted\n\
                      gpg: decryption failed: No secret key";
         assert!(fail_with(agent).downcast_ref::<GpgBlocked>().is_some());
         let lock = "gpg: failed to create temporary file '/h/.gnupg/.#lk1': Operation not permitted\n\
@@ -955,7 +959,10 @@ gpg: decryption failed: No secret key";
             "gpg: decryption failed: Bad passphrase",
             "Error: db/orders is not in the password store.",
             "gpg: decryption failed: No secret key",
-            // not gpg's home, so not this
+            // an agent that is not running, which a sandbox did not cause
+            "gpg: can't connect to the gpg-agent: IPC connect call failed\n\
+             gpg: decryption failed: No secret key",
+            // not gpg's refusal, so not this
             "cat: /etc/secret: Operation not permitted",
         ] {
             let e = fail_with(stderr);
