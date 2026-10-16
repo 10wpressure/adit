@@ -1630,6 +1630,11 @@ fn unreadable(r: &QueryResult) -> String {
             );
         }
     }
+    for (col, n) in r.not_text_columns() {
+        if let Some((name, kind)) = r.columns.get(col) {
+            let _ = write!(out, " · {n} of {name} ({kind}) not UTF-8 — hex() shows it");
+        }
+    }
     out
 }
 

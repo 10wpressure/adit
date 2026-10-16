@@ -148,7 +148,7 @@ impl ClickHouseDb {
             let Some(chunk) = chunk else { break };
             pending.push(&chunk);
 
-            while let Some(line) = pending.next_line() {
+            while let Some((line, lossy)) = pending.next_line() {
                 let line = line.trim_end();
                 if line.is_empty() {
                     continue;
@@ -181,6 +181,13 @@ impl ClickHouseDb {
                         if !budget.accept(&mut cells) {
                             out.truncated = true;
                             break;
+                        }
+                        if lossy {
+                            for (i, v) in vals.iter().enumerate() {
+                                if v.to_string().contains('\u{FFFD}') {
+                                    out.mark_not_text(i);
+                                }
+                            }
                         }
                         let nulls = (0..vals.len()).filter(|&i| vals[i].is_null()).collect();
                         out.push_row(cells, nulls);
@@ -377,13 +384,18 @@ impl LineBuf {
         self.bytes.extend_from_slice(chunk);
     }
 
-    /// The next whole line, with its newline. Lossy only where the bytes
-    /// are not UTF-8 however they are cut: a `ClickHouse` `String` holds any
-    /// bytes, and its JSON passes them through.
-    fn next_line(&mut self) -> Option<String> {
+    /// The next whole line, with its newline, and whether any of it had to
+    /// be replaced: a `ClickHouse` `String` holds any bytes, and its JSON
+    /// passes them through. Replaced rather than refused, so one such value
+    /// does not cost the whole result; said, so it is not taken as data.
+    fn next_line(&mut self) -> Option<(String, bool)> {
         let rest = &self.bytes[self.start..];
         let nl = rest.iter().position(|&b| b == b'\n')?;
-        let line = String::from_utf8_lossy(&rest[..=nl]).into_owned();
+        let raw = &rest[..=nl];
+        let line = match std::str::from_utf8(raw) {
+            Ok(text) => (text.to_owned(), false),
+            Err(_) => (String::from_utf8_lossy(raw).into_owned(), true),
+        };
         self.start += nl + 1;
         Some(line)
     }
@@ -403,12 +415,27 @@ mod tests {
             let mut got = String::new();
             for chunk in [&bytes[..cut], &bytes[cut..]] {
                 buf.push(chunk);
-                while let Some(line) = buf.next_line() {
+                while let Some((line, lossy)) = buf.next_line() {
+                    assert!(
+                        !lossy,
+                        "cut at byte {cut} was taken for bytes that are not text"
+                    );
                     got.push_str(&line);
                 }
             }
             assert_eq!(got, text, "cut at byte {cut}");
         }
+        // and one byte at a time: a character over three chunks, and the
+        // buffer compacted while a line is half read
+        let mut buf = LineBuf::default();
+        let mut got = String::new();
+        for b in bytes {
+            buf.push(std::slice::from_ref(b));
+            while let Some((line, _)) = buf.next_line() {
+                got.push_str(&line);
+            }
+        }
+        assert_eq!(got, text, "one byte at a time");
     }
 
     /// Bytes that are not UTF-8 however they are cut are replaced, as
@@ -417,7 +444,10 @@ mod tests {
     fn bytes_that_are_not_text_are_replaced_not_fatal() {
         let mut buf = LineBuf::default();
         buf.push(b"[\"a\xffb\"]\n");
-        assert_eq!(buf.next_line().as_deref(), Some("[\"a\u{FFFD}b\"]\n"));
+        assert_eq!(
+            buf.next_line(),
+            Some(("[\"a\u{FFFD}b\"]\n".to_owned(), true))
+        );
         assert_eq!(buf.next_line(), None);
     }
     use super::*;

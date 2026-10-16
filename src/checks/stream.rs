@@ -266,8 +266,28 @@ async fn multibyte(reg: &mut Registry) -> Result<String> {
             .map(|c| c.matches('\u{FFFD}').count())
             .sum::<usize>()
     );
+    ensure!(
+        adit::ui::csv::caveats(&r).is_empty(),
+        "valid text was flagged: {:?}",
+        adit::ui::csv::caveats(&r)
+    );
+
+    // and bytes that are not text at all, which a `String` may hold: the
+    // rest of the value is kept, and a caveat says one was replaced
+    let bad = db.query("SELECT unhex('61FF62') AS v").await?;
+    ensure!(
+        bad.rows.first().map(|r| r[0].as_str()) == Some("a\u{FFFD}b"),
+        "the value around the bad byte was not kept: {:?}",
+        bad.rows
+    );
+    let said = adit::ui::csv::caveats(&bad).join("; ");
+    ensure!(
+        said.contains("1 value of v (String) holds bytes that are not UTF-8"),
+        "a replaced byte was not reported: {said:?}"
+    );
+
     let bytes = ROWS * want.len();
     Ok(format!(
-        "{ROWS} rows / {bytes} bytes of multibyte text, every cell intact"
+        "{ROWS} rows / {bytes} bytes of multibyte text, every cell intact; a byte that is not UTF-8 is reported"
     ))
 }

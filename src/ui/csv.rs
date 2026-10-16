@@ -96,6 +96,19 @@ pub fn caveats(r: &QueryResult) -> Vec<String> {
             ));
         }
     }
+    for (col, n) in r.not_text_columns() {
+        if let Some((name, kind)) = r.columns.get(col) {
+            let (what, verb) = if n == 1 {
+                ("1 value".to_string(), "holds")
+            } else {
+                (format!("{n} values"), "hold")
+            };
+            out.push(format!(
+                "{what} of {name} ({kind}) {verb} bytes that are not UTF-8, shown as \u{FFFD}; \
+                 hex() in the query shows them exactly"
+            ));
+        }
+    }
     out
 }
 
@@ -129,6 +142,7 @@ mod tests {
             cancel_error: None,
             nulls: Vec::new(),
             unreadable: Vec::new(),
+            not_text: Vec::new(),
         }
     }
 

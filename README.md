@@ -199,7 +199,9 @@ array is JSON as a ClickHouse one is, `money` has no currency sign and a
 `reg*` type is its OID. A value adit cannot read (a `tsvector`, a row
 value, a timestamp past what it can represent) is never shown as a
 stand-in string: it is `null`, and a caveat names its column and says to
-cast it to text. CSV has no agreed spelling for NULL and keeps writing `NULL`;
+cast it to text. A ClickHouse `String` may hold bytes that are not UTF-8;
+the value keeps its text with `�` in their place, and a caveat names the
+column and says `hex()` shows them exactly. CSV has no agreed spelling for NULL and keeps writing `NULL`;
 `adit query -f csv` says so on stderr when the output contains one. The output
 carries its own caveats — `truncated`, `cancelled` and a `caveats` array
 that is always present — because an agent handed a capped result silently

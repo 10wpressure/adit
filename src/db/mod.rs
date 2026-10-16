@@ -178,6 +178,11 @@ pub struct QueryResult {
     /// a caveat names the column with the cast that fixes it. Apart from
     /// `nulls`, which means SQL NULL and nothing else.
     pub unreadable: Vec<(usize, usize)>,
+    /// `(row, column)` of each value that held bytes which are not UTF-8,
+    /// shown with U+FFFD in their place: a `ClickHouse` `String` may hold
+    /// any bytes. The text is kept, since the rest of it is the value, and
+    /// a caveat says so, since a replaced byte reads as data.
+    pub not_text: Vec<(usize, usize)>,
 }
 
 impl QueryResult {
@@ -198,8 +203,24 @@ impl QueryResult {
     /// column order. Marks on a row the budget then refused are not
     /// counted: that row is not in the result.
     pub fn unreadable_columns(&self) -> Vec<(usize, usize)> {
+        self.per_column(&self.unreadable)
+    }
+
+    /// Record that `col` of the row about to be pushed held bytes that are
+    /// not text.
+    pub fn mark_not_text(&mut self, col: usize) {
+        self.not_text.push((self.rows.len(), col));
+    }
+
+    /// The columns with a value whose bytes were not all text, and how
+    /// many, counted as `unreadable_columns` counts.
+    pub fn not_text_columns(&self) -> Vec<(usize, usize)> {
+        self.per_column(&self.not_text)
+    }
+
+    fn per_column(&self, marks: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out: Vec<(usize, usize)> = Vec::new();
-        for &(row, col) in &self.unreadable {
+        for &(row, col) in marks {
             if row >= self.rows.len() {
                 continue;
             }
