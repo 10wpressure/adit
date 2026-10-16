@@ -494,19 +494,17 @@ async fn open(name: &str, profile: &Profile, access: Access) -> Result<Db> {
         .with_context(|| format!("opening profile {name:?}"))
 }
 
-/// The error unchanged when no secret is in it — so a server's SQLSTATE is
-/// still there for `ServerError` to find — and otherwise replaced by its
-/// own text with every secret cut out. Losing the code in that case is the
-/// right trade: an error that carries a password is not one to keep.
+/// The error unchanged when no secret is in it, and otherwise its own text
+/// with every secret cut out — carrying the server's error, cut the same
+/// way, so its SQLSTATE still reaches `ServerError`.
 fn scrubbed(e: anyhow::Error, secrets: &[String]) -> anyhow::Error {
+    let cut = crate::db::error::Scrubbed::new(&e, secrets);
     // the chain as `ServerError` words it, so flattening does not keep
     // sqlx's habit of repeating the cause after its own message
-    let text = crate::db::error::chain(&e);
-    let clean = crate::db::scrub(&text, secrets);
-    if clean == text {
+    if cut.text() == crate::db::error::chain(&e) {
         e
     } else {
-        anyhow::anyhow!(clean)
+        anyhow::Error::new(cut)
     }
 }
 
@@ -543,6 +541,67 @@ mod tests {
         let out = format!("{:#}", scrubbed(e, &secrets));
         assert_eq!(out.matches("Connection refused").count(), 1, "{out}");
         assert!(!out.contains("S3cret"), "{out}");
+    }
+
+    /// A server's refusal, as sqlx hands it over: a code, and a message
+    /// that names the user.
+    #[derive(Debug)]
+    struct Refused(&'static str);
+
+    impl std::fmt::Display for Refused {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Refused {}
+
+    impl sqlx::error::DatabaseError for Refused {
+        fn message(&self) -> &str {
+            self.0
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some("28P01".into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    /// A user spelled like the password: the message has to be cut, and
+    /// the code is still the server's, so a caller can tell a rejected
+    /// credential from a route that is down.
+    #[test]
+    fn a_scrubbed_error_keeps_the_servers_code() {
+        let secrets = vec!["sameAsUser".to_string()];
+        let e = anyhow::Error::new(sqlx::Error::Database(Box::new(Refused(
+            "password authentication failed for user \"sameAsUser\"",
+        ))))
+        .context("connecting to postgres://…@h/x");
+        let e = scrubbed(e, &secrets).context("opening profile \"p\"");
+        let server = crate::db::ServerError::from_error(&e);
+        assert_eq!(server.code.as_deref(), Some("28P01"), "{server:?}");
+        assert_eq!(
+            server.message,
+            "password authentication failed for user \"…\""
+        );
+        for shown in [
+            format!("{e:#}"),
+            format!("{e:?}"),
+            crate::db::error::chain(&e),
+            server.to_string(),
+        ] {
+            assert!(!shown.contains("sameAsUser"), "{shown}");
+        }
     }
 
     /// prod is read-only and production; dev only groups; one profile in

@@ -56,6 +56,15 @@ impl ServerError {
                     hint: None,
                 };
             }
+            // flattened to keep a secret out, with the server's error kept
+            // beside it; without one, the text is the chain, as below
+            if let Some(Scrubbed {
+                server: Some(found),
+                ..
+            }) = cause.downcast_ref::<Scrubbed>()
+            {
+                return found.clone();
+            }
             if let Some(sqlx::Error::Database(d)) = cause.downcast_ref::<sqlx::Error>() {
                 return Self::from_database(d.as_ref());
             }
@@ -108,6 +117,47 @@ impl fmt::Display for ServerError {
         Ok(())
     }
 }
+
+/// An error that held a secret, as its text with the secret cut out.
+///
+/// The text alone would lose the server's code — a wrong password whose
+/// message names a user spelled like the password came out `code: null` —
+/// so the server's error is taken first and cut the same way. Nothing of
+/// the original is kept: no `source()`, or `{:#}` would print it again.
+#[derive(Debug)]
+pub struct Scrubbed {
+    text: String,
+    server: Option<ServerError>,
+}
+
+impl Scrubbed {
+    pub fn new(e: &anyhow::Error, secrets: &[String]) -> Self {
+        let cut = |t: &str| super::scrub(t, secrets);
+        let found = ServerError::unscrubbed(e);
+        Self {
+            text: cut(&chain(e)),
+            server: found.code.is_some().then(|| ServerError {
+                message: cut(&found.message),
+                detail: found.detail.as_deref().map(cut),
+                hint: found.hint.as_deref().map(cut),
+                ..found
+            }),
+        }
+    }
+
+    /// The text, cut; equal to the chain when there was nothing to cut.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+impl fmt::Display for Scrubbed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for Scrubbed {}
 
 /// The chain, joined, without a cause that only repeats what the error
 /// above it already said.

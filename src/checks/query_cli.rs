@@ -351,18 +351,9 @@ async fn no_secret_escapes() -> Result<String> {
     ))
 }
 
-/// A connection that cannot open says why, and says it at once.
-///
-/// sqlx's pool retried a refused connect for the whole 30 s deadline and
-/// then reported only `pool timed out`, so a stopped server, a wrong port
-/// and a wrong password were one message after one wait. Refused and
-/// rejected are asserted fast and in their own words; a host that never
-/// answers is the one case that should wait, and is given a short
-/// deadline so it can be asserted to.
-async fn connect_failures() -> Result<String> {
-    use std::time::{Duration, Instant};
-    const FAST: Duration = Duration::from_secs(2);
-
+/// Profiles that cannot connect: nothing listening, a wrong password,
+/// and a user spelled like its password.
+fn failing_profiles() -> Config {
     let mut cfg = Config::default();
     for (name, backend, url) in [
         (
@@ -375,8 +366,6 @@ async fn connect_failures() -> Result<String> {
             Backend::MySql,
             "mysql://adit@127.0.0.1:1/adit_dev",
         ),
-        // no password in the url: the url's own would be scrubbed out of a
-        // message naming user "adit", and the code with it
         (
             "pg-badpass",
             Backend::Postgres,
@@ -398,6 +387,46 @@ async fn connect_failures() -> Result<String> {
             },
         );
     }
+    // a user spelled like its password: the server's message names it, so
+    // it is cut out — and the code has to survive the cut
+    for (name, backend, url) in [
+        (
+            "pg-userpass",
+            Backend::Postgres,
+            "postgres://adit_nobody@127.0.0.1:15432/adit_dev",
+        ),
+        (
+            "my-userpass",
+            Backend::MySql,
+            "mysql://adit_nobody@127.0.0.1:13306/adit_dev?ssl-mode=REQUIRED",
+        ),
+    ] {
+        cfg.profiles.insert(
+            name.into(),
+            Profile {
+                backend,
+                url: url.into(),
+                password_command: Some("printf adit_nobody".into()),
+                ..Profile::default()
+            },
+        );
+    }
+    cfg
+}
+
+/// A connection that cannot open says why, and says it at once.
+///
+/// sqlx's pool retried a refused connect for the whole 30 s deadline and
+/// then reported only `pool timed out`, so a stopped server, a wrong port
+/// and a wrong password were one message after one wait. Refused and
+/// rejected are asserted fast and in their own words; a host that never
+/// answers is the one case that should wait, and is given a short
+/// deadline so it can be asserted to.
+async fn connect_failures() -> Result<String> {
+    use std::time::{Duration, Instant};
+    const FAST: Duration = Duration::from_secs(2);
+
+    let cfg = failing_profiles();
 
     for name in ["pg-refused", "my-refused"] {
         let t0 = Instant::now();
@@ -418,7 +447,12 @@ async fn connect_failures() -> Result<String> {
     }
 
     // the server's own code, so a caller can tell a credential from a route
-    for (name, code) in [("pg-badpass", "28P01"), ("my-badpass", "28000")] {
+    for (name, code) in [
+        ("pg-badpass", "28P01"),
+        ("my-badpass", "28000"),
+        ("pg-userpass", "28P01"),
+        ("my-userpass", "28000"),
+    ] {
         let t0 = Instant::now();
         let out = query::execute(cfg.clone(), args(name, "SELECT 1", false)).await;
         let took = t0.elapsed();
@@ -439,12 +473,17 @@ async fn connect_failures() -> Result<String> {
             "{name}: the code is {}, not {code}: {v}",
             v["error"]["code"]
         );
+        let said = format!("{}\n{}", out.notes.join("\n"), out.data);
+        ensure!(
+            !said.contains("adit_nobody"),
+            "{name}: the password reached the output:\n{said}"
+        );
     }
 
     unanswering().await?;
     second_database().await?;
 
-    Ok("refused in under 2s and named · 28P01 / 28000 on a wrong password · an unanswering host times out connecting · a second database is named in its own error".into())
+    Ok("refused in under 2s and named · 28P01 / 28000 on a wrong password, kept when the message quotes it · an unanswering host times out connecting · a second database is named in its own error".into())
 }
 
 /// TEST-NET-1 black-holes rather than refusing, so only the deadline ends
