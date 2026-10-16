@@ -340,6 +340,8 @@ pub(crate) enum Pending {
     DeleteProfile(String),
     /// close the current tab, discarding the query in it
     CloseTab,
+    /// quit, though buffers hold SQL that is written nowhere else
+    Quit,
     /// write the reference config at this path, where there is none.
     /// The path is carried rather than recomputed so the question and
     /// the action cannot disagree about which file they mean.
@@ -379,6 +381,38 @@ impl App {
     /// anything `Lines` does to that string cannot make the two differ.
     fn wrote(&mut self) {
         self.ours = Some(self.sql());
+    }
+
+    /// How many buffers hold SQL the user wrote, which quitting loses:
+    /// buffers live only in memory. The live one counts unless `␣w` has
+    /// just written it; a parked one, in any tab of any connection, unless
+    /// it is blank or still what adit put there.
+    pub(crate) fn unsaved(&self) -> usize {
+        let theirs = |text: &str, ours: Option<&str>| !text.trim().is_empty() && ours != Some(text);
+        let sql = self.sql();
+        let live = theirs(&sql, self.ours.as_deref()) && sql != self.saved_sql;
+        let parked = self
+            .tabs
+            .values()
+            .flat_map(tabs::Tabs::parked)
+            .filter(|p| theirs(&text_of(&p.editor), p.ours.as_deref()))
+            .count();
+        usize::from(live) + parked
+    }
+
+    /// `^C` with SQL that quitting would lose: ask, in place of whatever
+    /// else was being asked. A second `^C` answers it.
+    pub(crate) fn ask_quit(&mut self) {
+        let n = self.unsaved();
+        let held = if n == 1 {
+            "a buffer holds SQL".to_owned()
+        } else {
+            format!("{n} buffers hold SQL")
+        };
+        self.confirm = Some(Confirm {
+            question: format!("quit? {held} that is saved nowhere  y / n"),
+            action: Pending::Quit,
+        });
     }
 
     /// Whether opening a table may replace the buffer: it is empty, or it
@@ -2185,6 +2219,8 @@ fn answer(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, yes
             app.status = format!("left {profile} alone");
         }
         (true, Pending::CreateConfig(path)) => create_config(app, reg, tx, path),
+        (true, Pending::Quit) => app.quit = true,
+        (false, Pending::Quit) => app.status = "kept them".into(),
         (true, Pending::CloseTab) => app.close_tab(),
         (false, Pending::CloseTab) => app.status = "kept it".into(),
         (true, Pending::DeleteProfile(name)) => delete_profile(app, reg, tx, &name),

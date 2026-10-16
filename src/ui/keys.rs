@@ -197,9 +197,22 @@ fn editor_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>, ctrl: bool) {
     after_typing(app, tx);
 }
 
+/// `^C`, which quits from anywhere.
+fn is_ctrl_c(k: &KeyEvent) -> bool {
+    k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c')
+}
+
 pub fn quits(app: &App, k: &KeyEvent) -> bool {
-    if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
-        return true;
+    // `^C` quits from anywhere, at once when nothing would be lost, and
+    // otherwise once asked: `handle_key` asks, and `^C` again answers. It
+    // is the key people press to get out of anything, a question included,
+    // and buffers are never written to disk.
+    if is_ctrl_c(k) {
+        let asked = app
+            .confirm
+            .as_ref()
+            .is_some_and(|c| matches!(c.action, crate::ui::Pending::Quit));
+        return asked || app.unsaved() == 0;
     }
     // An overlay owns `q` while it is up, and so does an open filter — `q`
     // is a letter people search for. Otherwise the only place `q` must not
@@ -225,6 +238,12 @@ pub fn quits(app: &App, k: &KeyEvent) -> bool {
 pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
 
+    // before anything that owns the keyboard, so a picker, a form or
+    // another question cannot swallow it
+    if is_ctrl_c(&k) {
+        app.ask_quit();
+        return;
+    }
     // a pending question owns the keyboard until it is answered
     if app.confirm.is_some() {
         match k.code {

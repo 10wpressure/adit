@@ -274,7 +274,10 @@ they reach any program running inside them.
 Everything global is on the leader. `^E` is the one exception, because
 the leader is normal-mode only — in insert mode space is a character you
 are typing — and running a query mid-sentence is the point of it. `^C`
-is the terminal's convention rather than ours.
+is the terminal's convention rather than ours. Query buffers are never
+written to disk, so when one holds SQL you typed `^C` asks before quitting,
+over anything else on screen; `^C` again answers yes. `q` and `␣ q` quit
+without asking.
 
 **Paste** — a paste is text, never keys. In the editor it goes in at the
 cursor in any mode and leaves the mode as it was, as in nvim: after the
@@ -437,7 +440,10 @@ with SQL highlighted from the palette so it follows your terminal's colours.
 Completion appears as you type — two characters of a word, or straight
 away after `alias.` — and `⇥` or `⏎` accepts it. Tables and columns come
 from the connection you are on; `esc` dismisses it without leaving
-insert.
+insert. After `f` or `t` the next key is the character to find — `fq`,
+`f␣` and `fй` find a `q`, a space and a `й` — and `esc` gives the motion
+up. edtui has no `F` or `T`: the character after one is dropped, and the
+status line says so.
 
 **Results** — `j`/`k` by row, `h`/`l` by column, `y`/`Y` copy a cell or a
 row, `e` copies the whole result as CSV, `w` writes it to a file.

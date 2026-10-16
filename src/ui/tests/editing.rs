@@ -41,9 +41,10 @@ fn q_quits_from_other_panes() {
 }
 /// `q` closes the picker rather than the application: an overlay that eats
 /// the key that would otherwise quit is the least surprising behaviour.
-/// Ctrl-C is the unconditional escape hatch, including mid-edit.
+/// Ctrl-C gets out from anywhere, including mid-edit — at once here,
+/// because the only SQL around is what adit wrote.
 #[test]
-fn ctrl_c_always_quits() {
+fn ctrl_c_quits_at_once_when_nothing_would_be_lost() {
     for focus in [Focus::Catalog, Focus::Editor, Focus::Results] {
         for mode in [EditorMode::Normal, EditorMode::Insert] {
             assert!(keys::quits(&app(focus, mode), &key('c', true)));
@@ -56,6 +57,7 @@ fn sql_round_trips_through_the_editor_buffer() {
     assert_eq!(a.sql(), "SELECT 1");
 }
 /// The prompt owns the keyboard: `q` must answer it, not quit the app.
+/// `^C` still gets out, here at once: nothing typed would be lost.
 #[test]
 fn q_does_not_quit_while_a_question_is_pending() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
@@ -390,4 +392,92 @@ fn an_unsupported_backward_find_drops_its_character() {
     assert!(a.status.contains("not supported"), "{}", a.status);
     press(&mut a, "q");
     assert!(press(&mut a, "q"), "the next q after that should quit");
+}
+
+fn ctrl_c(a: &mut App) {
+    press_keys(a, &[key('c', true)]);
+}
+
+fn asked_to_quit(a: &App) -> bool {
+    a.confirm
+        .as_ref()
+        .is_some_and(|c| matches!(c.action, Pending::Quit))
+}
+
+/// Buffers live in memory only, so `^C` over SQL someone typed asks
+/// first. `n` keeps it; `y` quits.
+#[test]
+fn ctrl_c_asks_before_losing_typed_sql() {
+    for mode in [EditorMode::Normal, EditorMode::Insert] {
+        let mut a = holding("select mine");
+        a.editor.mode = mode;
+        assert!(!keys::quits(&a, &key('c', true)), "quit over typed SQL");
+        ctrl_c(&mut a);
+        assert!(asked_to_quit(&a), "did not ask in {mode:?}");
+        assert!(render(&mut a, 100, 24).contains("quit? a buffer holds SQL"));
+
+        press(&mut a, "n");
+        assert!(!a.quit && a.confirm.is_none());
+        assert_eq!(a.sql(), "select mine");
+
+        ctrl_c(&mut a);
+        press(&mut a, "y");
+        assert!(a.quit, "y did not quit");
+    }
+}
+
+/// `^C` twice gets out of anything: the second answers the first.
+#[test]
+fn ctrl_c_twice_quits() {
+    let mut a = holding("select mine");
+    ctrl_c(&mut a);
+    assert!(keys::quits(&a, &key('c', true)));
+}
+
+/// What `␣w` has just written is not lost by quitting.
+#[test]
+fn ctrl_c_does_not_ask_about_sql_written_to_a_file() {
+    let mut a = holding("select mine");
+    a.saved_sql = a.sql();
+    assert!(keys::quits(&a, &key('c', true)));
+}
+
+/// SQL left in another connection's buffer counts as much as the one on
+/// screen.
+#[test]
+fn ctrl_c_counts_buffers_parked_on_other_connections() {
+    let mut a = holding("select mine");
+    // the new connection's buffer is a copy adit made, and so its own
+    a.swap_buffer("pg-dev");
+    assert_eq!(a.unsaved(), 1, "the parked buffer was not counted");
+    assert!(!keys::quits(&a, &key('c', true)));
+    a.editor = EditorState::new(Lines::from("select theirs too"));
+    ctrl_c(&mut a);
+    let question = &a.confirm.as_ref().expect("asked").question;
+    assert!(question.contains("2 buffers"), "{question}");
+}
+
+/// `^C` is what people press to get out of a question, so during another
+/// one it asks to quit rather than quitting.
+#[test]
+fn ctrl_c_during_another_question_asks_to_quit() {
+    let mut a = holding("select mine");
+    a.confirm = Some(Confirm {
+        question: "close tab 2? ␣[ brings the query back  y / n".into(),
+        action: Pending::CloseTab,
+    });
+    assert!(!keys::quits(&a, &key('c', true)));
+    ctrl_c(&mut a);
+    assert!(asked_to_quit(&a));
+}
+
+/// Nor can the picker swallow it: the question is drawn over it.
+#[tokio::test]
+async fn ctrl_c_asks_over_the_picker() {
+    let mut a = holding("select mine");
+    press(&mut a, " f");
+    assert!(a.picker.is_some(), "the picker did not open");
+    ctrl_c(&mut a);
+    assert!(asked_to_quit(&a));
+    assert!(render(&mut a, 100, 24).contains("quit?"));
 }

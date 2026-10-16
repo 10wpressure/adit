@@ -122,6 +122,11 @@ impl Tabs {
         self.open.len()
     }
 
+    /// Every tab but the live one, which is in `App.editor`.
+    pub fn parked(&self) -> impl Iterator<Item = &Parked> {
+        self.parked.values()
+    }
+
     /// Park the live buffer at the current tab, for a switch *away*
     /// from this connection.
     pub fn park(&mut self, live: Parked) {
