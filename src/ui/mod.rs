@@ -949,7 +949,7 @@ fn save_profile(
     // validated here rather than in the task, so a draft that was never
     // going to be written does not cost a connection attempt
     if let Err(e) = form.draft.validate() {
-        let why = format!("{e:#}");
+        let why = whole(&e);
         form.error = Some(why.clone());
         app.status = why;
         return;
@@ -971,13 +971,13 @@ fn save_profile(
         if test_first && let Err(e) = test_connection(&draft).await {
             let work = Work::ProfileSaved(Err(format!(
                 "{} — ^S saves it anyway if the server is simply down",
-                crate::db::error::chain(&e)
+                whole(&e)
             )));
             let _ = tx.send(Msg::Work(origin, work)).await;
             return;
         }
         if let Err(e) = crate::config_edit::upsert(&path, &draft, replacing.as_deref()) {
-            let work = Work::ProfileSaved(Err(format!("{e:#}")));
+            let work = Work::ProfileSaved(Err(whole(&e)));
             let _ = tx.send(Msg::Work(origin, work)).await;
             return;
         }
@@ -999,9 +999,10 @@ fn save_profile(
                     .await;
                 Work::ProfileSaved(Ok(name))
             }
-            Err(e) => {
-                Work::ProfileSaved(Err(format!("wrote it, but could not read it back: {e:#}")))
-            }
+            Err(e) => Work::ProfileSaved(Err(format!(
+                "wrote it, but could not read it back: {}",
+                whole(&e)
+            ))),
         };
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
@@ -1086,7 +1087,7 @@ fn preview_due(app: &mut App, generation: u64, what: &Preview, tx: &mpsc::Sender
         let reply = db
             .structure(&what.qualifier, &what.name)
             .await
-            .map_err(|e| format!("{e:#}"));
+            .map_err(|e| reason(&e));
         let _ = tx
             .send(Msg::Work(
                 Origin::anywhere(),
@@ -1300,7 +1301,7 @@ pub async fn run(
                         crate::config::Config::path(),
                     );
                 }
-                Err(e) => app.status = format!("{e:#}"),
+                Err(e) => app.status = whole(&e),
             }
         }
         terminal.draw(|f| draw::draw(f, &mut app))?;
@@ -1522,7 +1523,7 @@ fn selected_row(app: &App) -> Option<String> {
 fn copy_to_clipboard(app: &mut App, what: &str, text: &str) {
     app.status = match clip::copy(text) {
         Ok(()) => clip::describe(what, text),
-        Err(e) => format!("could not copy: {e:#}"),
+        Err(e) => format!("could not copy: {}", whole(&e)),
     };
 }
 
@@ -1540,7 +1541,7 @@ fn export_clipboard(app: &mut App) {
             format!("copied {rows} rows as CSV · {bytes} bytes"),
             &app.result,
         ),
-        Err(e) => format!("could not copy: {e:#}"),
+        Err(e) => format!("could not copy: {}", whole(&e)),
     };
 }
 
@@ -1555,7 +1556,7 @@ fn export_file(app: &mut App) {
     let dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
     app.status = match write_new(&dir, &csv::filename(&app.result_from, "csv"), &text) {
         Ok(path) => with_caveats(format!("wrote {rows} rows to {path}"), &app.result),
-        Err(e) => format!("could not write: {e:#}"),
+        Err(e) => format!("could not write: {}", whole(&e)),
     };
 }
 
@@ -1655,8 +1656,21 @@ fn sweep_idle(reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
 /// wrap every query error in `running query` — so for every failed
 /// statement on Postgres, MySQL and SQLite the screen said `running query`
 /// and nothing else. `adit query` formats through the same type.
-pub(crate) fn reason(e: &anyhow::Error) -> String {
+///
+/// One of the two ways the TUI turns an error into text; `whole` is the
+/// other. Both cut out every secret this process has resolved, which a
+/// `{e:#}` or an `e.to_string()` does not: a library may quote a password
+/// in an error raised long after the connection opened.
+/// `every_error_is_worded_by_reason_or_whole` keeps it that way.
+pub fn reason(e: &anyhow::Error) -> String {
     crate::db::ServerError::from_error(e).to_string()
+}
+
+/// The whole chain, adit's contexts included, with every resolved secret
+/// cut out: for what is kept and copied (`y` on a failed row), and for
+/// errors no server wrote — a config file, a password command.
+pub fn whole(e: &anyhow::Error) -> String {
+    crate::db::scrub_known(&crate::db::error::chain(e))
 }
 
 fn spawn_databases(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, origin: Origin) {
@@ -1724,7 +1738,7 @@ fn spawn_index(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, origin: Origin) {
         // not a status line: one connection refusing the index is a fact
         // about that connection, and the picker says so in its own footer
         // rather than over the whole application
-        let work = Work::Index(db.all_tables().await.map_err(|e| e.to_string()));
+        let work = Work::Index(db.all_tables().await.map_err(|e| reason(&e)));
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
 }
@@ -2069,9 +2083,7 @@ fn spawn_catalog_view(
             Catalogue::Columns => db.structure(&database, &table).await,
             Catalogue::Indexes => db.indexes(&database, &table).await,
         };
-        let work = Work::Query(Box::new(
-            got.map_err(|e| crate::db::scrub_known(&crate::db::error::chain(&e))),
-        ));
+        let work = Work::Query(Box::new(got.map_err(|e| reason(&e))));
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
 }
@@ -2162,11 +2174,7 @@ fn request_switch(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<M
                 guard.release_all_but(&name);
                 Work::Connected(name, db)
             }
-            Err(e) => Work::SwitchFailed(
-                name,
-                crate::db::error::chain(&e),
-                crate::db::ServerError::from_error(&e),
-            ),
+            Err(e) => Work::SwitchFailed(name, whole(&e), crate::db::ServerError::from_error(&e)),
         };
         drop(guard);
         let _ = tx.send(Msg::Work(origin, work)).await;
@@ -2249,7 +2257,7 @@ fn answer(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, yes
 fn delete_profile(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, name: &str) {
     let path = crate::config::Config::path();
     if let Err(e) = crate::config_edit::remove(&path, name) {
-        app.status = format!("{e:#}");
+        app.status = whole(&e);
         return;
     }
     app.status = format!("deleted {name}");
@@ -2283,7 +2291,10 @@ fn reload_profiles(
                 }
                 Work::Profiles(rows)
             }
-            Err(e) => Work::Status(format!("wrote it, but could not read it back: {e:#}")),
+            Err(e) => Work::Status(format!(
+                "wrote it, but could not read it back: {}",
+                whole(&e)
+            )),
         };
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
@@ -2336,7 +2347,7 @@ fn write_query(app: &mut App) {
             app.saved_sql = sql;
             format!("wrote {path}")
         }
-        Err(e) => format!("{e:#}"),
+        Err(e) => whole(&e),
     };
 }
 
@@ -2671,7 +2682,7 @@ fn create_config(
     path: std::path::PathBuf,
 ) {
     if let Err(e) = crate::config::write_example(&path) {
-        app.status = format!("{e:#}");
+        app.status = whole(&e);
         return;
     }
     app.status = format!("wrote {} — edit it, then ␣p", path.display());
@@ -2691,7 +2702,10 @@ fn create_config(
                 let _ = guard.adopt(cfg).await;
                 Work::Profiles(guard.rows())
             }
-            Err(e) => Work::Status(format!("wrote it, but could not read it back: {e:#}")),
+            Err(e) => Work::Status(format!(
+                "wrote it, but could not read it back: {}",
+                whole(&e)
+            )),
         };
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
@@ -2711,7 +2725,7 @@ fn reopen(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, acc
     tokio::spawn(async move {
         let work = match reg.lock().await.reopen_with(&name, access).await {
             Ok(db) => Work::Reopened(access, db),
-            Err(e) => Work::ReopenFailed(access, crate::db::error::chain(&e)),
+            Err(e) => Work::ReopenFailed(access, whole(&e)),
         };
         let _ = tx.send(Msg::Work(origin, work)).await;
     });

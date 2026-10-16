@@ -6,6 +6,7 @@ mod cache;
 mod completion;
 mod connections;
 mod editing;
+mod errors;
 mod failures;
 mod filter;
 mod flatten;

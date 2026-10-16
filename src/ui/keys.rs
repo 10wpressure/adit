@@ -606,7 +606,7 @@ fn edit_profile(app: &mut App) {
     let path = crate::config::Config::path();
     match crate::config_edit::draft_from(&path, profile) {
         Ok(draft) => app.form = Some(crate::ui::form::Form::editing(profile, draft)),
-        Err(e) => app.status = format!("{e:#}"),
+        Err(e) => app.status = crate::ui::whole(&e),
     }
 }
 

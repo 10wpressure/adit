@@ -113,7 +113,7 @@ pub async fn run(args: Args) -> i32 {
     let cfg = match Config::load(&Config::path()) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("adit: {e:#}");
+            eprintln!("adit: {}", adit::ui::whole(&e));
             return CANNOT_CONNECT;
         }
     };
@@ -131,14 +131,14 @@ pub async fn run(args: Args) -> i32 {
 pub async fn execute(cfg: Config, args: Args) -> Outcome {
     let (cfg, _) = match cfg.scoped(&args.groups, args.profile.as_deref()) {
         Ok(x) => x,
-        Err(e) => return Outcome::failed(USAGE, format!("{e:#}")),
+        Err(e) => return Outcome::failed(USAGE, adit::ui::whole(&e)),
     };
     if args.command == Command::Profiles {
         return profiles(&cfg, args.format);
     }
     let name = match cfg.select(args.profile.as_deref()) {
         Ok((n, _)) => n.to_owned(),
-        Err(e) => return Outcome::failed(USAGE, format!("{e:#}")),
+        Err(e) => return Outcome::failed(USAGE, adit::ui::whole(&e)),
     };
     let home_database = cfg
         .profiles

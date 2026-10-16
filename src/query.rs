@@ -333,7 +333,7 @@ pub async fn run(args: Args) -> i32 {
     let cfg = match Config::load(&path) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("adit: {e:#}");
+            eprintln!("adit: {}", adit::ui::whole(&e));
             return CANNOT_CONNECT;
         }
     };
@@ -364,7 +364,7 @@ pub async fn execute(cfg: Config, args: Args) -> Outcome {
 
     let (cfg, scope_note) = match cfg.scoped(&args.groups, args.profile.as_deref()) {
         Ok(x) => x,
-        Err(e) => return Outcome::failed(USAGE, format!("{e:#}")),
+        Err(e) => return Outcome::failed(USAGE, adit::ui::whole(&e)),
     };
     // a limited run names what it opens: with its default outside the
     // scope, it does not fall back to whatever single profile is left
@@ -375,7 +375,7 @@ pub async fn execute(cfg: Config, args: Args) -> Outcome {
     }
     let name = match cfg.select(args.profile.as_deref()) {
         Ok((n, _)) => n.to_string(),
-        Err(e) => return Outcome::failed(USAGE, format!("{e:#}")),
+        Err(e) => return Outcome::failed(USAGE, adit::ui::whole(&e)),
     };
     let backend = cfg
         .profiles

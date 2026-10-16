@@ -98,7 +98,7 @@ async fn main() -> Result<()> {
     let initial_sql = match starting_sql(&args) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("adit: {e:#}");
+            eprintln!("adit: {}", adit::ui::whole(&e));
             std::process::exit(query::USAGE);
         }
     };
@@ -117,7 +117,7 @@ async fn main() -> Result<()> {
         // not fatal: the tunnel may be down or a password command may have
         // failed, and exiting to the shell is the least useful response.
         // Start, say why, and offer the picker.
-        Err(e) => (None, Some(adit::db::error::chain(&e))),
+        Err(e) => (None, Some(adit::ui::whole(&e))),
     };
     // connecting is network and possibly a GPG prompt, so it is reported
     // apart from the frame: the 100 ms target is ours, not the server's
@@ -321,7 +321,7 @@ async fn open(profile: Option<&str>, read_only: bool, groups: &[String]) -> Resu
     };
     let (cfg, scope_note) = match cfg.scoped(groups, profile) {
         Ok(x) => x,
-        Err(e) => refuse(format!("{e:#}")),
+        Err(e) => refuse(adit::ui::whole(&e)),
     };
     let (theme, mut theme_notes) = adit::ui::theme::Palette::from_config(&cfg.theme);
     // groups a profile asks to be looser than, and the like: said once on
