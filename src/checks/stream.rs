@@ -72,6 +72,7 @@ pub async fn stream_check() -> Result<()> {
     for (name, phase) in [
         ("flood rows", flood_rows(&mut reg).await),
         ("flood bytes", flood_bytes(&mut reg).await),
+        ("multibyte", multibyte(&mut reg).await),
     ] {
         match phase {
             Ok(note) => println!("  {name:<12} PASS ({note})"),
@@ -222,4 +223,51 @@ async fn one(reg: &mut Registry, e: &Engine) -> Result<&'static str> {
     ensure!(after.rows.len() == 1, "the connection died with the query");
 
     Ok("late failure reported, connection survived")
+}
+
+/// Text that is not ASCII, in a stream long enough to be cut into many
+/// chunks.
+///
+/// A chunk ends wherever the network ended it, which can be inside a
+/// character. Decoded chunk by chunk, both halves of it became U+FFFD:
+/// the value changed, nothing said so, and where it happened depended on
+/// packet boundaries, so it came and went. Every cell is compared whole.
+async fn multibyte(reg: &mut Registry) -> Result<String> {
+    // two-, three- and four-byte characters, so a cut can fall at every
+    // offset inside one
+    const PIECE: &str = "йж€😀";
+    const REPEAT: usize = 300;
+    const ROWS: usize = 3000;
+    let db = reg.acquire("ch-dev").await?;
+    let r = db
+        .query(&format!(
+            "SELECT number, repeat('{PIECE}', {REPEAT}) FROM numbers({ROWS})"
+        ))
+        .await?;
+    ensure!(
+        !r.truncated && r.rows.len() == ROWS,
+        "{} rows, truncated: {}",
+        r.rows.len(),
+        r.truncated
+    );
+    let want = PIECE.repeat(REPEAT);
+    let wrong: Vec<&String> = r
+        .rows
+        .iter()
+        .map(|row| &row[1])
+        .filter(|c| **c != want)
+        .collect();
+    ensure!(
+        wrong.is_empty(),
+        "{} of {ROWS} cells changed on the way, {} replacement characters among them",
+        wrong.len(),
+        wrong
+            .iter()
+            .map(|c| c.matches('\u{FFFD}').count())
+            .sum::<usize>()
+    );
+    let bytes = ROWS * want.len();
+    Ok(format!(
+        "{ROWS} rows / {bytes} bytes of multibyte text, every cell intact"
+    ))
 }

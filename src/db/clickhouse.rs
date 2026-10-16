@@ -126,7 +126,7 @@ impl ClickHouseDb {
 
         let mut out = QueryResult::default();
         let mut budget = super::Budget::default();
-        let mut pending = String::new();
+        let mut pending = LineBuf::default();
         let mut header = 0usize;
 
         loop {
@@ -146,10 +146,9 @@ impl ClickHouseDb {
                 c = cursor.next() => c.context("reading result stream")?,
             };
             let Some(chunk) = chunk else { break };
-            pending.push_str(&String::from_utf8_lossy(&chunk));
+            pending.push(&chunk);
 
-            while let Some(nl) = pending.find('\n') {
-                let line: String = pending.drain(..=nl).collect();
+            while let Some(line) = pending.next_line() {
                 let line = line.trim_end();
                 if line.is_empty() {
                     continue;
@@ -356,8 +355,71 @@ fn exception(cells: &[String], columns: usize) -> Option<&str> {
     (odd || looks).then(|| cells.first().map(String::as_str))?
 }
 
+/// The stream's bytes, cut into lines before they become text.
+///
+/// A chunk ends wherever the network ended it, which can be inside a
+/// multibyte character. Decoded chunk by chunk, both halves of one became
+/// U+FFFD, so `й` read as `��` in whichever cell a packet boundary fell —
+/// a changed value, intermittently, with nothing said. A newline byte is
+/// never part of a multibyte character, so a whole line is whole text.
+#[derive(Default)]
+struct LineBuf {
+    bytes: Vec<u8>,
+    /// where the next line starts: lines are read by moving this, and the
+    /// buffer is compacted once per chunk rather than once per line
+    start: usize,
+}
+
+impl LineBuf {
+    fn push(&mut self, chunk: &[u8]) {
+        self.bytes.drain(..self.start);
+        self.start = 0;
+        self.bytes.extend_from_slice(chunk);
+    }
+
+    /// The next whole line, with its newline. Lossy only where the bytes
+    /// are not UTF-8 however they are cut: a `ClickHouse` `String` holds any
+    /// bytes, and its JSON passes them through.
+    fn next_line(&mut self) -> Option<String> {
+        let rest = &self.bytes[self.start..];
+        let nl = rest.iter().position(|&b| b == b'\n')?;
+        let line = String::from_utf8_lossy(&rest[..=nl]).into_owned();
+        self.start += nl + 1;
+        Some(line)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// A line cut at every byte offset, multibyte characters included,
+    /// reads back whole: the cut is the network's, never the text's.
+    #[test]
+    fn a_character_cut_between_chunks_reads_back_whole() {
+        let text = "[\"й€😀\",\"ж\"]\n[\"x\"]\n";
+        let bytes = text.as_bytes();
+        for cut in 0..=bytes.len() {
+            let mut buf = LineBuf::default();
+            let mut got = String::new();
+            for chunk in [&bytes[..cut], &bytes[cut..]] {
+                buf.push(chunk);
+                while let Some(line) = buf.next_line() {
+                    got.push_str(&line);
+                }
+            }
+            assert_eq!(got, text, "cut at byte {cut}");
+        }
+    }
+
+    /// Bytes that are not UTF-8 however they are cut are replaced, as
+    /// before, rather than failing the whole result.
+    #[test]
+    fn bytes_that_are_not_text_are_replaced_not_fatal() {
+        let mut buf = LineBuf::default();
+        buf.push(b"[\"a\xffb\"]\n");
+        assert_eq!(buf.next_line().as_deref(), Some("[\"a\u{FFFD}b\"]\n"));
+        assert_eq!(buf.next_line(), None);
+    }
     use super::*;
 
     /// The clickhouse crate parses `?` as a bind placeholder and rejects
