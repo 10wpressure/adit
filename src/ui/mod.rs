@@ -268,6 +268,10 @@ struct App {
     /// missed lost the user's query for good.
     ours: Option<String>,
     events: EditorEventHandler,
+    /// `F` or `T` was pressed, which edtui does not have: the next key is
+    /// the character they would have found, and is dropped rather than
+    /// read as a command — `Fq` quitting is what this is for
+    skip_char: bool,
     result: QueryResult,
     /// which profile produced `result`, so a stale grid is labelled rather
     /// than silently attributed to the connection now selected
@@ -1136,6 +1140,7 @@ fn build_app(
         tabs: HashMap::new(),
         ours: None,
         events: EditorEventHandler::default(),
+        skip_char: false,
         result: QueryResult::default(),
         result_from: active.to_owned(),
         result_error: None,

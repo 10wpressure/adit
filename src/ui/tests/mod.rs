@@ -80,6 +80,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         tabs: HashMap::new(),
         ours,
         events: EditorEventHandler::default(),
+        skip_char: false,
         result,
         result_from: "ch-dev".into(),
         result_error: None,

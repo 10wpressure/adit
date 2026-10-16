@@ -74,7 +74,10 @@ fn is_text(app: &App) -> bool {
         return f.current().is_text();
     }
     match app.focus {
-        Focus::Editor => matches!(app.editor.mode, EditorMode::Insert | EditorMode::Search),
+        Focus::Editor => {
+            matches!(app.editor.mode, EditorMode::Insert | EditorMode::Search)
+                || editor_waits(app) == Waits::ForChar
+        }
         Focus::Catalog => app.workspace.filter.as_ref().is_some_and(|f| f.typing),
         Focus::Results => false,
     }
@@ -114,6 +117,86 @@ pub fn translate(app: &App, key: KeyEvent) -> Translated {
     }
 }
 
+/// What the editor is in the middle of, between two keys.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Waits {
+    Nothing,
+    /// `f`, `t`, `F` or `T` (alone or after `d`/`c`): the next key is the
+    /// character to find, and so text, whatever it would mean elsewhere
+    ForChar,
+    /// part of a sequence, `d` or `g` so far: the next key finishes it
+    ForKey,
+}
+
+/// edtui keeps both kinds of waiting private, with no getter and no way to
+/// bind a key of our own. Its handler's `Debug` shows them, and the tests
+/// in `tests/editing.rs` fail if that stops being so — including the one
+/// where `q` quits, which an unreadable `Debug` would make never quit.
+pub(crate) fn editor_waits(app: &App) -> Waits {
+    if app.focus != Focus::Editor
+        || !matches!(app.editor.mode, EditorMode::Normal | EditorMode::Visual)
+    {
+        return Waits::Nothing;
+    }
+    if app.skip_char {
+        return Waits::ForChar;
+    }
+    let shown = format!("{:?}", app.events.key_handler);
+    if !shown.ends_with("pending_char: None }") {
+        Waits::ForChar
+    } else if !shown.starts_with("KeyEventHandler { lookup: [], ") {
+        Waits::ForKey
+    } else {
+        Waits::Nothing
+    }
+}
+
+/// Space opens the leader, but only where it is not a character being
+/// typed: not in insert mode, not into an open filter, and not as the
+/// character `f` is waiting for, or the rest of a `d`.
+fn space_is_text(app: &App) -> bool {
+    (app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal)
+        || (app.focus == Focus::Catalog && app.workspace.filter.as_ref().is_some_and(|f| f.typing))
+        || editor_waits(app) != Waits::Nothing
+}
+
+/// Esc cancels a query, unless the editor needs it to leave a mode or to
+/// give up a command it is waiting to finish.
+fn esc_is_the_editors(app: &App) -> bool {
+    (app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal)
+        || editor_waits(app) != Waits::Nothing
+}
+
+fn cancel_running(app: &mut App) {
+    match app.running.take() {
+        Some((_, tok)) => {
+            tok.cancel();
+            app.status = "cancelling…".into();
+        }
+        None => app.status = "nothing running".into(),
+    }
+}
+
+/// A key for the query editor, once nothing above it has taken the key.
+fn editor_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>, ctrl: bool) {
+    if std::mem::take(&mut app.skip_char) {
+        app.status.clear();
+        return;
+    }
+    let backwards = matches!(k.code, KeyCode::Char('F' | 'T'))
+        && !ctrl
+        && matches!(app.editor.mode, EditorMode::Normal | EditorMode::Visual)
+        && editor_waits(app) != Waits::ForChar;
+    // still edtui's, so a `d` waiting before it is given up
+    app.events.on_key_event(k, &mut app.editor);
+    if backwards && editor_waits(app) == Waits::Nothing {
+        app.skip_char = true;
+        app.status = "F and T (find backwards) are not supported yet".into();
+        return;
+    }
+    after_typing(app, tx);
+}
+
 pub fn quits(app: &App, k: &KeyEvent) -> bool {
     if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
         return true;
@@ -123,6 +206,11 @@ pub fn quits(app: &App, k: &KeyEvent) -> bool {
     // quit is where it is being typed, which is any editor mode except
     // Normal. edtui binds nothing to `q`, so in Normal it is free, and the
     // editor being the one pane you cannot leave with `q` is a surprise.
+    // Nor where the editor is waiting for the rest of a command: `fq`
+    // finds a `q`, and `dq` is a `d` given up on.
+    if k.code != KeyCode::Char('q') {
+        return false;
+    }
     let typing = app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal;
     let filtering =
         app.focus == Focus::Catalog && app.workspace.filter.as_ref().is_some_and(|f| f.typing);
@@ -131,7 +219,7 @@ pub fn quits(app: &App, k: &KeyEvent) -> bool {
         && app.form.is_none()
         && !typing
         && !filtering
-        && k.code == KeyCode::Char('q')
+        && editor_waits(app) == Waits::Nothing
 }
 
 pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
@@ -193,11 +281,7 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
     if ctrl && global_chord(app, k.code, tx) {
         return;
     }
-    // Space opens the leader, but only where it is not a character being
-    // typed: not in insert mode, and not into an open filter
-    let space_is_text = (app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal)
-        || (app.focus == Focus::Catalog && app.workspace.filter.as_ref().is_some_and(|f| f.typing));
-    if k.code == KeyCode::Char(' ') && !ctrl && !space_is_text {
+    if k.code == KeyCode::Char(' ') && !ctrl && !space_is_text(app) {
         app.leader = true;
         app.status = crate::ui::leader::menu();
         return;
@@ -211,24 +295,17 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
         return;
     }
 
-    // esc cancels a query, unless the editor needs it to leave a mode
-    let esc_is_editor_mode = app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal;
-    if k.code == KeyCode::Esc && !esc_is_editor_mode {
-        match app.running.take() {
-            Some((_, tok)) => {
-                tok.cancel();
-                app.status = "cancelling…".into();
-            }
-            None => app.status = "nothing running".into(),
-        }
+    if k.code == KeyCode::Esc && !esc_is_the_editors(app) {
+        cancel_running(app);
         return;
     }
 
+    // an `F` left behind in another pane is not waiting for this key
+    if app.focus != Focus::Editor {
+        app.skip_char = false;
+    }
     match app.focus {
-        Focus::Editor => {
-            app.events.on_key_event(k, &mut app.editor);
-            after_typing(app, tx);
-        }
+        Focus::Editor => editor_key(app, k, tx, ctrl),
         Focus::Catalog => catalog_key(app, k, reg, tx),
         Focus::Results => match k.code {
             // y and Y where vim puts them; the editor keeps its own, since

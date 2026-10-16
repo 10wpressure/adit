@@ -294,3 +294,100 @@ async fn running_a_query_is_what_records_it() {
     press(&mut a, " [");
     assert_eq!(a.sql(), "SELECT 41 + 1");
 }
+
+/// The editor holding `text`, cursor at the start, in Normal mode.
+fn holding(text: &str) -> App {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    a.editor = EditorState::new(Lines::from(text));
+    a
+}
+
+/// `f`, `t`, `F` and `T` wait for a character, and `q` is a character
+/// like any other: `fq` finds the next `q`. It used to quit, and take
+/// every buffer with it.
+#[test]
+fn q_after_a_motion_that_waits_for_a_character_is_that_character() {
+    let mut a = holding("select q, 1 from t");
+    assert!(!press(&mut a, "fq"), "fq quit");
+    assert_eq!(a.editor.cursor.col, 7, "fq did not find the q");
+
+    let mut a = holding("select q, 1 from t");
+    assert!(!press(&mut a, "dfq"), "dfq quit");
+    assert_eq!(a.sql(), ", 1 from t");
+
+    for keys in ["tq", "dtq", "cfq", "ctq", "$Fq", "$Tq"] {
+        let mut a = holding("select q, 1 from t");
+        assert!(!press(&mut a, keys), "{keys} quit");
+    }
+}
+
+/// Waiting ends with the character: the next `q` is a `q` again.
+#[test]
+fn q_quits_again_once_the_character_is_given() {
+    assert!(press(&mut holding("select q"), "fqq"));
+}
+
+/// `d` waits for the rest of a command; `q` gives it up, as in vim, and
+/// the `q` after that quits.
+#[test]
+fn q_gives_up_a_half_typed_command() {
+    let mut a = holding("select q");
+    assert!(!press(&mut a, "dq"), "dq quit");
+    assert_eq!(a.sql(), "select q", "dq changed the text");
+    assert!(press(&mut a, "q"), "the waiting was never cleared");
+}
+
+/// Space is the character after `f`, not the leader: SQL is mostly words
+/// with spaces between them.
+#[test]
+fn space_after_f_is_found_not_the_leader() {
+    let mut a = holding("select q");
+    press(&mut a, "f ");
+    assert!(!a.leader, "f<space> opened the leader");
+    assert_eq!(a.editor.cursor.col, 6);
+}
+
+/// Esc gives up an `f` in the editor rather than cancelling a query, or
+/// the `f` stays waiting and eats the next key.
+#[test]
+fn esc_gives_up_an_f_and_the_next_key_is_a_command() {
+    let mut a = holding("select q\nfrom t");
+    press_keys(
+        &mut a,
+        &[
+            key_for('f'),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        ],
+    );
+    assert!(!press(&mut a, "j"));
+    assert_eq!(
+        a.editor.cursor.row, 1,
+        "j was taken as the character to find"
+    );
+}
+
+/// The character after `f` is text, so a Cyrillic one is found as typed
+/// rather than read as the key it shares with a command.
+#[test]
+fn a_cyrillic_character_after_f_is_not_translated() {
+    let mut a = holding("select 'й', q");
+    press(&mut a, "fй");
+    assert_eq!(a.editor.cursor.col, 8, "fй was read as fq");
+}
+
+/// edtui has no `F` or `T`. Their character is dropped, not read as a
+/// command — a vim user's `Fq` must not quit — and the status says why
+/// nothing moved.
+#[test]
+fn an_unsupported_backward_find_drops_its_character() {
+    for keys in ["Fq", "Tq", "dFq", "cTq"] {
+        let mut a = holding("select q");
+        assert!(!press(&mut a, keys), "{keys} quit");
+        assert_eq!(a.sql(), "select q", "{keys} changed the text");
+    }
+    let mut a = holding("select q");
+    press(&mut a, "F");
+    assert!(a.status.contains("not supported"), "{}", a.status);
+    press(&mut a, "q");
+    assert!(press(&mut a, "q"), "the next q after that should quit");
+}
