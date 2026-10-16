@@ -147,6 +147,15 @@ const MY: &[(&str, Expect)] = &[
         "CAST('0.000000000000000000000000000001' AS DECIMAL(65,30))",
         Server,
     ),
+    // money is summed: the server types an aggregate itself, not a cast
+    (
+        "(SELECT SUM(x) FROM (SELECT CAST('12345678901234567890123456789012345.123456789012345678901234567891' AS DECIMAL(65,30)) AS x) AS t)",
+        Server,
+    ),
+    (
+        "(SELECT AVG(x) FROM (SELECT 1 AS x UNION ALL SELECT 2) AS t)",
+        Server,
+    ),
     ("CAST(18446744073709551615 AS UNSIGNED)", Server),
     ("CAST('2026-01-01' AS DATE)", Server),
     ("CAST('2026-01-01 12:00:00' AS DATETIME)", Server),
