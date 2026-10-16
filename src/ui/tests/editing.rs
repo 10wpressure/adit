@@ -481,3 +481,49 @@ async fn ctrl_c_asks_over_the_picker() {
     assert!(asked_to_quit(&a));
     assert!(render(&mut a, 100, 24).contains("quit?"));
 }
+
+/// From a real start, with nothing typed, there is nothing to lose: the
+/// placeholder is adit's, and so is the copy a second connection gets.
+#[test]
+fn ctrl_c_on_a_fresh_start_quits_at_once() {
+    let mut a = crate::ui::build_app("ch-dev", crate::ui::Settings::default(), &[], None, None);
+    assert_eq!(a.unsaved(), 0, "the placeholder counted as typed");
+    assert!(keys::quits(&a, &key('c', true)));
+    a.swap_buffer("pg-dev");
+    assert_eq!(a.unsaved(), 0, "a connection's untouched copy counted");
+}
+
+/// `--sql` and `--sql-file` text exists outside adit, so quitting over
+/// it untouched loses nothing; once edited, it is the user's.
+#[test]
+fn ctrl_c_over_startup_sql_asks_only_once_it_is_edited() {
+    let mut a = crate::ui::build_app(
+        "ch-dev",
+        crate::ui::Settings {
+            initial_sql: Some("select 'from a file'".into()),
+            ..crate::ui::Settings::default()
+        },
+        &[],
+        None,
+        None,
+    );
+    assert_eq!(a.unsaved(), 0);
+    a.swap_buffer("pg-dev");
+    assert_eq!(a.unsaved(), 0, "the parked original counted");
+    a.editor = EditorState::new(Lines::from("select 'edited'"));
+    assert_eq!(a.unsaved(), 1);
+}
+
+/// `^C` backs out of a half-typed leader too, and the leader does not
+/// survive the question to take the key after the answer.
+#[test]
+fn ctrl_c_after_the_leader_leaves_no_leader_pending() {
+    let mut a = holding("select mine");
+    press(&mut a, " ");
+    assert!(a.leader);
+    ctrl_c(&mut a);
+    press(&mut a, "n");
+    assert!(!a.leader, "the leader outlived the question");
+    press(&mut a, "t");
+    assert_eq!(a.tab_position(), (1, 1), "t ran as a leader command");
+}

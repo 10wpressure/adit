@@ -220,8 +220,9 @@ struct App {
     form: Option<form::Form>,
     /// a save is out: the connection is being tested, or the file written
     saving: bool,
-    /// the text last written with `␣w`, so closing a tab can tell a
-    /// query that is only in memory from one that is also on disk
+    /// the text last written with `␣w`, or given by `--sql` or
+    /// `--sql-file`, so closing a tab and quitting can tell a query that
+    /// is only in memory from one that also exists outside adit
     saved_sql: String,
     /// `␣p`: hand the terminal to `$EDITOR` at the next frame. Set here
     /// and acted on by the event loop, which is the only place that owns
@@ -384,13 +385,16 @@ impl App {
     }
 
     /// How many buffers hold SQL the user wrote, which quitting loses:
-    /// buffers live only in memory. The live one counts unless `␣w` has
-    /// just written it; a parked one, in any tab of any connection, unless
-    /// it is blank or still what adit put there.
+    /// buffers live only in memory. One counts, in any tab of any
+    /// connection, unless it is blank, still what adit put there, or the
+    /// text that exists elsewhere already — what `␣w` last wrote, or what
+    /// `--sql` and `--sql-file` gave.
     pub(crate) fn unsaved(&self) -> usize {
-        let theirs = |text: &str, ours: Option<&str>| !text.trim().is_empty() && ours != Some(text);
+        let theirs = |text: &str, ours: Option<&str>| {
+            !text.trim().is_empty() && ours != Some(text) && text != self.saved_sql
+        };
         let sql = self.sql();
-        let live = theirs(&sql, self.ours.as_deref()) && sql != self.saved_sql;
+        let live = theirs(&sql, self.ours.as_deref());
         let parked = self
             .tabs
             .values()
@@ -403,6 +407,9 @@ impl App {
     /// `^C` with SQL that quitting would lose: ask, in place of whatever
     /// else was being asked. A second `^C` answers it.
     pub(crate) fn ask_quit(&mut self) {
+        // a leader left pending under the question would take the key
+        // after the answer as a command, `q` among them
+        self.leader = false;
         let n = self.unsaved();
         let held = if n == 1 {
             "a buffer holds SQL".to_owned()
@@ -1161,7 +1168,10 @@ fn build_app(
         picker: None,
         form: None,
         saving: false,
-        saved_sql: String::new(),
+        // `--sql` and `--sql-file` text exists outside adit already, in
+        // the shell's history or the file, so quitting over it loses
+        // nothing until it is edited
+        saved_sql: initial_sql.clone().unwrap_or_default(),
         edit_config: false,
         index: HashMap::new(),
         failed_index: HashSet::new(),
