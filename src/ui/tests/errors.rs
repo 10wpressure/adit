@@ -67,7 +67,16 @@ fn every_error_is_worded_by_reason_or_whole() {
             if line.starts_with("//") || line.contains("scrub_known(") {
                 continue;
             }
-            if line.contains(":#}") || line.contains("error::chain(") || to_string_of_e(line) {
+            // `{e}` is left to review rather than scanned: it is also how a
+            // file's or a terminal's own error is worded, and those carry
+            // no secret. It is no less wrong for a database error — only
+            // the outermost context, unscrubbed — which is how the cancel
+            // on exit printed one.
+            if [":#}", "{e:?}", "error::chain("]
+                .iter()
+                .any(|p| line.contains(p))
+                || to_string_of_e(line)
+            {
                 found.push(format!("{}:{}: {line}", path.display(), n + 1));
             }
         }

@@ -1364,7 +1364,7 @@ pub async fn cancel_in_flight(db: &Db, running: Option<(String, CancellationToke
     tok.cancel();
     match tokio::time::timeout(SHUTDOWN_GRACE, db.kill(&id)).await {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => eprintln!("adit: could not cancel {id} on exit: {e}"),
+        Ok(Err(e)) => eprintln!("adit: could not cancel {id} on exit: {}", reason(&e)),
         Err(_) => eprintln!("adit: cancel of {id} unconfirmed after {SHUTDOWN_GRACE:?}"),
     }
 }
