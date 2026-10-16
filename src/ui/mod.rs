@@ -134,9 +134,22 @@ enum Work {
     /// the profile list changed under us
     Profiles(Vec<ProfileRow>),
     Connected(String, Arc<Db>),
-    SwitchFailed(String, String),
+    /// a connection would not open: its name, why, and the server's
+    /// error, whose message is short enough for a row
+    SwitchFailed(String, String, crate::db::ServerError),
+    /// a database's schemas or a level's tables could not be listed
+    ListFailed(Unlisted),
     Reopened(Access, Arc<Db>),
     ReopenFailed(Access, String),
+}
+
+/// What could not be listed: a database's schemas (no qualifier) or a
+/// level's tables, why, and the server's code where one survived.
+pub struct Unlisted {
+    pub database: String,
+    pub qualifier: Option<String>,
+    pub why: String,
+    pub code: Option<String>,
 }
 
 fn verbose(a: Access) -> &'static str {
@@ -1354,6 +1367,8 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             let narrate = origin.profile == app.active_profile();
             let fold = app.fold_others;
             let cat = app.catalog_of(&origin.profile);
+            cat.failures
+                .remove(&catalog::level_key(&database, &qualifier));
             cat.tables
                 .insert((database.clone(), qualifier.clone()), names.clone());
             // the parent is a database on a two-level engine and a
@@ -1372,6 +1387,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             let narrate = origin.profile == app.active_profile();
             let fold = app.fold_others;
             let cat = app.catalog_of(&origin.profile);
+            cat.failures.remove(&vec![database.clone()]);
             let kids = catalog::Catalog::schema_nodes(&database, &names);
             cat.expand(&database, &database, kids, fold);
             cat.schemas.insert(database.clone(), names.clone());
@@ -1389,12 +1405,8 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             app.status = s;
         }
         Work::Connected(name, db) => connected(app, &name, &db, tx),
-        Work::SwitchFailed(name, why) => {
-            app.busy = false;
-            app.status = format!("{name}: {why}");
-            drop_cached_under(app, &name);
-            app.failed.insert(name, why);
-        }
+        Work::SwitchFailed(name, why, server) => switch_failed(app, name, why, &server),
+        Work::ListFailed(u) => list_failed(app, &origin.profile, &u),
         Work::Reopened(access, db) => {
             app.busy = false;
             app.running = None;
@@ -1604,6 +1616,53 @@ fn spawn_databases(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, origin: Origin) {
     });
 }
 
+/// A connection would not open. A second Postgres database gets the
+/// reason on its row, where it outlives the next keystroke.
+fn switch_failed(app: &mut App, name: String, why: String, server: &crate::db::ServerError) {
+    app.busy = false;
+    app.status = format!("{name}: {why}");
+    drop_cached_under(app, &name);
+    if let (profile, Some(database)) = crate::conn::split_conn(&name) {
+        let profile = profile.to_owned();
+        let failure = catalog::Failure::now(
+            why.clone(),
+            server.message.clone(),
+            server.code.as_deref(),
+            true,
+        );
+        app.catalog_of(&profile)
+            .failures
+            .insert(vec![database.to_owned()], failure);
+        save_cache(app, &profile);
+    }
+    app.failed.insert(name, why);
+}
+
+/// A listing that failed is not an empty one: the row it would have opened
+/// says so, instead of expanding to nothing.
+fn list_failed(app: &mut App, profile: &str, u: &Unlisted) {
+    let (database, qualifier, why) = (u.database.as_str(), u.qualifier.as_deref(), &u.why);
+    app.busy = app.running.is_some();
+    let key = match qualifier {
+        Some(q) => catalog::level_key(database, q),
+        None => vec![database.to_owned()],
+    };
+    let failure = catalog::Failure::now(why.clone(), why.clone(), u.code.as_deref(), false);
+    let cat = app.catalog_of(profile);
+    // what the disk cache drew under it goes, as it does when a connection
+    // fails: cached rows under a failure read as working
+    let parent = qualifier.unwrap_or(database);
+    if cat.stale.contains(&key)
+        && let Some(i) = cat.position_of(database, parent)
+        && cat.nodes[i].is_expanded()
+    {
+        cat.collapse_at(i);
+    }
+    cat.failures.insert(key, failure);
+    app.status = format!("{parent}: {why}");
+    save_cache(app, profile);
+}
+
 /// Every table on one connection, for the picker.
 fn spawn_index(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, origin: Origin) {
     let (db, tx) = (db.clone(), tx.clone());
@@ -1622,7 +1681,12 @@ fn spawn_schemas(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, database: String, origin:
     tokio::spawn(async move {
         let work = match db.schemas().await {
             Ok(v) => Work::Schemas(database, v),
-            Err(e) => Work::Status(reason(&e)),
+            Err(e) => Work::ListFailed(Unlisted {
+                database,
+                qualifier: None,
+                why: reason(&e),
+                code: crate::db::ServerError::from_error(&e).code,
+            }),
         };
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
@@ -1639,7 +1703,12 @@ fn spawn_tables(
     tokio::spawn(async move {
         let work = match db.tables(&name).await {
             Ok(v) => Work::Tables(database, name, v),
-            Err(e) => Work::Status(reason(&e)),
+            Err(e) => Work::ListFailed(Unlisted {
+                database,
+                qualifier: Some(name),
+                why: reason(&e),
+                code: crate::db::ServerError::from_error(&e).code,
+            }),
         };
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
@@ -2039,7 +2108,11 @@ fn request_switch(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<M
                 guard.release_all_but(&name);
                 Work::Connected(name, db)
             }
-            Err(e) => Work::SwitchFailed(name, crate::db::error::chain(&e)),
+            Err(e) => Work::SwitchFailed(
+                name,
+                crate::db::error::chain(&e),
+                crate::db::ServerError::from_error(&e),
+            ),
         };
         drop(guard);
         let _ = tx.send(Msg::Work(origin, work)).await;
@@ -2315,9 +2388,16 @@ fn which_connection(app: &App, profile: &str, database: &str) -> String {
 fn connected(app: &mut App, name: &str, db: &Arc<Db>, tx: &mpsc::Sender<Msg>) {
     app.busy = false;
     app.running = None;
-    let profile = crate::conn::split_conn(name).0.to_owned();
+    let (profile, database) = crate::conn::split_conn(name);
+    let (profile, database) = (profile.to_owned(), database.map(str::to_owned));
     app.swap_buffer(&profile);
     app.failed.remove(&profile);
+    // a retry that worked takes its mark away, on the row and in the map
+    // the status line was written from
+    app.failed.remove(name);
+    if let Some(database) = database {
+        app.catalog_of(&profile).failures.remove(&vec![database]);
+    }
     app.active.clear();
     app.active.push_str(name);
     app.access = db.access();

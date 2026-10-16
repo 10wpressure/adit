@@ -364,6 +364,15 @@ readable only by you, and holds names — never a url, a user or a secret.
 Those names include a production profile's tables; delete the directory
 to forget them.
 
+A database or schema that would not open says why on its own row, `✗`
+and the server's words, rather than once on the status line and then
+looking empty: a Postgres database whose connection `pg_hba.conf`
+refuses, or a listing this role may not read. `y` on the row copies the
+whole error, `⏎` tries again, and anything that works takes the mark
+away. The cache remembers it as adit's own few words and the time —
+`✗ 2d ago: would not open` — never the server's message, which names
+the host and the user. A remembered failure never stops a retry.
+
 Views carry a dim `view` tag, materialized views `mview`, foreign tables
 `foreign`, on every engine that has them. A Postgres partitioned table is
 listed once with its count — `events  12 parts` — and its partitions are

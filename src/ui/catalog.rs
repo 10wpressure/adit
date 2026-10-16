@@ -137,6 +137,85 @@ pub struct Catalog {
     /// listed afresh yet, by the key of the row they hang from: `[]` for
     /// the database list, `[db]`, or `[db, schema]`. Drawn as `cached`.
     pub stale: HashSet<Vec<String>>,
+    /// rows that would not open, by the same keys: a database whose
+    /// connection was refused, a database or schema whose listing failed.
+    /// Drawn as `✗` on the row until something under it succeeds.
+    pub failures: HashMap<Vec<String>, Failure>,
+}
+
+/// Why a row would not open, and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// the whole reason, this session: what `y` copies. From disk it is
+    /// only `label`, because the server's words name hosts and users
+    /// and the cache promises to hold neither.
+    pub why: String,
+    /// what the row shows this session: the server's own message where
+    /// there was one, since the whole chain starts with adit's contexts —
+    /// `opening profile …: connecting to …:` — and the row has room for
+    /// a few words
+    pub short: String,
+    /// adit's own words for it, the part that is saved
+    pub label: String,
+    /// seconds since the epoch
+    pub at: u64,
+    /// from an earlier session, so drawn with its age
+    pub remembered: bool,
+}
+
+impl Failure {
+    /// A failure seen now. `code` is the server's, where one survived;
+    /// `opening` says whether it was the connection or a listing.
+    pub fn now(why: String, short: String, code: Option<&str>, opening: bool) -> Self {
+        Self {
+            label: label(code, opening).to_owned(),
+            why,
+            short,
+            at: unix_now(),
+            remembered: false,
+        }
+    }
+
+    /// What the row says after `✗`: the reason's first line this
+    /// session, its age and adit's label for one remembered.
+    pub fn shown(&self, now: u64) -> String {
+        if self.remembered {
+            format!("{} ago: {}", age(now.saturating_sub(self.at)), self.label)
+        } else {
+            self.short.lines().next().unwrap_or_default().to_owned()
+        }
+    }
+}
+
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The reasons adit names itself, from the codes that mean something to
+/// someone looking at a tree. Anything else is said generally: the server's
+/// own text is on screen for the session it happened in.
+fn label(code: Option<&str>, opening: bool) -> &'static str {
+    match code {
+        Some("28000") => "refused by the server's pg_hba.conf",
+        Some("28P01") => "password rejected",
+        Some("3D000") => "no such database",
+        Some("42501") => "no permission",
+        Some("53300") => "too many connections",
+        _ if opening => "would not open",
+        _ => "could not be listed",
+    }
+}
+
+/// `40s`, `5m`, `3h`, `2d`: the one unit that matters.
+fn age(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3_600 => format!("{}m", secs / 60),
+        3_600..86_400 => format!("{}h", secs / 3_600),
+        _ => format!("{}d", secs / 86_400),
+    }
 }
 
 /// The key of the row a `(database, qualifier)` level hangs from: the
@@ -178,6 +257,18 @@ impl Catalog {
             self.stale.insert(level_key(&l.database, &l.qualifier));
             self.tables.insert((l.database, l.qualifier), l.relations);
         }
+        for f in entry.failures {
+            self.failures.insert(
+                f.key,
+                Failure {
+                    why: f.label.clone(),
+                    short: f.label.clone(),
+                    label: f.label,
+                    at: f.at,
+                    remembered: true,
+                },
+            );
+        }
         self.databases = entry.databases;
         true
     }
@@ -203,6 +294,19 @@ impl Catalog {
             databases: self.databases.clone(),
             schemas: self.schemas.clone().into_iter().collect(),
             tables,
+            failures: {
+                let mut f: Vec<crate::ui::cache::Remembered> = self
+                    .failures
+                    .iter()
+                    .map(|(key, f)| crate::ui::cache::Remembered {
+                        key: key.clone(),
+                        label: f.label.clone(),
+                        at: f.at,
+                    })
+                    .collect();
+                f.sort_by(|a, b| a.key.cmp(&b.key));
+                f
+            },
         }
     }
 
@@ -223,6 +327,8 @@ impl Catalog {
         self.schemas.retain(|d, _| names.contains(d));
         self.stale
             .retain(|k| k.first().is_none_or(|d| names.contains(d)));
+        self.failures
+            .retain(|k, _| k.first().is_none_or(|d| names.contains(d)));
         self.databases.clone_from(&names);
         let fresh = names
             .into_iter()

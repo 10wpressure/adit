@@ -4,7 +4,7 @@
 
 use super::App;
 use crate::db::{Access, QueryResult};
-use crate::ui::catalog::Node;
+use crate::ui::catalog::{self, Node};
 use crate::ui::keys::Focus;
 use crate::ui::theme::Palette;
 use crate::ui::workspace;
@@ -312,6 +312,40 @@ fn tagged(
 
 /// Enough of a failure to recognise it on one row. The whole chain
 /// stays in the status line, where it can be copied with `␣y`.
+/// Whether a row's children came from the disk cache and have not been
+/// listed afresh; a database answers for a `public` drawn in its place too.
+fn cached_under(cat: &catalog::Catalog, node: &Node) -> bool {
+    node.is_expanded()
+        && (cat.stale.contains(&node.key())
+            || matches!(node, Node::Database { name, .. }
+                if cat.lifts(name)
+                    && cat.stale.contains(&vec![name.clone(), "public".into()])))
+}
+
+fn failure_spans(f: &catalog::Failure, theme: Palette) -> [Span<'static>; 2] {
+    [
+        Span::styled("  ✗ ", theme.alert()),
+        Span::styled(
+            display(&f.shown(catalog::unix_now())).into_owned(),
+            theme.alert(),
+        ),
+    ]
+}
+
+/// The failure a node's row answers for: its own, or for a database, that
+/// of a `public` drawn in its place.
+pub(crate) fn failure_of<'a>(
+    cat: &'a catalog::Catalog,
+    node: &Node,
+) -> Option<&'a catalog::Failure> {
+    cat.failures.get(&node.key()).or_else(|| match node {
+        Node::Database { name, .. } if cat.lifts(name) => {
+            cat.failures.get(&vec![name.clone(), "public".to_owned()])
+        }
+        _ => None,
+    })
+}
+
 fn first_line(why: &str) -> String {
     let line = why.lines().next().unwrap_or(why);
     match line.char_indices().nth(40) {
@@ -549,13 +583,12 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
                 };
                 // children drawn from the disk cache, not yet listed afresh;
                 // a database answers for a `public` drawn in its place too
-                let stale = &app.catalogs[&row.profile].stale;
-                let cached = node.is_expanded()
-                    && (stale.contains(&node.key())
-                        || matches!(node, Node::Database { name, .. }
-                            if app.catalogs[&row.profile].lifts(name)
-                                && stale.contains(&vec![name.clone(), "public".into()])));
+                let cached = cached_under(&app.catalogs[&row.profile], node);
                 let mut spans = marked(spans, row, cached, theme);
+                // a row that would not open says why, as a connection does
+                if let Some(f) = failure_of(&app.catalogs[&row.profile], node) {
+                    spans.extend(failure_spans(f, theme));
+                }
                 if row.group.is_some() {
                     spans.insert(0, Span::raw("  "));
                 }

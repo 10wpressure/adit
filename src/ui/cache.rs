@@ -42,6 +42,20 @@ pub struct Entry {
     pub schemas: BTreeMap<String, Vec<Schema>>,
     #[serde(default)]
     pub tables: Vec<Level>,
+    /// rows that would not open last time. Added without a version bump:
+    /// an older file simply has none, and bumping would throw away every
+    /// profile's cache for a field that defaults to empty.
+    #[serde(default)]
+    pub failures: Vec<Remembered>,
+}
+
+/// A failure, as saved: the row, when, and adit's own words for why —
+/// never the server's, which name hosts and users.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Remembered {
+    pub key: Vec<String>,
+    pub label: String,
+    pub at: u64,
 }
 
 /// One `(database, qualifier)`'s relations — a list rather than a map,
@@ -178,6 +192,11 @@ mod tests {
                         readable: true,
                     },
                 ],
+            }],
+            failures: vec![Remembered {
+                key: vec!["postgres".into()],
+                label: "refused by the server's pg_hba.conf".into(),
+                at: 1_790_000_000,
             }],
         }
     }

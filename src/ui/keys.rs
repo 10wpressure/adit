@@ -611,6 +611,14 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
         // the qualified name, which is what you want in a query elsewhere.
         // Quoted by *that row's* engine, since backticks and double
         // quotes are not interchangeable.
+        // on a row that would not open, the reason rather than the name:
+        // a reason drawn on one line is cut short, and it is the thing a
+        // bug report needs whole
+        KeyCode::Char('y') if failed_here(app).is_some() => {
+            if let Some(why) = failed_here(app) {
+                copy_to_clipboard(app, "error", &why);
+            }
+        }
         KeyCode::Char('y') => {
             let name = cursor(app).and_then(|(profile, idx)| {
                 let db = app.dbs.get(&profile)?;
@@ -674,6 +682,19 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
         },
         KeyCode::Enter | KeyCode::Char('o') => open_row(app, reg, tx),
         _ => {}
+    }
+}
+
+/// Why the row under the cursor would not open, whole, if it would not.
+pub(super) fn failed_here(app: &App) -> Option<String> {
+    let (profile, idx) = cursor(app)?;
+    match idx {
+        None if !app.dbs.contains_key(&profile) => app.failed.get(&profile).cloned(),
+        None => None,
+        Some(i) => {
+            let cat = app.catalogs.get(&profile)?;
+            crate::ui::draw::failure_of(cat, cat.nodes.get(i)?).map(|f| f.why.clone())
+        }
     }
 }
 

@@ -24,6 +24,7 @@ fn saved(d: &std::path::Path, target: &str) {
             qualifier: "adit_dev".into(),
             relations: vec!["orders".into(), "users".into()],
         }],
+        failures: Vec::new(),
     };
     cache::save(d, "ch-dev", &serde_json::to_string(&e).expect("encode")).expect("save");
 }
@@ -182,7 +183,14 @@ fn a_failed_connection_drops_what_the_cache_drew() {
     let g = a.origin("ch-dev");
     apply_t(
         &mut a,
-        Msg::Work(g, Work::SwitchFailed("ch-dev".into(), "refused".into())),
+        Msg::Work(
+            g,
+            Work::SwitchFailed(
+                "ch-dev".into(),
+                "refused".into(),
+                crate::db::ServerError::default(),
+            ),
+        ),
     );
     assert!(
         a.catalogs["ch-dev"].nodes.is_empty(),
@@ -191,8 +199,8 @@ fn a_failed_connection_drops_what_the_cache_drew() {
 }
 
 /// The same, for a second Postgres database: its cached schemas close.
-#[test]
-fn a_second_database_that_fails_closes_its_cached_schemas() {
+#[tokio::test]
+async fn a_second_database_that_fails_closes_its_cached_schemas() {
     let mut a = with_cache("second");
     let cat = a.catalog_of("ch-dev");
     cat.seed(Entry {
@@ -201,6 +209,7 @@ fn a_second_database_that_fails_closes_its_cached_schemas() {
         databases: vec!["main".into(), "other".into()],
         schemas: std::collections::BTreeMap::from([("other".to_string(), vec!["public".into()])]),
         tables: Vec::new(),
+        failures: Vec::new(),
     });
     let i = cat.position_of("other", "other").expect("other");
     cat.expand_at(
@@ -212,7 +221,11 @@ fn a_second_database_that_fails_closes_its_cached_schemas() {
         &mut a,
         Msg::Work(
             g,
-            Work::SwitchFailed("ch-dev/other".into(), "no pg_hba entry".into()),
+            Work::SwitchFailed(
+                "ch-dev/other".into(),
+                "no pg_hba entry".into(),
+                crate::db::ServerError::default(),
+            ),
         ),
     );
     let cat = &a.catalogs["ch-dev"];

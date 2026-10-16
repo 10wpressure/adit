@@ -608,7 +608,11 @@ async fn a_connection_that_will_not_open_says_so_on_its_row() {
         &mut a,
         Msg::Work(
             g,
-            Work::SwitchFailed("pg-prod".into(), "connection refused".into()),
+            Work::SwitchFailed(
+                "pg-prod".into(),
+                "connection refused".into(),
+                crate::db::ServerError::default(),
+            ),
         ),
     );
     a.rebuild_workspace();
