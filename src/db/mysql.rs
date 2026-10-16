@@ -397,12 +397,15 @@ fn cell_to_string(row: &MySqlRow, i: usize, declared: &str) -> Option<String> {
             .ok()
             .map(|v| super::hex(&v));
     }
+    // the server sends a decimal as its text in both protocols, and that
+    // text is the value. Never through f64, and never through
+    // `rust_decimal` either: it holds 28 digits, so DECIMAL(38,18) came
+    // back rounded and DECIMAL(65,30) not at all
+    if declared.to_ascii_uppercase().starts_with("DECIMAL") {
+        return row.try_get_unchecked::<String, _>(i).ok();
+    }
     if let Ok(v) = row.try_get::<String, _>(i) {
         return Some(v);
-    }
-    // decimals must not pass through f64
-    if let Ok(v) = row.try_get::<rust_decimal::Decimal, _>(i) {
-        return Some(v.to_string());
     }
     for f in [
         |r: &MySqlRow, i: usize| r.try_get::<i64, _>(i).map(|v| v.to_string()),
