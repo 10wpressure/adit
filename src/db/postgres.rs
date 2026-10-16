@@ -46,7 +46,8 @@ impl PgDb {
         }
         // the first connection proves the server is there and answers the
         // one question asked at open; the pool opens its own on first use
-        let mut first: PgConnection = super::first_connection(&opts, deadline, url).await?;
+        let mut first: PgConnection =
+            super::first_connection(&opts, deadline, url, creds.database).await?;
         let database: String = sqlx::query_scalar("SELECT current_database()")
             .fetch_one(&mut first)
             .await

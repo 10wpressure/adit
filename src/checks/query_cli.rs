@@ -442,8 +442,9 @@ async fn connect_failures() -> Result<String> {
     }
 
     unanswering().await?;
+    second_database().await?;
 
-    Ok("refused in under 2s and named · 28P01 / 28000 on a wrong password · an unanswering host times out connecting".into())
+    Ok("refused in under 2s and named · 28P01 / 28000 on a wrong password · an unanswering host times out connecting · a second database is named in its own error".into())
 }
 
 /// TEST-NET-1 black-holes rather than refusing, so only the deadline ends
@@ -484,6 +485,48 @@ async fn unanswering() -> Result<()> {
         "two 2s deadlines took {took:?}"
     );
 
+    Ok(())
+}
+
+/// A database opened with the profile's url and another database on the
+/// options — how the tree opens a second Postgres database — is the one
+/// its error names. It said `…/adit_dev` while the server said the other.
+async fn second_database() -> Result<()> {
+    use adit::db::access::Access;
+    use std::time::Duration;
+
+    let creds = adit::db::Creds {
+        database: "adit_missing",
+        ..super::dev_creds()
+    };
+    let deadline = Duration::from_secs(5);
+    let pg = adit::db::postgres::PgDb::connect(
+        "postgres://127.0.0.1:15432/adit_dev",
+        creds,
+        deadline,
+        Access::ReadOnly,
+    )
+    .await
+    .err();
+    let my = adit::db::mysql::MySqlDb::connect(
+        "mysql://127.0.0.1:13306/adit_dev",
+        creds,
+        deadline,
+        Access::ReadOnly,
+    )
+    .await
+    .err();
+    for (name, e) in [("postgres", pg), ("mysql", my)] {
+        let why = e.map(|e| format!("{e:#}")).unwrap_or_default();
+        ensure!(
+            why.contains(":15432/adit_missing") || why.contains(":13306/adit_missing"),
+            "{name}: the error does not name the database being opened: {why:?}"
+        );
+        ensure!(
+            !why.contains("/adit_dev"),
+            "{name}: the error names the profile's database: {why:?}"
+        );
+    }
     Ok(())
 }
 

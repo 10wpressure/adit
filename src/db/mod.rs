@@ -129,18 +129,24 @@ pub(crate) fn hex(b: &[u8]) -> String {
 /// out`: a stopped server, a wrong port and a firewall all took 30 s and
 /// read the same. Opened here, the refusal arrives at once and says what
 /// it was, and an address that never answers says it timed out connecting.
+///
+/// `database` is the one these options actually name, when it is not the
+/// url's: a second Postgres database is opened with the profile's url and
+/// another database set on the options.
 pub(crate) async fn first_connection<C: sqlx::Connection>(
     opts: &C::Options,
     deadline: Duration,
     url: &str,
+    database: &str,
 ) -> anyhow::Result<C> {
     use anyhow::Context;
+    let target = || redact_url_for(url, database);
     match tokio::time::timeout(deadline, C::connect_with(opts)).await {
-        Ok(opened) => opened.with_context(|| format!("connecting to {}", redact_url(url))),
+        Ok(opened) => opened.with_context(|| format!("connecting to {}", target())),
         Err(_) => anyhow::bail!(
             "timed out after {}s connecting to {}",
             deadline.as_secs(),
-            redact_url(url)
+            target()
         ),
     }
 }
@@ -440,6 +446,30 @@ pub fn redact_url(url: &str) -> String {
         Some((path, q)) => format!("{head}{path}?{}", redact_params(q)),
         None => format!("{head}{rest}"),
     }
+}
+
+/// [`redact_url`], naming `database` where the url names another.
+///
+/// The error for a second database read `connecting to …/adit_dev` — the
+/// profile's own database — while the server's message beside it named the
+/// one that was refused. Empty `database` is the url as it is.
+pub fn redact_url_for(url: &str, database: &str) -> String {
+    let shown = redact_url(url);
+    if database.is_empty() {
+        return shown;
+    }
+    let Some(scheme) = shown.find("://") else {
+        return format!("{shown} (database {database})");
+    };
+    let start = scheme + 3;
+    // the userinfo is already `…`, so the first `/` or `?` ends the host
+    let host_end = shown[start..]
+        .find(['/', '?'])
+        .map_or(shown.len(), |i| start + i);
+    let query = shown[host_end..]
+        .find('?')
+        .map_or("", |i| &shown[host_end + i..]);
+    format!("{}/{database}{query}", &shown[..host_end])
 }
 
 /// Every credential value a connection string holds, for scrubbing error
@@ -977,6 +1007,36 @@ mod backend_tests {
             "mysql://…@host:3306/db?ssl-mode=REQUIRED"
         );
         assert!(!redact_url("postgres://u:secret@h/d").contains("secret"));
+    }
+
+    /// A second database is opened with the profile's url and another
+    /// database on the options; the message names the one being opened.
+    #[test]
+    fn the_url_shown_names_the_database_being_opened() {
+        let cases = [
+            (
+                "postgres://u:pw@h:5432/main",
+                "other",
+                "postgres://…@h:5432/other",
+            ),
+            (
+                "postgres://u:pw@h/main?sslmode=require&password=x",
+                "other",
+                "postgres://…@h/other?sslmode=require&password=…",
+            ),
+            ("postgres://h:5432", "other", "postgres://h:5432/other"),
+            ("mysql://h:3306/main", "", "mysql://h:3306/main"),
+            (
+                "host=h dbname=main",
+                "other",
+                "host=h dbname=main (database other)",
+            ),
+        ];
+        for (url, database, shown) in cases {
+            let got = redact_url_for(url, database);
+            assert_eq!(got, shown, "{url} with {database:?}");
+            assert!(!got.contains("pw"), "{got}");
+        }
     }
 
     /// The shapes the first version let through whole, each with the part

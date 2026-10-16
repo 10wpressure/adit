@@ -66,7 +66,8 @@ impl MySqlDb {
         }
         // the first connection proves the server is there; the pool opens
         // its own on first use
-        let first: MySqlConnection = super::first_connection(&opts, deadline, url).await?;
+        let first: MySqlConnection =
+            super::first_connection(&opts, deadline, url, creds.database).await?;
         let _ = first.close().await;
         let pool = MySqlPoolOptions::new()
             .max_connections(4)
