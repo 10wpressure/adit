@@ -333,6 +333,12 @@ move, `/` filters across every connection at once, `s` shows a table's
 columns, types, nullability and keys, `S` shows its indexes, `y` copies
 the name, `r` refetches.
 
+A Postgres database whose only schema is `public` shows its tables
+directly under it, as MySQL and ClickHouse do: that level would be one
+more row and indent with nothing to say. Only the drawing changes — the
+SQL still names `public`, and so do completion and the picker. A second
+schema brings the level back.
+
 `m` makes a database, schema or table a favourite: it is starred and
 comes first in its level, bringing what is under it along. `-` hides one
 from the tree, with everything under it — for the twenty databases on a

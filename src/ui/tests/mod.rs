@@ -7,6 +7,7 @@ mod completion;
 mod connections;
 mod editing;
 mod filter;
+mod flatten;
 mod groups;
 mod layout;
 mod marks;

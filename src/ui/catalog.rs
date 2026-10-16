@@ -252,6 +252,23 @@ impl Catalog {
         })
     }
 
+    /// Whether `database`'s only schema is an open `public`, whose row the
+    /// tree leaves out and draws the tables of in its place. See
+    /// `workspace::arrange`, which makes the same call from the nodes.
+    pub fn lifts(&self, database: &str) -> bool {
+        let Some(at) = self.position_of(database, database) else {
+            return false;
+        };
+        let mut schemas = self.nodes[at + 1..]
+            .iter()
+            .take_while(|n| n.depth() > 0)
+            .filter(|n| matches!(n, Node::Schema { .. }));
+        matches!(
+            (schemas.next(), schemas.next()),
+            (Some(Node::Schema { name, expanded: true, .. }), None) if name == "public"
+        )
+    }
+
     /// Tables by qualifier, as completion wants them.
     ///
     /// `bound` is the database this connection cannot see past — only

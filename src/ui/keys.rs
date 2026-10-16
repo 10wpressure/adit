@@ -852,6 +852,9 @@ fn open_database(
     // what the cache has under it, drawn now; the server's answer replaces
     // it when it comes
     let cached = show_cached_children(app, profile, &name);
+    if cached {
+        open_lone_public(app, tx, profile, &name);
+    }
     let Some(db) = app.dbs.get(profile).cloned() else {
         app.status = if cached {
             format!("{name} · cached, while {profile} opens")
@@ -892,6 +895,43 @@ fn open_database(
         // no schema level: a database's children are its tables
         None => fetch_tables(app, tx, profile, &name, &name),
     }
+}
+
+/// A database whose only schema is `public` opens that too, so its tables
+/// are what expanding the database shows: the tree draws them in the
+/// schema's place (see `workspace::arrange`), and a level you would have
+/// to open every time, to find the one thing in it, is a level in the way.
+///
+/// Only from what is known: tables from the cache, or a connection that
+/// can list them. Otherwise the schema reply opens it once it lands.
+pub(super) fn open_lone_public(
+    app: &mut App,
+    tx: &mpsc::Sender<Msg>,
+    profile: &str,
+    database: &str,
+) {
+    let cat = app.catalog_of(profile);
+    let lone = matches!(
+        cat.schemas.get(database).map(Vec::as_slice),
+        Some([only]) if only.name == "public" && only.readable
+    );
+    let Some(i) = cat.position_of(database, "public") else {
+        return;
+    };
+    if !lone || cat.nodes[i].is_expanded() {
+        return;
+    }
+    let cached = cat
+        .tables
+        .contains_key(&(database.to_owned(), "public".to_owned()));
+    if !cached
+        && !app
+            .dbs
+            .contains_key(&which_connection(app, profile, database))
+    {
+        return;
+    }
+    fetch_tables(app, tx, profile, database, "public");
 }
 
 /// Open a database's row onto what the disk cache had for it — its schemas,

@@ -1379,6 +1379,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             if narrate {
                 app.status = format!("{database}: {} schemas", names.len());
             }
+            keys::open_lone_public(app, tx, &origin.profile, &database);
             save_cache(app, &origin.profile);
         }
         Work::Profiles(rows) => profiles_reloaded(app, rows),

@@ -523,22 +523,19 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
                         tagged(spans, &tags, *readable, theme)
                     }
                     // indented by its own depth, so a schema's tables do
-                    // not line up with a database's
+                    // not line up with a database's — less one level where
+                    // the schema row is left out
                     Node::Table {
                         name,
                         kind,
                         readable,
                         ..
                     } => {
+                        let indent = 5 + (node.depth() - usize::from(row.lifted)) * 2;
                         let spans = highlight(
-                            &format!(
-                                "{:width$}{}",
-                                "",
-                                display(name),
-                                width = 5 + node.depth() * 2
-                            ),
+                            &format!("{:indent$}{}", "", display(name)),
                             &row.matched,
-                            5 + node.depth() * 2,
+                            indent,
                             theme,
                         );
                         let tags = crate::db::Relation {
@@ -550,9 +547,14 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
                         tagged(spans, &tags, *readable, theme)
                     }
                 };
-                // children drawn from the disk cache, not yet listed afresh
-                let cached =
-                    node.is_expanded() && app.catalogs[&row.profile].stale.contains(&node.key());
+                // children drawn from the disk cache, not yet listed afresh;
+                // a database answers for a `public` drawn in its place too
+                let stale = &app.catalogs[&row.profile].stale;
+                let cached = node.is_expanded()
+                    && (stale.contains(&node.key())
+                        || matches!(node, Node::Database { name, .. }
+                            if app.catalogs[&row.profile].lifts(name)
+                                && stale.contains(&vec![name.clone(), "public".into()])));
                 let mut spans = marked(spans, row, cached, theme);
                 if row.group.is_some() {
                     spans.insert(0, Span::raw("  "));

@@ -57,6 +57,10 @@ pub struct Row {
     pub favourite: bool,
     /// the group this row is drawn under, so it is indented beneath it
     pub group: Option<String>,
+    /// drawn one level up, in the place of a schema row that is left out:
+    /// a database whose only schema is `public` shows its tables
+    /// directly, since that level says nothing
+    pub lifted: bool,
 }
 
 /// Whether a connection has ever been opened, and whether it still is.
@@ -200,6 +204,7 @@ impl Workspace {
                     hidden: false,
                     favourite: false,
                     group: None,
+                    lifted: false,
                 });
                 labels.push(g.name.clone());
             }
@@ -216,6 +221,7 @@ impl Workspace {
                 hidden: false,
                 favourite: false,
                 group: group.clone(),
+                lifted: false,
             });
             // `prod/` is part of what a connection is matched by, so typing
             // the group's name finds everything in it
@@ -230,7 +236,13 @@ impl Workspace {
                 continue;
             };
             let mark = |m: Mark, n: &Node| marks.is(m, &p.name, &n.key());
-            for (i, hidden, favourite) in arrange(&cat.nodes, &mark, self.show_hidden) {
+            for Placed {
+                at: i,
+                hidden,
+                favourite,
+                lifted,
+            } in arrange(&cat.nodes, &mark, self.show_hidden)
+            {
                 rows.push(Row {
                     profile: p.name.clone(),
                     kind: RowKind::Node(i),
@@ -238,6 +250,7 @@ impl Workspace {
                     hidden,
                     favourite,
                     group: group.clone(),
+                    lifted,
                 });
                 labels.push(label(&cat.nodes[i]));
             }
@@ -306,9 +319,15 @@ impl Workspace {
     }
 }
 
-/// A node's index in `Catalog::nodes`, whether it is hidden, and whether
-/// it is a favourite.
-type Placed = (usize, bool, bool);
+/// A node's place in the drawn tree.
+struct Placed {
+    /// its index in `Catalog::nodes`
+    at: usize,
+    hidden: bool,
+    favourite: bool,
+    /// see `Row::lifted`
+    lifted: bool,
+}
 
 /// The order a connection's rows are drawn in, and which of them to draw.
 ///
@@ -319,15 +338,24 @@ type Placed = (usize, bool, bool);
 /// `show_hidden`, when it is kept and flagged so it can be drawn dimmed.
 /// The indices still point into `nodes`, so everything that acts on a row
 /// finds the node it means.
+///
+/// One more row is left out: an open `public` that is the only schema in
+/// its database. Its tables are drawn in its place, one level up. Only
+/// the drawing changes — the node is still there, so a table's qualifier
+/// is still `public` and every query, completion and picker label that
+/// names it is unchanged. While it is closed, its tables still loading,
+/// the row stays, and says so; and a second schema brings the level back.
 fn arrange(nodes: &[Node], mark: &dyn Fn(Mark, &Node) -> bool, show_hidden: bool) -> Vec<Placed> {
     fn level(
         nodes: &[Node],
         range: std::ops::Range<usize>,
         mark: &dyn Fn(Mark, &Node) -> bool,
         show_hidden: bool,
+        lifted: bool,
         out: &mut Vec<Placed>,
     ) {
-        let mut blocks: Vec<(bool, Vec<Placed>)> = Vec::new();
+        // each child with the end of its subtree
+        let mut heads = Vec::new();
         let mut i = range.start;
         while i < range.end {
             let head = i;
@@ -335,13 +363,31 @@ fn arrange(nodes: &[Node], mark: &dyn Fn(Mark, &Node) -> bool, show_hidden: bool
             while i < range.end && nodes[i].depth() > nodes[head].depth() {
                 i += 1;
             }
+            heads.push((head, i));
+        }
+        if let [(head, end)] = heads[..]
+            && lone_public(&nodes[head])
+            // a `public` someone hid keeps its row, so `H` can show it
+            // and `-` can put it back
+            && !mark(Mark::Hidden, &nodes[head])
+        {
+            level(nodes, head + 1..end, mark, show_hidden, true, out);
+            return;
+        }
+        let mut blocks: Vec<(bool, Vec<Placed>)> = Vec::new();
+        for (head, end) in heads {
             let hidden = mark(Mark::Hidden, &nodes[head]);
             if hidden && !show_hidden {
                 continue;
             }
             let favourite = mark(Mark::Favourite, &nodes[head]);
-            let mut block = vec![(head, hidden, favourite)];
-            level(nodes, head + 1..i, mark, show_hidden, &mut block);
+            let mut block = vec![Placed {
+                at: head,
+                hidden,
+                favourite,
+                lifted,
+            }];
+            level(nodes, head + 1..end, mark, show_hidden, false, &mut block);
             blocks.push((favourite, block));
         }
         // stable: favourites first, everything else in tree order
@@ -349,8 +395,14 @@ fn arrange(nodes: &[Node], mark: &dyn Fn(Mark, &Node) -> bool, show_hidden: bool
         out.extend(blocks.into_iter().flat_map(|(_, b)| b));
     }
     let mut out = Vec::with_capacity(nodes.len());
-    level(nodes, 0..nodes.len(), mark, show_hidden, &mut out);
+    level(nodes, 0..nodes.len(), mark, show_hidden, false, &mut out);
     out
+}
+
+/// The schema row worth leaving out: `public`, open. That it is the only
+/// one in its database is the caller's half of the question.
+fn lone_public(node: &Node) -> bool {
+    matches!(node, Node::Schema { name, expanded: true, .. } if name == "public")
 }
 
 /// What the filter matches a node against. A table carries its database,
