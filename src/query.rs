@@ -365,16 +365,10 @@ impl Outcome {
 /// Run it against the user's config. Returns the exit code; everything
 /// that is not data has already gone to stderr.
 pub async fn run(args: Args) -> i32 {
-    let path = Config::path();
     // No dev fallback here, unlike the TUI: an agent pointed at a machine
     // with no config must not quietly end up connected to whatever happens
     // to be on loopback.
-    let out = match Config::load(&path) {
-        Ok(cfg) => execute(cfg, args).await,
-        Err(e) => {
-            Outcome::failed(CANNOT_CONNECT, CONFIG_FAILURE, adit::ui::whole(&e)).finish(args.format)
-        }
-    };
+    let out = run_at(&Config::path(), args).await;
     for n in &out.notes {
         eprintln!("adit: {n}");
     }
@@ -390,6 +384,18 @@ pub async fn run(args: Args) -> i32 {
 /// Split out so `--query-check` can drive the real path against the dev
 /// stack without reading anybody's config — a check that reaches a real
 /// database is a check nobody can run safely.
+/// The run against the config at `path`, or the `adit:config` failure
+/// when it will not load — apart from `run` so a test can give it a
+/// broken file and see what stdout would carry.
+pub(crate) async fn run_at(path: &std::path::Path, args: Args) -> Outcome {
+    match Config::load(path) {
+        Ok(cfg) => execute(cfg, args).await,
+        Err(e) => {
+            Outcome::failed(CANNOT_CONNECT, CONFIG_FAILURE, adit::ui::whole(&e)).finish(args.format)
+        }
+    }
+}
+
 pub async fn execute(cfg: Config, args: Args) -> Outcome {
     let format = args.format;
     outcome(cfg, args).await.finish(format)
@@ -884,14 +890,24 @@ mod tests {
         assert_eq!(csv.code, USAGE);
     }
 
-    /// A config adit refuses, under `-f json`, says so on stdout with its
-    /// own code and exit 2.
-    #[test]
-    fn a_config_failure_is_an_error_object_under_json() {
-        let out = Outcome::failed(CANNOT_CONNECT, CONFIG_FAILURE, "refusing x".into())
-            .finish(Format::Json);
+    /// A config that will not load, through the real path: exit 2 and an
+    /// `adit:config` object on stdout under `-f json`. It used to print to
+    /// stderr and return before any output was built.
+    #[tokio::test]
+    async fn a_config_that_will_not_load_is_an_error_object_under_json() {
+        let dir = std::env::temp_dir().join(format!("adit-q-badcfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[profiles.x\n").expect("write");
+        let out = run_at(&path, ok(&["-p", "x", "SELECT 1"])).await;
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(out.code, CANNOT_CONNECT);
-        assert_eq!(error_code(&out).as_deref(), Some(CONFIG_FAILURE));
+        assert_eq!(
+            error_code(&out).as_deref(),
+            Some(CONFIG_FAILURE),
+            "{}",
+            out.data
+        );
     }
 
     /// `--allow-writes` on a profile that stays read-only says why.

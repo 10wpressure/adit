@@ -113,12 +113,7 @@ fn parse_rest(command: &str, rest: &[String]) -> Result<Args, String> {
 
 /// Against the user's config, printing as `adit query` does.
 pub async fn run(args: Args) -> i32 {
-    let out = match Config::load(&Config::path()) {
-        Ok(cfg) => execute(cfg, args).await,
-        Err(e) => {
-            Outcome::failed(CANNOT_CONNECT, CONFIG_FAILURE, adit::ui::whole(&e)).finish(args.format)
-        }
-    };
+    let out = run_at(&Config::path(), args).await;
     for n in &out.notes {
         eprintln!("adit: {n}");
     }
@@ -129,6 +124,18 @@ pub async fn run(args: Args) -> i32 {
 }
 
 /// The same, against a config the caller supplies — for the checks.
+/// The run against the config at `path`, or the `adit:config` failure
+/// when it will not load — apart from `run` so a test can give it a
+/// broken file and see what stdout would carry.
+pub(crate) async fn run_at(path: &std::path::Path, args: Args) -> Outcome {
+    match Config::load(path) {
+        Ok(cfg) => execute(cfg, args).await,
+        Err(e) => {
+            Outcome::failed(CANNOT_CONNECT, CONFIG_FAILURE, adit::ui::whole(&e)).finish(args.format)
+        }
+    }
+}
+
 pub async fn execute(cfg: Config, args: Args) -> Outcome {
     let format = args.format;
     outcome(cfg, args).await.finish(format)
@@ -579,5 +586,89 @@ mod tests {
             "a missing table must fail, not print nothing"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn run_args(rest: &[&str]) -> Args {
+        parse(&argv(rest))
+            .expect("a catalog command")
+            .expect("valid")
+    }
+
+    fn error_code(out: &Outcome) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(&out.data).ok()?;
+        v["error"]["code"].as_str().map(str::to_owned)
+    }
+
+    /// A SQLite profile, `lite`, on a file with one table.
+    async fn lite(tag: &str) -> (Config, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("adit-cat-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("l.db");
+        std::fs::File::create(&path).expect("create");
+        let db = adit::db::Db::sqlite(&path.to_string_lossy(), adit::db::Access::ReadWrite)
+            .await
+            .expect("open");
+        db.query("CREATE TABLE t (a INTEGER)")
+            .await
+            .expect("create table");
+        db.close().await;
+        let mut cfg = Config::default();
+        cfg.profiles.insert(
+            "lite".into(),
+            adit::config::Profile {
+                backend: adit::config::Backend::Sqlite,
+                url: path.to_string_lossy().into_owned(),
+                ..adit::config::Profile::default()
+            },
+        );
+        (cfg, dir)
+    }
+
+    /// The catalog commands write the error object too: `describe` of a
+    /// table that is not there, and a group that does not exist.
+    #[tokio::test]
+    async fn a_catalog_failure_is_an_error_object_under_json() {
+        let (cfg, dir) = lite("fail").await;
+        let missing = execute(
+            cfg.clone(),
+            run_args(&["describe", "-p", "lite", "main.nope"]),
+        )
+        .await;
+        let there = execute(cfg.clone(), run_args(&["describe", "-p", "lite", "main.t"])).await;
+        let group = execute(cfg, run_args(&["tables", "-g", "nope", "-p", "lite"])).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(there.code, OK, "the control table: {:?}", there.notes);
+        assert_eq!(missing.code, QUERY_FAILED, "{:?}", missing.notes);
+        assert_eq!(
+            error_code(&missing).as_deref(),
+            Some(NOT_FOUND),
+            "{}",
+            missing.data
+        );
+        assert_eq!(group.code, USAGE, "{:?}", group.notes);
+        assert_eq!(
+            error_code(&group).as_deref(),
+            Some(USAGE_FAILURE),
+            "{}",
+            group.data
+        );
+    }
+
+    /// And a config that will not load, through the real path.
+    #[tokio::test]
+    async fn a_broken_config_is_an_error_object_under_json() {
+        let dir = std::env::temp_dir().join(format!("adit-cat-badcfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[profiles.x\n").expect("write");
+        let out = run_at(&path, run_args(&["profiles"])).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.code, CANNOT_CONNECT);
+        assert_eq!(
+            error_code(&out).as_deref(),
+            Some(CONFIG_FAILURE),
+            "{}",
+            out.data
+        );
     }
 }
