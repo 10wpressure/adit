@@ -797,3 +797,24 @@ fn the_bar_says_when_the_run_is_locked() {
         render(&mut a, 120, 20)
     );
 }
+
+/// A misspelled key: the screen shows which, and what was meant.
+#[test]
+fn a_misspelled_key_shows_the_one_that_was_meant() {
+    let text = "[profiles.x]\nbackend = \"postgres\"\nurl = \"u\"\nreadonly = true\n";
+    let e = toml::from_str::<crate::config::Config>(text).expect_err("refused");
+    let why = crate::config::parse_failure(
+        std::path::Path::new("/Users/someone/.config/adit/config.toml"),
+        text,
+        e.span(),
+        e.message(),
+    );
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.dbs.clear();
+    a.status = crate::ui::whole(&why);
+    let screen = render(&mut a, 100, 30);
+    assert!(
+        screen.contains("read_only"),
+        "the suggestion is not on screen:\n{screen}"
+    );
+}

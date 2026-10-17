@@ -281,11 +281,19 @@ pub(crate) fn parse_failure(
         })
         .unwrap_or_default();
     let said = redact_quoted(message);
-    let said = match unknown_key_hint(message) {
-        Some(hint) => format!("{}; {hint}", said.trim_end()),
-        None => said,
+    let said = said.trim_end();
+    // what is wrong first, then where, then the rest: a status line cuts
+    // from the right, and the path and serde's list of every key it would
+    // have taken pushed "did you mean" off a 100-column screen
+    let (head, tail) = match (unknown_key_hint(message), said.split_once(", expected")) {
+        (Some(hint), Some((head, list))) => {
+            (format!("{head} ({hint})"), format!("; expected{list}"))
+        }
+        (Some(hint), None) => (format!("{said} ({hint})"), String::new()),
+        (None, _) => (said.to_owned(), String::new()),
     };
-    anyhow::anyhow!("parsing {}{at}: {}", path.display(), said.trim_end())
+    let place = if at.is_empty() { " in" } else { " of" };
+    anyhow::anyhow!("{head}{at}{place} {}{tail}", path.display())
 }
 
 /// What to say about an unknown key, from serde's own message:
