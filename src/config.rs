@@ -301,6 +301,7 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        refuse_if_others_can_write(path)?;
         warn_if_world_readable(path);
         let cfg: Self =
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
@@ -728,6 +729,56 @@ impl std::fmt::Display for GpgBlocked {
 }
 
 impl std::error::Error for GpgBlocked {}
+
+/// Refuse a config that someone else could have written.
+///
+/// It names commands adit runs as you, through `sh -c`:
+/// `password_command`, `url_command`. Whoever can change the file can run
+/// anything as you, and be handed what those commands print. So the file
+/// must be yours (or root's), writable by nobody else, and so must the
+/// directory it is in, or another user can swap the file for their own.
+/// A sticky directory such as `/tmp` is fine: nobody can replace a file
+/// in it they do not own. A symlink is judged where it leads.
+#[cfg(unix)]
+fn refuse_if_others_can_write(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    const GROUP_OR_OTHER_WRITE: u32 = 0o022;
+    const STICKY: u32 = 0o1000;
+    let me = rustix::process::getuid().as_raw();
+    let real =
+        std::fs::canonicalize(path).with_context(|| format!("reading {}", path.display()))?;
+    let dir = real.parent().unwrap_or(Path::new("/"));
+    for (what, at) in [("it", real.as_path()), ("the directory it is in", dir)] {
+        let m = std::fs::metadata(at).with_context(|| format!("reading {}", at.display()))?;
+        let mode = m.permissions().mode();
+        let sticky_dir = m.is_dir() && mode & STICKY != 0;
+        let why = if m.uid() != me && m.uid() != 0 {
+            Some(format!("{what} belongs to another user (uid {})", m.uid()))
+        } else if mode & GROUP_OR_OTHER_WRITE != 0 && !sticky_dir {
+            Some(format!(
+                "{what} is writable by others (mode {:o})",
+                mode & 0o777
+            ))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            bail!(
+                "refusing {}: {why} ({}). Its password and url commands run as you, \
+                 so whoever can change it can run anything as you. chmod go-w it, \
+                 or chown it to yourself",
+                path.display(),
+                at.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn refuse_if_others_can_write(_: &Path) -> Result<()> {
+    Ok(())
+}
 
 #[cfg(unix)]
 fn warn_if_world_readable(path: &Path) {
@@ -1390,5 +1441,87 @@ mod source_tests {
             ..profile()
         };
         assert_eq!(p.resolve().unwrap().password.expose(), "");
+    }
+}
+
+/// Who may have written the config. Unix only, as the check is.
+#[cfg(all(test, unix))]
+mod permission_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const TEXT: &str = "[profiles.p]\nbackend = \"postgres\"\nurl = \"u\"\n\
+                        password_command = \"printf NotInAnyMessage\"\n";
+
+    /// A config in a fresh directory, each with the mode given.
+    fn written(tag: &str, dir_mode: u32, file_mode: u32) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("adit-perm-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, TEXT).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(file_mode)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(dir_mode)).unwrap();
+        (dir, path)
+    }
+
+    fn gone(dir: &Path) {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).ok();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_config_only_you_can_write_loads() {
+        for (tag, file_mode) in [("own", 0o600), ("readable", 0o644)] {
+            let (dir, path) = written(tag, 0o755, file_mode);
+            let got = Config::load(&path);
+            gone(&dir);
+            assert!(got.is_ok(), "mode {file_mode:o}: {:#}", got.unwrap_err());
+        }
+    }
+
+    /// Writable by the group or by anyone: refused, naming the path and the
+    /// mode, and quoting nothing from inside it.
+    #[test]
+    fn a_config_others_can_write_is_refused() {
+        for (tag, file_mode) in [("group", 0o620), ("world", 0o602)] {
+            let (dir, path) = written(tag, 0o755, file_mode);
+            let got = Config::load(&path);
+            gone(&dir);
+            let why = format!("{:#}", got.expect_err("loaded a config others can write"));
+            assert!(why.contains("writable by others"), "{why}");
+            assert!(why.contains(&format!("{file_mode:o}")), "{why}");
+            assert!(why.contains("config.toml"), "{why}");
+            assert!(
+                !why.contains("NotInAnyMessage"),
+                "the file's text leaked: {why}"
+            );
+        }
+    }
+
+    /// Whoever can write the directory can replace the file in it, unless
+    /// the directory is sticky.
+    #[test]
+    fn a_directory_others_can_write_is_refused_unless_sticky() {
+        let (dir, path) = written("opendir", 0o777, 0o600);
+        let got = Config::load(&path);
+        gone(&dir);
+        let why = format!("{:#}", got.expect_err("loaded from an open directory"));
+        assert!(why.contains("the directory it is in"), "{why}");
+
+        let (dir, path) = written("sticky", 0o1777, 0o600);
+        let got = Config::load(&path);
+        gone(&dir);
+        assert!(got.is_ok(), "{:#}", got.unwrap_err());
+    }
+
+    /// A dotfiles symlink is judged by the file it points at.
+    #[test]
+    fn a_symlink_is_judged_where_it_leads() {
+        let (dir, target) = written("linked", 0o755, 0o620);
+        let link = dir.join("link.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let got = Config::load(&link);
+        gone(&dir);
+        assert!(got.is_err(), "a symlink hid a writable config");
     }
 }

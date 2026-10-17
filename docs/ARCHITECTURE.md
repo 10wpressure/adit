@@ -443,9 +443,11 @@ Remove one trailing line ending while preserving password whitespace. Helpers
 requiring a terminal must not capture raw-mode editor input.
 
 Load command-bearing configuration only from an explicit user config location,
-not automatically from the current directory. On Unix reject another owner's
-config or group/world-writable config. Readable non-secret references alone
-are not grounds for rejection.
+not automatically from the current directory. On Unix reject a config owned
+by another user (root aside) or writable by group or others, and the same for
+the directory it is in, unless that directory is sticky; a symlink is judged
+where it leads. Readable non-secret references alone are not grounds for
+rejection: a config others can read is warned about and loaded.
 
 Redact secrets through nested errors, Debug and failed connection messages;
 never print helper output or resolved DSNs. Test with synthetic canary secrets.

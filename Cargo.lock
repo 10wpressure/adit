@@ -18,6 +18,7 @@ dependencies = [
  "nucleo-matcher",
  "rand 0.10.3",
  "ratatui",
+ "rustix",
  "serde",
  "serde_json",
  "sqlx",
