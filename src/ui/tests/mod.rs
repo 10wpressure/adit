@@ -20,6 +20,8 @@ mod profiles;
 mod results;
 mod tabs;
 
+use super::export::{selected_cell, with_caveats, write_new};
+use super::query::spawn_query;
 use super::*;
 use crate::conn::ProfileRow;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

@@ -1,0 +1,366 @@
+//! Query editing, execution, cancellation and result delivery.
+
+use super::{App, Msg, Origin, Work, complete, draw, reason, spawn_columns, tabs};
+use crate::db::{Db, QUERY_TIMEOUT, QueryResult, SHUTDOWN_GRACE};
+use edtui::{EditorState, Lines};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// Cancel and kill anything still running, bounded so shutdown cannot hang.
+/// Disconnecting is not cancelling: the server keeps executing without this.
+pub async fn cancel_in_flight(db: &Db, running: Option<(String, CancellationToken)>) {
+    let Some((id, tok)) = running else { return };
+    tok.cancel();
+    match tokio::time::timeout(SHUTDOWN_GRACE, db.kill(&id)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("adit: could not cancel {id} on exit: {}", reason(&e)),
+        Err(_) => eprintln!("adit: cancel of {id} unconfirmed after {SHUTDOWN_GRACE:?}"),
+    }
+}
+
+fn describe(r: &QueryResult) -> String {
+    format!(
+        "{} rows × {} cols{}",
+        r.rows.len(),
+        r.columns.len(),
+        if let Some(why) = &r.cancel_error {
+            format!(" · cancel unconfirmed: {why}")
+        } else if r.cancelled {
+            " · cancelled".to_string()
+        } else if r.truncated {
+            " · truncated at cap".to_string()
+        } else {
+            String::new()
+        }
+    ) + &unreadable(r)
+}
+
+/// Said on the status line as well as in exports, since the grid shows
+/// those cells empty and an empty cell is otherwise a value.
+fn unreadable(r: &QueryResult) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (col, n) in r.unreadable_columns() {
+        if let Some((name, kind)) = r.columns.get(col) {
+            let _ = write!(
+                out,
+                " · {n} of {name} ({kind}) not readable — cast it to text"
+            );
+        }
+    }
+    for (col, n) in r.not_text_columns() {
+        if let Some((name, kind)) = r.columns.get(col) {
+            let _ = write!(out, " · {n} of {name} ({kind}) not UTF-8 — hex() shows it");
+        }
+    }
+    out
+}
+
+pub(super) fn spawn_query(
+    db: &Arc<Db>,
+    tx: &mpsc::Sender<Msg>,
+    sql: String,
+    id: String,
+    cancel: CancellationToken,
+    origin: Origin,
+) {
+    let (db, tx) = (db.clone(), tx.clone());
+    tokio::spawn(async move {
+        let mut out = match db
+            .query_cancellable(&sql, &id, &cancel, QUERY_TIMEOUT)
+            .await
+        {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                cancel.cancel(); // a timeout leaves the server working
+                Err(reason(&e))
+            }
+        };
+        // stopping our read does not stop the server; kill it explicitly
+        if cancel.is_cancelled()
+            && let Err(e) = db.kill(&id).await
+        {
+            let unconfirmed = format!("the server may still be running it: {}", reason(&e));
+            // a statement that failed on its own keeps its reason: the
+            // kill is precautionary there, and its failure is the footnote
+            out = Err(match out {
+                Err(why) => format!("{why}\n{unconfirmed}"),
+                Ok(_) => format!("cancelled, but {unconfirmed}"),
+            });
+        }
+        let _ = tx.send(Msg::Work(origin, Work::Query(Box::new(out)))).await;
+    });
+}
+
+pub(super) fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
+    let Some(db) = app.db() else {
+        app.status = "not connected · ^P to pick a profile".into();
+        return;
+    };
+    if let Some((_, tok)) = &app.running {
+        tok.cancel(); // supersede whatever is in flight
+    }
+    app.history.remember(&sql, &app.active);
+    let id = new_query_id();
+    let cancel = CancellationToken::new();
+    app.running = Some((id.clone(), cancel.clone()));
+    app.query_tab = app.tab_position().0;
+    app.busy = true;
+    app.status = "running… (esc cancels)".into();
+    spawn_query(&db, tx, sql, id, cancel, app.origin(&app.active));
+}
+
+/// Step through the queries you have had.
+///
+/// The buffer is replaced wholesale, which is exactly why this is not
+/// on `u`. Stepping away from a draft sets it aside, and stepping
+/// forward past the newest hands it back — so a step is never a loss.
+pub(super) fn step_history(app: &mut App, back: bool) {
+    let current = app.sql();
+    let here = app.active.clone();
+    let found = if back {
+        app.history.back(&current, &here).cloned()
+    } else {
+        app.history.forward()
+    };
+    let Some(entry) = found else {
+        app.status = if back {
+            "no older query".into()
+        } else {
+            "already at the newest".into()
+        };
+        return;
+    };
+
+    app.editor = EditorState::new(Lines::from(entry.sql.as_str()));
+    // it is no longer something adit wrote, so opening a table must not
+    // quietly replace it
+    app.ours = None;
+    let where_from = if entry.connection == app.active {
+        String::new()
+    } else {
+        format!(" · written on {}", entry.connection)
+    };
+    app.status = match app.history.position() {
+        Some((n, of)) => format!("history {n}/{of}{where_from}"),
+        None => format!("back to the draft{where_from}"),
+    };
+}
+
+fn new_query_id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let n = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("adit-{n:x}")
+}
+
+impl App {
+    /// A query finished. The grid goes to the tab that asked for it.
+    ///
+    /// A result can arrive after a tab switch. Park it on the original
+    /// tab so the rows are there when the user returns.
+    pub(super) fn result_arrived(&mut self, r: QueryResult) {
+        let note = describe(&r);
+        let grid = tabs::Grid {
+            widths: draw::column_widths(&r),
+            result: r,
+            from: self.active.clone(),
+            ..tabs::Grid::default()
+        };
+        self.deliver(grid, note);
+    }
+
+    /// A query failed. The reason replaces the grid in the tab that asked,
+    /// exactly where its rows would have gone.
+    pub(super) fn query_failed(&mut self, why: String) {
+        let grid = tabs::Grid {
+            from: self.active.clone(),
+            error: Some(why.clone()),
+            ..tabs::Grid::default()
+        };
+        self.deliver(grid, why);
+    }
+
+    /// Put a finished query's grid in the tab that ran it, and say so.
+    pub(super) fn deliver(&mut self, grid: tabs::Grid, note: String) {
+        let wanted = self.query_tab;
+        let grid = match self.tabs.get_mut(&self.active) {
+            Some(tabs) => match tabs.put_grid(wanted, grid) {
+                Ok(()) => {
+                    self.status = format!("{note} · in tab {wanted}");
+                    return;
+                }
+                // it is this tab, or that tab is gone: show it here rather
+                // than dropping rows somebody waited for
+                Err(grid) => grid,
+            },
+            None => grid,
+        };
+        self.put_grid(grid);
+        self.status = note;
+    }
+
+    /// Drop the result grid, for a move that leaves the query behind.
+    ///
+    /// The selection goes with it: a row index kept across a clear points
+    /// into rows that are gone.
+    pub(super) fn clear_grid(&mut self) {
+        self.result = QueryResult::default();
+        self.result_error = None;
+        self.result_epoch += 1;
+        self.widths.clear();
+        self.col_offset = 0;
+        self.row = 0;
+        self.row_offset = 0;
+    }
+}
+
+/// How much of a word has to be typed before the menu appears.
+///
+/// Two, which is Helix's `completion-trigger-len` default and roughly
+/// what blink.cmp does in Neovim. One would pop a menu on every letter;
+/// three is long enough that people stop expecting it.
+const TRIGGER_LEN: usize = 2;
+
+/// Reconsider the menu after the editor has taken a key.
+///
+/// This is what makes completion feel like completion rather than a
+/// command: the list appears once a word is two characters long, narrows
+/// as the word grows, and goes away when it stops being a word. A
+/// qualifier opens it immediately, since after `alias.` there is exactly
+/// one useful answer and no reason to wait for two more characters.
+pub(super) fn after_typing(app: &mut App, tx: &mpsc::Sender<Msg>) {
+    if app.editor.mode != edtui::EditorMode::Insert {
+        app.menu = None;
+        return;
+    }
+    let text = app.sql();
+    let cursor = complete::offset_of(&text, app.editor.cursor.row, app.editor.cursor.col);
+    let Some(ctx) = complete::context(&text, cursor) else {
+        app.menu = None;
+        return;
+    };
+    let qualified = matches!(ctx.want, complete::Want::ColumnsOf(_));
+    if ctx.prefix.chars().count() < TRIGGER_LEN && !qualified {
+        app.menu = None;
+        return;
+    }
+    open_menu(app, tx);
+}
+
+/// Open the menu, or rebuild it in place when a column reply arrives.
+///
+/// Fetching happens here and never in the render loop: a context that
+/// needs columns adit does not have yet opens with what it does have and
+/// fills in when the reply lands.
+pub(super) fn open_menu(app: &mut App, tx: &mpsc::Sender<Msg>) {
+    let text = app.sql();
+    let cursor = complete::offset_of(&text, app.editor.cursor.row, app.editor.cursor.col);
+    let Some(ctx) = complete::context(&text, cursor) else {
+        app.menu = None;
+        return;
+    };
+
+    let bound = app.bound_database();
+    let (tables, columns) = match app.catalogs.get(app.active_profile()) {
+        Some(c) => (c.tables_visible(bound.as_deref()), c.columns.clone()),
+        None => (HashMap::new(), HashMap::new()),
+    };
+    let (items, missing) = complete::candidates(&ctx.want, &tables, &columns);
+    let ranked = complete::rank(&ctx.prefix, items);
+
+    if ranked.is_empty() && missing.is_empty() {
+        app.menu = None;
+        return;
+    }
+    let mut menu = complete::Menu::new(ranked, ctx.prefix, ctx.replace_from);
+    if let Some(db) = app.db() {
+        let origin = app.origin(&app.active);
+        for (database, table) in missing {
+            menu.pending.push(complete::Qualified {
+                database: Some(database.clone()),
+                table: table.clone(),
+            });
+            // completion now runs on every keystroke, so without this
+            // typing `o.amount` would fire six identical queries
+            let key = (database.clone(), table.clone());
+            let active = app.active.clone();
+            if app.catalog_of(&active).requested.insert(key) {
+                spawn_columns(&db, tx, database, table, origin.clone());
+            }
+        }
+    }
+    app.menu = Some(menu);
+}
+
+/// Rebuild an open menu from the catalog, keeping it open and keeping the
+/// selection at the top. Called when columns arrive late.
+pub(super) fn refresh_menu(app: &mut App) {
+    let Some(menu) = app.menu.as_ref() else {
+        return;
+    };
+    let (prefix, replace_from) = (menu.prefix.clone(), menu.replace_from);
+    let text = app.sql();
+    let cursor = complete::offset_of(&text, app.editor.cursor.row, app.editor.cursor.col);
+    let Some(ctx) = complete::context(&text, cursor) else {
+        return;
+    };
+    // the user has typed on since the fetch started; that keystroke has
+    // already rebuilt the menu and this reply is stale
+    if ctx.prefix != prefix || ctx.replace_from != replace_from {
+        return;
+    }
+    let bound = app.bound_database();
+    let (tables, columns) = match app.catalogs.get(app.active_profile()) {
+        Some(c) => (c.tables_visible(bound.as_deref()), c.columns.clone()),
+        None => return,
+    };
+    let (items, missing) = complete::candidates(&ctx.want, &tables, &columns);
+    let ranked = complete::rank(&ctx.prefix, items);
+    if ranked.is_empty() && missing.is_empty() {
+        // the fetch came back empty: no such table, or no permission to
+        // read its columns. Saying nothing here leaves a menu that waits
+        // for ever on something that already finished.
+        app.menu = None;
+        app.status = "no columns to complete here".into();
+        return;
+    }
+    let mut next = complete::Menu::new(ranked, prefix, replace_from);
+    next.pending = missing
+        .into_iter()
+        .map(|(database, table)| complete::Qualified {
+            database: Some(database),
+            table,
+        })
+        .collect();
+    app.menu = Some(next);
+}
+
+/// Put the selected candidate into the buffer, replacing what was typed.
+///
+/// `lines` and `cursor` are set directly because edtui keeps its action
+/// structs private, so there is no public edit to compose. The
+/// cost is that this is one undo step for the whole replacement.
+pub(super) fn accept_completion(app: &mut App) {
+    let Some(menu) = app.menu.take() else { return };
+    let Some(choice) = menu.selected().map(|c| c.text.clone()) else {
+        return;
+    };
+    let text = app.sql();
+    let chars: Vec<char> = text.chars().collect();
+    let cursor = complete::offset_of(&text, app.editor.cursor.row, app.editor.cursor.col);
+    let from = menu.replace_from.min(chars.len());
+    let to = cursor.max(from).min(chars.len());
+
+    let mut next: String = chars[..from].iter().collect();
+    next.push_str(&choice);
+    next.extend(chars[to..].iter());
+
+    let at = from + choice.chars().count();
+    let (row, col) = complete::position_of(&next, at);
+    app.editor.lines = Lines::from(next.as_str());
+    app.editor.cursor = edtui::Index2::new(row, col);
+}

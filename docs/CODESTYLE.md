@@ -33,7 +33,11 @@ src/
     error.rs      ServerError: a failure in the server's words
     access.rs, dsn.rs, pg_text.rs
   ui/
-    mod.rs        application state and the event loop
+    mod.rs        application state, event loop and reply dispatch
+    profiles.rs   profile editing, reloads and connection lifecycle
+    query.rs      query editing, execution, cancellation and result delivery
+    catalog_load.rs  catalog loading, picker previews and cache updates
+    export.rs     copy actions and explicit CSV/SQL exports
     keys.rs       input dispatch
     draw.rs       layout and drawing
     catalog.rs, workspace.rs, cache.rs, marks.rs   the tree
@@ -76,9 +80,10 @@ So: **median around 120–250 lines, with long files tolerated when cohesive.**
 
 Split a file when it has more than one reason to change, not when it crosses
 a number. A 600-line module describing one coherent thing is better than four
-150-line modules that must be read together. `ui/mod.rs` is past that
-point: application state, the event loop, the profile form's flow and every
-background task are four reasons to change in one file.
+150-line modules that must be read together. The UI keeps application state
+and dispatch in `ui/mod.rs`; profile, query, catalog-loading and export flows
+live in private sibling modules. Group work by what it owns, not by whether
+it runs in a background task.
 
 ## 3. Traits, enums, derives
 
