@@ -335,8 +335,8 @@ fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
     }
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    text.parse()
-        .with_context(|| format!("{} is not valid TOML", path.display()))
+    text.parse::<toml_edit::DocumentMut>()
+        .map_err(|e| crate::config::parse_failure(path, &text, e.span(), e.message()))
 }
 
 /// Write via a temporary file in the same directory, then rename.
@@ -439,6 +439,21 @@ user = "me"
         saved.expect("saved");
         assert!(modes.iter().all(|m| *m == 0o700), "modes {modes:?}");
         assert!(loaded.is_ok(), "{:#}", loaded.unwrap_err());
+    }
+
+    /// Saving into a file that will not parse says where, and does not
+    /// quote the line: it may hold a password.
+    #[test]
+    fn a_broken_file_is_located_not_quoted() {
+        let path = scratch("broken");
+        std::fs::write(&path, "[profiles.x]\nurl = \"mysql://u:FakePwEdit@h/db\n").unwrap();
+        let why = format!(
+            "{:#}",
+            upsert(&path, &draft("new"), None).expect_err("refused")
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        assert!(!why.contains("FakePwEdit"), "{why}");
+        assert!(why.contains("line 2"), "{why}");
     }
 
     fn draft(name: &str) -> Draft {

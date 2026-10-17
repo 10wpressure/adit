@@ -250,6 +250,46 @@ pub struct Config {
 /// than having only one of them.
 pub const EXAMPLE: &str = include_str!("../docs/config.example.toml");
 
+/// A TOML parse error as where it is and what is wrong, never the line.
+///
+/// `toml` and `toml_edit` both quote the offending line under a caret. A
+/// config is parsed before any secret has been resolved, so nothing can cut
+/// one out later, and the line may be a url with a password in it:
+/// `url = "postgres://u:pw@h/db` without its closing quote printed `pw` on
+/// stderr, and under `-f json` on stdout. The line and column are what
+/// fixing the file needs. A url the message itself names is redacted too.
+pub(crate) fn parse_failure(
+    path: &Path,
+    text: &str,
+    span: Option<std::ops::Range<usize>>,
+    message: &str,
+) -> anyhow::Error {
+    let at = span
+        .and_then(|s| text.get(..s.start))
+        .map(|before| {
+            let line = before.matches('\n').count() + 1;
+            let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+            format!(" at line {line}, column {column}")
+        })
+        .unwrap_or_default();
+    let said: Vec<String> = message
+        .split(' ')
+        .map(|word| {
+            if !word.contains("://") {
+                return word.to_owned();
+            }
+            let quotes: &[char] = &['"', '\'', '`'];
+            let inner = word.trim_matches(quotes);
+            word.replace(inner, &crate::db::redact_url(inner))
+        })
+        .collect();
+    anyhow::anyhow!(
+        "parsing {}{at}: {}",
+        path.display(),
+        said.join(" ").trim_end()
+    )
+}
+
 /// `Config::path`, apart from the environment so every case can be tested.
 fn choose_path(
     xdg: Option<PathBuf>,
@@ -341,7 +381,7 @@ impl Config {
         refuse_if_others_can_write(path)?;
         warn_if_world_readable(path);
         let cfg: Self =
-            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+            toml::from_str(&text).map_err(|e| parse_failure(path, &text, e.span(), e.message()))?;
         // A connection is named `profile` or `profile/database` once
         // Postgres opens a second database, so a slash in a profile name
         // would make the two unreadable apart. Refusing it here is one
@@ -1645,5 +1685,54 @@ mod path_tests {
             at(Some("/x"), &[legacy]),
             PathBuf::from("/x/adit/config.toml")
         );
+    }
+}
+
+/// A config that will not parse says where, and never quotes a secret.
+#[cfg(test)]
+mod parse_failure_tests {
+    use super::*;
+
+    fn refused(tag: &str, text: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("adit-parse-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let got = Config::load(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        format!("{:#}", got.expect_err("it should not parse"))
+    }
+
+    /// The reproduction: a url missing its closing quote.
+    #[test]
+    fn a_broken_line_is_located_not_quoted() {
+        let why = refused(
+            "userinfo",
+            "[profiles.x]\nbackend = \"postgres\"\nurl = \"postgres://u:FakePw123@h/db\n",
+        );
+        assert!(!why.contains("FakePw123"), "{why}");
+        assert!(why.contains("line 3, column 35"), "{why}");
+        let why = refused(
+            "param",
+            "[profiles.x]\nurl = \"postgres://h/db?password=FakePw456\n",
+        );
+        assert!(!why.contains("FakePw456"), "{why}");
+    }
+
+    /// A value in the wrong place is quoted by the message itself; a url
+    /// among them is redacted.
+    #[test]
+    fn a_url_the_message_quotes_is_redacted() {
+        let why = refused(
+            "type",
+            "[profiles.x]\nbackend = \"postgres://u:FakePw789@h/db\"\nurl = \"u\"\n",
+        );
+        assert!(!why.contains("FakePw789"), "{why}");
+        assert!(why.contains("line 2"), "{why}");
     }
 }
