@@ -2,7 +2,8 @@
 # Installed by `mise run hooks`. Bypass with `git commit --no-verify`.
 #
 # adit has no remote yet, so CI never runs — this is the only gate.
-# Mirrors .github/workflows/ci.yml exactly.
+# The same gates as ci.yml's check job; the database checks are
+# `mise run smoke`, run by hand before a commit and by ci.yml's databases job.
 set -e
 echo "pre-commit: fmt, clippy, tests"
 cargo fmt --check

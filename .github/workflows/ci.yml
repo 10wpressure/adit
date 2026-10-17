@@ -44,7 +44,8 @@ jobs:
     # enforced, cancellation confirmed server-side, one structure view over
     # three catalogs, decimals surviving byte-identical — are not provable
     # without the servers. This job runs the same compose stack and the same
-    # checks a developer runs locally with `mise run smoke`.
+    # checks a developer runs locally with `mise run smoke`; a test in
+    # src/main.rs fails when the two lists differ.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -66,9 +67,9 @@ jobs:
         env:
           XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
         run: |
-          ./target/debug/adit -p ch-dev --dump
-          ./target/debug/adit -p pg-dev --dump
-          ./target/debug/adit -p my-dev --dump
+          ./target/debug/adit -p ch-dev --dump --expect-precision
+          ./target/debug/adit -p pg-dev --dump --expect-precision
+          ./target/debug/adit -p my-dev --dump --expect-precision
       - name: read-only is enforced, not requested
         env:
           XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
@@ -97,6 +98,18 @@ jobs:
         env:
           XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
         run: ./target/debug/adit --structure-check
+      - name: index parts, INCLUDE columns and partial indexes
+        env:
+          XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
+        run: ./target/debug/adit --index-check
+      - name: adit query cannot write, and reads every type exactly
+        env:
+          XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
+        run: ./target/debug/adit --query-check
+      - name: SQLite, which needs no server
+        env:
+          XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
+        run: ./target/debug/adit --sqlite-check
 
       - if: always()
         run: docker compose -f dev/compose.yaml logs --no-color --tail=50

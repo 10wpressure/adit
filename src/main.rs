@@ -25,6 +25,7 @@ adit — a terminal SQL client for MySQL, PostgreSQL, ClickHouse and SQLite
                           the catalog without a terminal (adit tables --help)
     adit --demo           a small sample database, no config, no server
     adit --dump           print the catalog and a sample query
+                          (--expect-precision: fail without the dev fixture)
     adit --key-probe      report what your terminal sends, for a bug report
 
 Options:
@@ -430,7 +431,19 @@ async fn dump(db: &Db) -> Result<()> {
     // Standing regression check: Decimal(38,18) must survive exactly. If
     // this ever prints a rounded value, something started routing decimals
     // through f64. See docs/ARCHITECTURE.md.
-    if tables.iter().any(|t| t.name == "types_precision") {
+    // smoke and CI pass `--expect-precision`, where a missing table is a
+    // failure: `pick` falling back to another database used to skip this
+    // in silence and exit 0. Elsewhere `--dump` is a look at any profile,
+    // which has no such table, so it only says the check did not run.
+    let has_precision = tables.iter().any(|t| t.name == "types_precision");
+    if !has_precision {
+        anyhow::ensure!(
+            !std::env::args().any(|a| a == "--expect-precision"),
+            "no types_precision under {target:?}, so the precision check cannot run"
+        );
+        println!("\nprecision check: not run (no types_precision under {target})");
+    }
+    if has_precision {
         const EXPECT: &str = "123456789.123456789012345678";
         let r = db
             .query(&format!("SELECT money FROM {target}.types_precision"))
@@ -458,6 +471,47 @@ async fn dump(db: &Db) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `mise run smoke` and CI's databases job run the same checks. They
+    /// drifted while a comment said they could not: CI never ran the
+    /// query, SQLite or index checks, so the proofs that `adit query`
+    /// cannot write and reads every type exactly ran on one laptop only.
+    #[test]
+    fn smoke_and_ci_run_the_same_checks() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |p: &str| std::fs::read_to_string(root.join(p)).expect(p);
+        let normal = |what: &str| what.trim().trim_end_matches(['"', ',']).trim().to_owned();
+
+        let mise = read("mise.toml");
+        let smoke = &mise[mise.find("[tasks.smoke]").expect("a smoke task")..];
+        let smoke = &smoke[..smoke[1..].find("\n[").map_or(smoke.len(), |i| i + 1)];
+        let mut local: Vec<String> = smoke
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim().trim_start_matches('"');
+                l.strip_prefix("cargo run --bin adit -- ")
+                    .map(|a| format!("adit {}", normal(a)))
+                    .or_else(|| l.starts_with("cargo run --bin seed").then(|| "seed".into()))
+            })
+            .collect();
+
+        let ci = read(".github/workflows/ci.yml");
+        let jobs = &ci[ci.find("  databases:").expect("a databases job")..];
+        let mut remote: Vec<String> = jobs
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim().trim_start_matches("run: ");
+                l.strip_prefix("./target/debug/adit ")
+                    .map(|a| format!("adit {}", normal(a)))
+                    .or_else(|| l.starts_with("cargo run --bin seed").then(|| "seed".into()))
+            })
+            .collect();
+
+        local.sort();
+        remote.sort();
+        assert!(local.len() > 5, "the smoke list was not read: {local:?}");
+        assert_eq!(local, remote, "mise run smoke and CI differ");
+    }
 
     fn argv(rest: &[&str]) -> Vec<String> {
         std::iter::once("adit".to_string())

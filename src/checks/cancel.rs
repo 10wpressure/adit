@@ -53,9 +53,11 @@ pub async fn cancel_check(db: &Db) -> Result<()> {
     let ok = before >= 1 && after == 0 && r.cancelled && r.cancel_error.is_none();
     println!("  esc-cancel: {}", if ok { "PASS" } else { "FAIL" });
 
+    // a phase that could not run proved nothing, so it fails: counted as a
+    // pass, it let a broken restricted user make the whole check green
     let denied_ok = denied_phase(db).await.unwrap_or_else(|e| {
-        println!("  denied-cancel: SKIP ({e:#})");
-        true
+        println!("  denied-cancel: FAIL (could not run: {e:#})");
+        false
     });
 
     let race_ok = race_phase(db).await?;
@@ -77,14 +79,11 @@ pub async fn cancel_check(db: &Db) -> Result<()> {
     )
     .await;
 
-    println!(
-        "\n  cancel-check: {}",
-        if ok && denied_ok && race_ok && exit_ok && timeout_ok && pg_ok && my_ok {
-            "PASS"
-        } else {
-            "FAIL"
-        }
-    );
+    let all = ok && denied_ok && race_ok && exit_ok && timeout_ok && pg_ok && my_ok;
+    println!("\n  cancel-check: {}", if all { "PASS" } else { "FAIL" });
+    // printing FAIL and exiting 0 is how a regression ships: smoke and CI
+    // read the exit code, not the words
+    anyhow::ensure!(all, "cancel-check failed");
     Ok(())
 }
 
