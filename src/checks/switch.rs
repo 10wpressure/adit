@@ -64,11 +64,17 @@ pub async fn switch_check() -> Result<()> {
     println!("switch check (dev fixtures only)\n");
     let mut reg = Registry::new(super::dev_config());
 
+    // an engine that will not open is a failure, not a skip: the check
+    // covers all three, and a stopped server used to leave it green
     let mut live = Vec::new();
+    let mut ok = true;
     for e in &ENGINES {
         match reg.acquire(e.name).await {
             Ok(_) => live.push(e),
-            Err(err) => println!("  {:<12} SKIP ({err:#})", e.name),
+            Err(err) => {
+                println!("  {:<12} FAIL ({err:#})", e.name);
+                ok = false;
+            }
         }
     }
     anyhow::ensure!(
@@ -76,7 +82,6 @@ pub async fn switch_check() -> Result<()> {
         "need at least two engines up; run `mise run up`"
     );
 
-    let mut ok = true;
     let mut top_level = Vec::new();
     for e in &live {
         let (good, dbs) = each_profile_answers_as_its_own_engine(&mut reg, e).await;
@@ -138,14 +143,15 @@ async fn each_profile_answers_as_its_own_engine(
 async fn a_second_database_is_as_restricted_as_the_first() -> bool {
     let mut cfg = super::dev_config();
     let Some(p) = cfg.profiles.get_mut("pg-dev") else {
-        return true;
+        println!("  second-db     FAIL (no pg-dev profile in the dev config)");
+        return false;
     };
     p.read_only = Some(true);
     let mut reg = Registry::new(cfg);
 
     let Ok(primary) = reg.acquire("pg-dev").await else {
-        println!("  second-db     SKIP (pg-dev did not open)");
-        return true;
+        println!("  second-db     FAIL (pg-dev did not open)");
+        return false;
     };
     let key = adit::conn::conn_key("pg-dev", Some("postgres"));
     let second = match reg.acquire(&key).await {

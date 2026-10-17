@@ -302,9 +302,13 @@ async fn sql_cancel_phase(name: &str, url: &str, slow: &str, count: &str) -> boo
         Db::mysql(url, Creds::default(), Access::ReadWrite).await
     } {
         Ok(d) => d,
+        // a server that would not open proved nothing about cancelling
         Err(e) => {
-            println!("  {name:<12} SKIP ({e})");
-            return true;
+            println!(
+                "  {name:<12} FAIL (could not connect: {})",
+                adit::ui::whole(&e)
+            );
+            return false;
         }
     };
 

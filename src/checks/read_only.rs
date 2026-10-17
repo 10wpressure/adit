@@ -122,8 +122,11 @@ pub async fn read_only_check() -> Result<()> {
         // open is exactly what an unverifiable read-only profile does.
         let rw = match open(e.name, false).await {
             Ok(rw) => rw,
+            // an engine that was not checked proved nothing: counted as a
+            // pass, a stopped server made the whole check green
             Err(err) => {
-                println!("  {:<12} SKIP (no connection: {err:#})", e.name);
+                println!("  {:<12} FAIL (no connection: {err:#})", e.name);
+                ok = false;
                 continue;
             }
         };
