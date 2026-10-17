@@ -48,12 +48,16 @@ Read-only unless --allow-writes is given, whatever the profile says.
 resolving the password once: JSON only, one entry per statement, and a
 failure does not stop the rest. Without it, more than one is refused.
 
-Exit codes: 0 ok · 1 the query failed · 2 could not connect · 3 usage
+Exit codes: 0 ok · 1 the query failed · 2 could not connect, or the config
+would not load · 3 usage
 
-A failure prints the server's code and message on stderr, and with -f json
-also {\"error\": {\"code\", \"message\", \"detail\", \"hint\"}} on stdout.
-The code adit:gpg-blocked (exit 2) means GPG could not reach ~/.gnupg or
-its agent, as in a sandbox: the key is fine, rerun outside it.";
+A failure prints its code and message on stderr, and with -f json also
+{\"error\": {\"code\", \"message\", \"detail\", \"hint\"}} on stdout: the
+server's SQLSTATE or number, or one of adit's own — adit:usage (exit 3),
+adit:config (exit 2), adit:not-found (exit 1, describe of a missing table),
+adit:gpg-blocked (exit 2: GPG could not reach ~/.gnupg or its agent, as in
+a sandbox; the key is fine, rerun outside it). Only a command line adit
+cannot parse is stderr alone: until it is read there is no -f to honour.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -255,6 +259,7 @@ async fn run_batch(db: &adit::db::Db, statements: &[String]) -> Outcome {
     }
     let failed = notes.len();
     Outcome {
+        failure: None,
         code: if failed == 0 { OK } else { QUERY_FAILED },
         data: serde_json::to_string_pretty(&serde_json::json!({
             "statements": entries,
@@ -295,15 +300,48 @@ pub struct Outcome {
     pub data: String,
     /// diagnostics, caveats and failures — stderr
     pub notes: Vec<String>,
+    /// adit's own code for a failure no server reported — `adit:usage`,
+    /// `adit:config`, `adit:not-found` — written as the JSON error object
+    /// by `finish`, so stdout says what went wrong under `-f json` too
+    pub failure: Option<&'static str>,
 }
 
+/// Usage and scope: a flag, a `-p` outside `-g`, two statements without
+/// `--batch`. Exit 3.
+pub const USAGE_FAILURE: &str = "adit:usage";
+/// A config that would not load, or that adit refuses. Exit 2.
+pub const CONFIG_FAILURE: &str = "adit:config";
+/// `describe` of a table that is not there. Exit 1.
+pub const NOT_FOUND: &str = "adit:not-found";
+
 impl Outcome {
-    pub(crate) fn failed(code: i32, note: String) -> Self {
+    pub(crate) fn failed(code: i32, failure: &'static str, note: String) -> Self {
         Self {
             code,
             data: String::new(),
             notes: vec![note],
+            failure: Some(failure),
         }
+    }
+
+    /// With `-f json`, a failure of adit's own is data as well as a note:
+    /// the same error object a server's failure writes, so a caller that
+    /// parses stdout is never handed nothing. It used to be stderr only,
+    /// and an unknown group, a refused config or `--batch -f csv` left
+    /// stdout empty.
+    pub(crate) fn finish(mut self, format: Format) -> Self {
+        if format == Format::Json
+            && self.data.is_empty()
+            && let Some(code) = self.failure
+        {
+            let err = adit::db::ServerError {
+                code: Some(code.to_owned()),
+                message: self.notes.last().cloned().unwrap_or_default(),
+                ..Default::default()
+            };
+            self.data = err.to_json().to_string();
+        }
+        self
     }
 
     /// A failure that came from the database or the connection to it.
@@ -319,6 +357,7 @@ impl Outcome {
                 Format::Csv => String::new(),
             },
             notes: vec![err.to_string()],
+            failure: None,
         }
     }
 }
@@ -330,14 +369,12 @@ pub async fn run(args: Args) -> i32 {
     // No dev fallback here, unlike the TUI: an agent pointed at a machine
     // with no config must not quietly end up connected to whatever happens
     // to be on loopback.
-    let cfg = match Config::load(&path) {
-        Ok(c) => c,
+    let out = match Config::load(&path) {
+        Ok(cfg) => execute(cfg, args).await,
         Err(e) => {
-            eprintln!("adit: {}", adit::ui::whole(&e));
-            return CANNOT_CONNECT;
+            Outcome::failed(CANNOT_CONNECT, CONFIG_FAILURE, adit::ui::whole(&e)).finish(args.format)
         }
     };
-    let out = execute(cfg, args).await;
     for n in &out.notes {
         eprintln!("adit: {n}");
     }
@@ -354,28 +391,58 @@ pub async fn run(args: Args) -> i32 {
 /// stack without reading anybody's config — a check that reaches a real
 /// database is a check nobody can run safely.
 pub async fn execute(cfg: Config, args: Args) -> Outcome {
+    let format = args.format;
+    outcome(cfg, args).await.finish(format)
+}
+
+/// Why `--allow-writes` left `name` read-only, if it did.
+///
+/// Said, not just enforced: a caller who asked to write and was quietly
+/// read-only would read the server's refusal as a fault. A read-only group
+/// cannot be widened; nor can a profile, or the config's default, that
+/// keeps it read-only — `--allow-writes` only lifts the CLI's own floor.
+fn still_read_only(reg: &Registry, name: &str, profile_says: Option<bool>) -> Option<String> {
+    if let Some(g) = reg.read_only_group(name) {
+        return Some(format!(
+            "{name} is in read-only group {g}; --allow-writes cannot widen it"
+        ));
+    }
+    if !reg.access_for(name).is_read_only() {
+        return None;
+    }
+    let why = if profile_says == Some(true) {
+        "its profile sets read_only = true"
+    } else {
+        "default_access is read-only and its profile does not set read_only = false"
+    };
+    Some(format!(
+        "{name} stays read-only: {why}; --allow-writes does not widen it"
+    ))
+}
+
+async fn outcome(cfg: Config, args: Args) -> Outcome {
     let sql = match args.sql.read() {
         Ok(s) => s,
-        Err(e) => return Outcome::failed(USAGE, e),
+        Err(e) => return Outcome::failed(USAGE, USAGE_FAILURE, e),
     };
     if sql.trim().is_empty() {
-        return Outcome::failed(USAGE, "the statement is empty".into());
+        return Outcome::failed(USAGE, USAGE_FAILURE, "the statement is empty".into());
     }
 
     let (cfg, scope_note) = match cfg.scoped(&args.groups, args.profile.as_deref()) {
         Ok(x) => x,
-        Err(e) => return Outcome::failed(USAGE, adit::ui::whole(&e)),
+        Err(e) => return Outcome::failed(USAGE, USAGE_FAILURE, adit::ui::whole(&e)),
     };
     // a limited run names what it opens: with its default outside the
     // scope, it does not fall back to whatever single profile is left
     if args.profile.is_none()
         && let Some(n) = scope_note
     {
-        return Outcome::failed(USAGE, format!("{n}; give -p"));
+        return Outcome::failed(USAGE, USAGE_FAILURE, format!("{n}; give -p"));
     }
     let name = match cfg.select(args.profile.as_deref()) {
         Ok((n, _)) => n.to_string(),
-        Err(e) => return Outcome::failed(USAGE, adit::ui::whole(&e)),
+        Err(e) => return Outcome::failed(USAGE, USAGE_FAILURE, adit::ui::whole(&e)),
     };
     let backend = cfg
         .profiles
@@ -385,6 +452,7 @@ pub async fn execute(cfg: Config, args: Args) -> Outcome {
     if !args.batch && statements.len() > 1 {
         return Outcome::failed(
             USAGE,
+            USAGE_FAILURE,
             format!(
                 "{} statements — add --batch to run them on one connection, or give one",
                 statements.len()
@@ -394,24 +462,20 @@ pub async fn execute(cfg: Config, args: Args) -> Outcome {
     if args.batch && args.format == Format::Csv {
         return Outcome::failed(
             USAGE,
+            USAGE_FAILURE,
             "--batch is JSON only: CSV has no room for several results".into(),
         );
     }
 
     let warnings = cfg.warnings();
+    let profile_says = cfg.profiles.get(&name).and_then(|p| p.read_only);
     let mut reg = Registry::new(cfg);
     if !args.allow_writes {
         reg = reg.read_only();
     }
-    // said, not just enforced: a caller who asked to write and was quietly
-    // read-only would read the server's refusal as a fault
     let mut notes = warnings;
-    if args.allow_writes
-        && let Some(g) = reg.read_only_group(&name)
-    {
-        notes.push(format!(
-            "{name} is in read-only group {g}; --allow-writes cannot widen it"
-        ));
+    if args.allow_writes {
+        notes.extend(still_read_only(&reg, &name, profile_says));
     }
     let out = match reg.acquire(&name).await {
         Err(e) => Outcome::server(CANNOT_CONNECT, &e, args.format),
@@ -425,6 +489,7 @@ pub async fn execute(cfg: Config, args: Args) -> Outcome {
             db.close().await;
             match out {
                 Ok(r) => Outcome {
+                    failure: None,
                     code: OK,
                     data: render(&r, args.format),
                     // CSV has nowhere to put a caveat, so it is reported
@@ -762,5 +827,101 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(&render(&r, Format::Json)).expect("valid json");
         assert_eq!(v["cancel_error"], serde_json::json!("no privilege to KILL"));
+    }
+
+    /// A config with one SQLite profile, `lite`, on a file of its own.
+    fn lite(tag: &str, read_only: Option<bool>) -> (Config, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("adit-q-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("l.db");
+        std::fs::File::create(&path).expect("create");
+        let mut cfg = Config::default();
+        cfg.profiles.insert(
+            "lite".into(),
+            adit::config::Profile {
+                backend: adit::config::Backend::Sqlite,
+                url: path.to_string_lossy().into_owned(),
+                read_only,
+                ..adit::config::Profile::default()
+            },
+        );
+        (cfg, dir)
+    }
+
+    fn error_code(out: &Outcome) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(&out.data).ok()?;
+        v["error"]["code"].as_str().map(str::to_owned)
+    }
+
+    /// Under `-f json` a failure of adit's own is an error object on
+    /// stdout, as a server's is. It was stderr only, and stdout was empty.
+    #[tokio::test]
+    async fn a_usage_failure_is_an_error_object_under_json() {
+        let (cfg, dir) = lite("usage", None);
+        let unknown_group =
+            execute(cfg.clone(), ok(&["-g", "nope", "-p", "lite", "SELECT 1"])).await;
+        let two = execute(cfg.clone(), ok(&["-p", "lite", "SELECT 1; SELECT 2"])).await;
+        let csv = execute(
+            cfg,
+            ok(&["-g", "nope", "-p", "lite", "-f", "csv", "SELECT 1"]),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        for (what, out) in [("unknown group", &unknown_group), ("two statements", &two)] {
+            assert_eq!(out.code, USAGE, "{what}");
+            assert_eq!(
+                error_code(out).as_deref(),
+                Some(USAGE_FAILURE),
+                "{what}: {}",
+                out.data
+            );
+        }
+        assert!(
+            csv.data.is_empty(),
+            "CSV has no room for an error object: {}",
+            csv.data
+        );
+        assert_eq!(csv.code, USAGE);
+    }
+
+    /// A config adit refuses, under `-f json`, says so on stdout with its
+    /// own code and exit 2.
+    #[test]
+    fn a_config_failure_is_an_error_object_under_json() {
+        let out = Outcome::failed(CANNOT_CONNECT, CONFIG_FAILURE, "refusing x".into())
+            .finish(Format::Json);
+        assert_eq!(out.code, CANNOT_CONNECT);
+        assert_eq!(error_code(&out).as_deref(), Some(CONFIG_FAILURE));
+    }
+
+    /// `--allow-writes` on a profile that stays read-only says why.
+    #[tokio::test]
+    async fn allow_writes_says_what_kept_it_read_only() {
+        for (tag, read_only, why) in [
+            ("default", None, "default_access is read-only"),
+            ("profile", Some(true), "its profile sets read_only = true"),
+        ] {
+            let (cfg, dir) = lite(tag, read_only);
+            let out = execute(cfg, ok(&["-p", "lite", "--allow-writes", "SELECT 1"])).await;
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(out.code, OK, "{tag}: {:?}", out.notes);
+            assert!(
+                out.notes
+                    .iter()
+                    .any(|n| n.contains("stays read-only") && n.contains(why)),
+                "{tag}: {:?}",
+                out.notes
+            );
+        }
+        // and nothing when it does widen
+        let (mut cfg, dir) = lite("widens", Some(false));
+        cfg.default_access = adit::config::DefaultAccess::ReadWrite;
+        let out = execute(cfg, ok(&["-p", "lite", "--allow-writes", "SELECT 1"])).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !out.notes.iter().any(|n| n.contains("read-only")),
+            "{:?}",
+            out.notes
+        );
     }
 }

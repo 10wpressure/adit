@@ -250,6 +250,27 @@ pub struct Config {
 /// than having only one of them.
 pub const EXAMPLE: &str = include_str!("../docs/config.example.toml");
 
+/// `Config::path`, apart from the environment so every case can be tested.
+fn choose_path(
+    xdg: Option<PathBuf>,
+    home: Option<PathBuf>,
+    platform: Option<PathBuf>,
+    exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    let file = |dir: PathBuf| dir.join("adit/config.toml");
+    if let Some(x) = xdg {
+        return file(x);
+    }
+    let dotconfig = home.map(|h| file(h.join(".config")));
+    let legacy = platform.map(file);
+    match (dotconfig, legacy) {
+        (Some(d), Some(l)) if !exists(&d) && exists(&l) => l,
+        (Some(d), _) => d,
+        (None, Some(l)) => l,
+        (None, None) => PathBuf::from("adit/config.toml"),
+    }
+}
+
 /// Create `dir` and any missing parents as `0700`, leaving existing ones
 /// as they are.
 ///
@@ -298,22 +319,20 @@ pub fn write_example(path: &Path) -> Result<()> {
 }
 
 impl Config {
-    /// `$XDG_CONFIG_HOME/adit` or `~/.config/adit` when present, else the
-    /// platform default. Terminal tools live in `~/.config` even on macOS,
-    /// where `dirs` would otherwise pick Application Support.
+    /// `$XDG_CONFIG_HOME/adit/config.toml`, else `~/.config/adit/config.toml`
+    /// — terminal tools live in `~/.config` even on macOS. The platform's
+    /// own directory (Application Support on macOS) is used only where a
+    /// config already is and `~/.config` has none, so one written there by
+    /// an older adit keeps working. It used to be the default whenever
+    /// `~/.config` had none, so on a fresh Mac `␣p` wrote the config where
+    /// no document said it would be.
     pub fn path() -> PathBuf {
-        if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
-            return PathBuf::from(x).join("adit/config.toml");
-        }
-        if let Some(home) = dirs::home_dir() {
-            let xdg = home.join(".config/adit/config.toml");
-            if xdg.exists() {
-                return xdg;
-            }
-        }
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("adit/config.toml")
+        choose_path(
+            std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+            dirs::home_dir(),
+            dirs::config_dir(),
+            Path::exists,
+        )
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -1581,5 +1600,50 @@ mod permission_tests {
         let got = Config::load(&link);
         gone(&dir);
         assert!(got.is_err(), "a symlink hid a writable config");
+    }
+}
+
+/// Where the config is looked for, and written when there is none.
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    fn at(xdg: Option<&str>, existing: &[&str]) -> PathBuf {
+        let existing: Vec<PathBuf> = existing.iter().map(PathBuf::from).collect();
+        choose_path(
+            xdg.map(PathBuf::from),
+            Some(PathBuf::from("/home/me")),
+            Some(PathBuf::from("/home/me/Library/Application Support")),
+            |p| existing.iter().any(|e| e == p),
+        )
+    }
+
+    #[test]
+    fn a_fresh_machine_gets_dot_config_not_application_support() {
+        assert_eq!(
+            at(None, &[]),
+            PathBuf::from("/home/me/.config/adit/config.toml")
+        );
+    }
+
+    #[test]
+    fn an_existing_application_support_config_keeps_working() {
+        let legacy = "/home/me/Library/Application Support/adit/config.toml";
+        assert_eq!(at(None, &[legacy]), PathBuf::from(legacy));
+        // and ~/.config wins once it has one
+        let both = [legacy, "/home/me/.config/adit/config.toml"];
+        assert_eq!(
+            at(None, &both),
+            PathBuf::from("/home/me/.config/adit/config.toml")
+        );
+    }
+
+    #[test]
+    fn xdg_config_home_wins_whatever_exists() {
+        let legacy = "/home/me/Library/Application Support/adit/config.toml";
+        assert_eq!(
+            at(Some("/x"), &[legacy]),
+            PathBuf::from("/x/adit/config.toml")
+        );
     }
 }

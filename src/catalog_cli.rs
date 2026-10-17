@@ -12,7 +12,10 @@
 //! way. The same `-g`/`-p` rules, formats and exit codes as `adit query`,
 //! and always read-only: nothing here writes, so nothing here asks to.
 
-use crate::query::{self, CANNOT_CONNECT, Format, OK, Outcome, QUERY_FAILED, USAGE};
+use crate::query::{
+    self, CANNOT_CONNECT, CONFIG_FAILURE, Format, NOT_FOUND, OK, Outcome, QUERY_FAILED, USAGE,
+    USAGE_FAILURE,
+};
 use adit::config::Config;
 use adit::conn::{Registry, conn_key};
 use adit::db::{Access, Db, Kind, QueryResult, Relation};
@@ -110,14 +113,12 @@ fn parse_rest(command: &str, rest: &[String]) -> Result<Args, String> {
 
 /// Against the user's config, printing as `adit query` does.
 pub async fn run(args: Args) -> i32 {
-    let cfg = match Config::load(&Config::path()) {
-        Ok(c) => c,
+    let out = match Config::load(&Config::path()) {
+        Ok(cfg) => execute(cfg, args).await,
         Err(e) => {
-            eprintln!("adit: {}", adit::ui::whole(&e));
-            return CANNOT_CONNECT;
+            Outcome::failed(CANNOT_CONNECT, CONFIG_FAILURE, adit::ui::whole(&e)).finish(args.format)
         }
     };
-    let out = execute(cfg, args).await;
     for n in &out.notes {
         eprintln!("adit: {n}");
     }
@@ -129,16 +130,21 @@ pub async fn run(args: Args) -> i32 {
 
 /// The same, against a config the caller supplies — for the checks.
 pub async fn execute(cfg: Config, args: Args) -> Outcome {
+    let format = args.format;
+    outcome(cfg, args).await.finish(format)
+}
+
+async fn outcome(cfg: Config, args: Args) -> Outcome {
     let (cfg, _) = match cfg.scoped(&args.groups, args.profile.as_deref()) {
         Ok(x) => x,
-        Err(e) => return Outcome::failed(USAGE, adit::ui::whole(&e)),
+        Err(e) => return Outcome::failed(USAGE, USAGE_FAILURE, adit::ui::whole(&e)),
     };
     if args.command == Command::Profiles {
         return profiles(&cfg, args.format);
     }
     let name = match cfg.select(args.profile.as_deref()) {
         Ok((n, _)) => n.to_owned(),
-        Err(e) => return Outcome::failed(USAGE, adit::ui::whole(&e)),
+        Err(e) => return Outcome::failed(USAGE, USAGE_FAILURE, adit::ui::whole(&e)),
     };
     let home_database = cfg
         .profiles
@@ -193,6 +199,7 @@ fn profiles(cfg: &Config, format: Format) -> Outcome {
         .collect();
     let keys = ["name", "group", "backend", "read_only", "production"];
     Outcome {
+        failure: None,
         code: OK,
         data: render_records("profiles", &keys, &rows, format, json!({})),
         notes: Vec::new(),
@@ -204,6 +211,7 @@ async fn tables(db: &Arc<Db>, args: &Args) -> Outcome {
     if args.schema.is_some() && !has_schemas {
         return Outcome::failed(
             USAGE,
+            USAGE_FAILURE,
             "this engine has no schemas; --database names where the tables are".into(),
         );
     }
@@ -266,6 +274,7 @@ async fn tables(db: &Arc<Db>, args: &Args) -> Outcome {
         );
     }
     Outcome {
+        failure: None,
         code: OK,
         data: render_records(
             "tables",
@@ -297,6 +306,7 @@ async fn describe(db: &Arc<Db>, args: &Args, table: &str, home_database: &str) -
             None => {
                 return Outcome::failed(
                     USAGE,
+                    USAGE_FAILURE,
                     "which database? give --database, or database.table".into(),
                 );
             }
@@ -307,7 +317,11 @@ async fn describe(db: &Arc<Db>, args: &Args, table: &str, home_database: &str) -
         Err(e) => return Outcome::server(QUERY_FAILED, &e, args.format),
     };
     if columns.rows.is_empty() {
-        return Outcome::failed(QUERY_FAILED, format!("no table {table} in {qualifier}"));
+        return Outcome::failed(
+            QUERY_FAILED,
+            NOT_FOUND,
+            format!("no table {table} in {qualifier}"),
+        );
     }
     let indexes = match db.indexes(&qualifier, &table).await {
         Ok(r) => r,
@@ -315,6 +329,7 @@ async fn describe(db: &Arc<Db>, args: &Args, table: &str, home_database: &str) -
     };
     match args.format {
         Format::Json => Outcome {
+            failure: None,
             code: OK,
             data: serde_json::to_string_pretty(&json!({
                 "table": table,
@@ -326,6 +341,7 @@ async fn describe(db: &Arc<Db>, args: &Args, table: &str, home_database: &str) -
             notes: Vec::new(),
         },
         Format::Csv => Outcome {
+            failure: None,
             code: OK,
             data: query::render(&columns, Format::Csv),
             notes: vec!["CSV holds the columns only; -f json has the indexes too".into()],

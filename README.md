@@ -49,7 +49,9 @@ Requires Rust 1.98 or newer. Once published, `cargo install adit`.
 
 ## Configure
 
-`~/.config/adit/config.toml`, or `$XDG_CONFIG_HOME/adit/config.toml`. Its
+`~/.config/adit/config.toml`, or `$XDG_CONFIG_HOME/adit/config.toml` —
+on macOS too; one an older adit wrote to `~/Library/Application Support/adit`
+is still read while `~/.config` has none. Its
 password and url commands run as you, so adit refuses a config that anyone
 else could have changed: one writable by group or others, owned by another
 user, or in a directory others can write to. `chmod 600` it; one others can
@@ -190,7 +192,9 @@ likely a program; `-f csv` for a spreadsheet. **Read-only unless
 `--allow-writes`**, whatever the profile says — and read-only here is not
 a flag the client respects, it is the server being asked to refuse writes
 and then asked whether it agreed. An agent may compose any statement it
-likes and the database will not change.
+likes and the database will not change. `--allow-writes` lifts only that
+floor: a profile that is read-only by its group, its own `read_only`, or
+`default_access` stays so, and stderr says which.
 
 Values are strings, in JSON as everywhere else: a `Decimal(38, 18)` or a
 `UInt64` does not survive a JSON number, and a model reasoning over a
@@ -212,13 +216,19 @@ that is always present — because an agent handed a capped result silently
 will reason over it confidently.
 
 stdout is data and nothing else. Exit codes are `0` ok, `1` the query
-failed, `2` could not connect, `3` usage — so a caller can tell a bad
-query from a bad tunnel without parsing a message. A failure says what
-the server said, code first — `[42501] permission denied for table t`,
-with Postgres's `detail:` and `hint:` lines when it sends them — and
-with `-f json` it is also data: one
+failed, `2` could not connect or the config would not load, `3` usage —
+so a caller can tell a bad query from a bad tunnel without parsing a
+message. A failure says what the server said, code first — `[42501]
+permission denied for table t`, with Postgres's `detail:` and `hint:`
+lines when it sends them — and with `-f json` it is also data: one
 `{"error": {"code", "message", "detail", "hint"}}` object on stdout, so a
-caller can branch on the SQLSTATE rather than on wording. One code is
+caller can branch on the SQLSTATE rather than on wording. adit's own
+failures write the same object with codes of adit's own: `adit:usage`
+(exit `3`: an unknown group, `-p` outside `-g`, two statements without
+`--batch`), `adit:config` (exit `2`: a config that would not load, or
+that adit refuses), `adit:not-found` (exit `1`: `describe` of a table that
+is not there). Only a command line adit cannot parse is stderr alone —
+until it is read there is no `-f` to honour. One more code is
 adit's own: `adit:gpg-blocked`, exit `2`, when the password command's GPG
 could not reach `~/.gnupg` or its agent — which is what an agent's
 sandbox does, though gpg words it as `No secret key`. The key is fine;
@@ -245,7 +255,7 @@ The catalog has three commands of its own, so nobody has to read the
 config or write `information_schema` queries, differently for each engine:
 
 ```
-adit profiles -g dev                       name, group, engine, read-only, production
+adit profiles -g dev                       name, group, backend, read_only, production
 adit tables -g dev -p pg-dev --schema public
 adit describe -g dev -p pg-dev orders      columns, then indexes
 ```
