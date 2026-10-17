@@ -272,22 +272,45 @@ pub(crate) fn parse_failure(
             format!(" at line {line}, column {column}")
         })
         .unwrap_or_default();
-    let said: Vec<String> = message
-        .split(' ')
+    let said = redact_quoted(message);
+    anyhow::anyhow!("parsing {}{at}: {}", path.display(), said.trim_end())
+}
+
+/// `message` with every quoted value that could be a url redacted whole.
+///
+/// A value is redacted as the span between its quotes, not word by word: a
+/// password may hold a space, and a Go DSN (`u:pw@tcp(h)/db`) has no `://`
+/// to find. Anything quoted with an `@` or a `://` in it goes through
+/// `redact_url`; an email address in an error is over-redacted, which is
+/// the right way round to be wrong. Unquoted, a word with `://` in it is
+/// redacted on its own.
+fn redact_quoted(message: &str) -> String {
+    let mut out = message.to_owned();
+    for quote in ['`', '"'] {
+        out = out
+            .split(quote)
+            .enumerate()
+            .map(|(i, piece)| {
+                let inside = i % 2 == 1;
+                if inside && (piece.contains('@') || piece.contains("://")) {
+                    crate::db::redact_url(piece)
+                } else {
+                    piece.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(&quote.to_string());
+    }
+    out.split(' ')
         .map(|word| {
-            if !word.contains("://") {
-                return word.to_owned();
+            if word.contains("://") && word.contains('@') {
+                crate::db::redact_url(word)
+            } else {
+                word.to_owned()
             }
-            let quotes: &[char] = &['"', '\'', '`'];
-            let inner = word.trim_matches(quotes);
-            word.replace(inner, &crate::db::redact_url(inner))
         })
-        .collect();
-    anyhow::anyhow!(
-        "parsing {}{at}: {}",
-        path.display(),
-        said.join(" ").trim_end()
-    )
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `Config::path`, apart from the environment so every case can be tested.
@@ -1734,5 +1757,16 @@ mod parse_failure_tests {
         );
         assert!(!why.contains("FakePw789"), "{why}");
         assert!(why.contains("line 2"), "{why}");
+        // a password with a space in it, and a Go DSN, which has no `://`
+        for (tag, value, secret) in [
+            ("space", "postgres://u:Fake Pw321@h/db", "Pw321"),
+            ("dsn", "u:FakePwDsn@tcp(h:3306)/db", "FakePwDsn"),
+        ] {
+            let why = refused(
+                tag,
+                &format!("[profiles.x]\nbackend = \"{value}\"\nurl = \"u\"\n"),
+            );
+            assert!(!why.contains(secret), "{tag}: {why}");
+        }
     }
 }
