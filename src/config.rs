@@ -760,26 +760,13 @@ impl std::error::Error for GpgBlocked {}
 #[cfg(unix)]
 fn refuse_if_others_can_write(path: &Path) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    const GROUP_OR_OTHER_WRITE: u32 = 0o022;
-    const STICKY: u32 = 0o1000;
     let me = rustix::process::getuid().as_raw();
     let real =
         std::fs::canonicalize(path).with_context(|| format!("reading {}", path.display()))?;
     let dir = real.parent().unwrap_or(Path::new("/"));
     for (what, at) in [("it", real.as_path()), ("the directory it is in", dir)] {
         let m = std::fs::metadata(at).with_context(|| format!("reading {}", at.display()))?;
-        let mode = m.permissions().mode();
-        let sticky_dir = m.is_dir() && mode & STICKY != 0;
-        let why = if m.uid() != me && m.uid() != 0 {
-            Some(format!("{what} belongs to another user (uid {})", m.uid()))
-        } else if mode & GROUP_OR_OTHER_WRITE != 0 && !sticky_dir {
-            Some(format!(
-                "{what} is writable by others (mode {:o})",
-                mode & 0o777
-            ))
-        } else {
-            None
-        };
+        let why = writable_by_others(what, m.uid(), m.permissions().mode(), m.is_dir(), me);
         if let Some(why) = why {
             bail!(
                 "refusing {}: {why} ({}). Its password and url commands run as you, \
@@ -791,6 +778,26 @@ fn refuse_if_others_can_write(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Why someone other than `me` could change this file or directory, if
+/// they could. Apart from the filesystem so every branch can be tested,
+/// including another user's file, which a test cannot make without root.
+#[cfg(unix)]
+fn writable_by_others(what: &str, uid: u32, mode: u32, is_dir: bool, me: u32) -> Option<String> {
+    const GROUP_OR_OTHER_WRITE: u32 = 0o022;
+    const STICKY: u32 = 0o1000;
+    let sticky_dir = is_dir && mode & STICKY != 0;
+    if uid != me && uid != 0 {
+        Some(format!("{what} belongs to another user (uid {uid})"))
+    } else if mode & GROUP_OR_OTHER_WRITE != 0 && !sticky_dir {
+        Some(format!(
+            "{what} is writable by others (mode {:o})",
+            mode & 0o777
+        ))
+    } else {
+        None
+    }
 }
 
 #[cfg(not(unix))]
@@ -1545,6 +1552,24 @@ mod permission_tests {
         std::fs::remove_dir_all(&root).ok();
         assert_eq!(dir_mode & 0o077, 0, "mode {dir_mode:o}");
         assert!(loaded.is_ok(), "{:#}", loaded.unwrap_err());
+    }
+
+    /// Every branch of the decision, owners included.
+    #[test]
+    fn who_may_have_written_it() {
+        const ME: u32 = 501;
+        let judge = |uid, mode, is_dir| writable_by_others("it", uid, mode, is_dir, ME);
+        assert!(judge(ME, 0o100_600, false).is_none(), "mine");
+        assert!(judge(0, 0o100_644, false).is_none(), "root's");
+        let other = judge(502, 0o100_600, false).expect("another user's");
+        assert!(other.contains("another user (uid 502)"), "{other}");
+        assert!(judge(ME, 0o100_620, false).is_some(), "group-writable");
+        assert!(judge(ME, 0o40_777, true).is_some(), "an open directory");
+        assert!(judge(0, 0o41_777, true).is_none(), "a sticky one, /tmp");
+        assert!(
+            judge(ME, 0o101_777, false).is_some(),
+            "sticky means nothing on a file"
+        );
     }
 
     /// A dotfiles symlink is judged by the file it points at.
