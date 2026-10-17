@@ -639,10 +639,27 @@ pub fn scrub(text: &str, secrets: &[String]) -> String {
 impl Db {
     pub async fn clickhouse(url: &str, creds: Creds<'_>, access: Access) -> Result<Self> {
         let db = ClickHouseDb::connect(url, creds, access)?;
+        // the client does no IO until a query, so without one here a wrong
+        // host, port or password opened fine and failed at the first query
+        // instead — and "test connection" passed it. The read-only check is
+        // a round trip already; a writable connection gets one of its own.
         if access.is_read_only() {
             db.verify_read_only().await?;
+        } else {
+            db.ping().await?;
         }
         Ok(Db::ClickHouse(Box::new(db)))
+    }
+
+    /// A read-write `ClickHouse` client that has asked the server nothing:
+    /// for tests of what adit does with a `Db`, never of the database. Test
+    /// builds only, so nothing real can open a connection unchecked.
+    #[cfg(test)]
+    pub(crate) fn clickhouse_offline() -> Self {
+        Db::ClickHouse(Box::new(
+            ClickHouseDb::connect("http://x", Creds::default(), Access::ReadWrite)
+                .expect("building a ClickHouse client is offline"),
+        ))
     }
 
     pub async fn postgres(url: &str, creds: Creds<'_>, access: Access) -> Result<Self> {
@@ -891,9 +908,7 @@ mod tests {
 
     #[tokio::test]
     async fn identifiers_are_quoted_per_engine() {
-        let ch = Db::clickhouse("http://x", Creds::default(), Access::ReadWrite)
-            .await
-            .expect("a read-write ClickHouse client does no IO to build");
+        let ch = Db::clickhouse_offline();
         assert_eq!(ch.quote(&["db", "tbl"]), "`db`.`tbl`");
         assert_eq!(ch.quote(&["we`ird"]), "`we``ird`");
     }
@@ -1000,9 +1015,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_postgres_reports_schemas() {
-        let ch = Db::clickhouse("http://x", Creds::default(), Access::ReadWrite)
-            .await
-            .expect("a read-write ClickHouse client does no IO to build");
+        let ch = Db::clickhouse_offline();
         assert!(!ch.capabilities().has_schemas);
     }
 }
@@ -1013,9 +1026,7 @@ mod backend_tests {
 
     #[tokio::test]
     async fn identifier_quoting_differs_by_engine() {
-        let ch = Db::clickhouse("http://x", Creds::default(), Access::ReadWrite)
-            .await
-            .expect("a read-write ClickHouse client does no IO to build");
+        let ch = Db::clickhouse_offline();
         assert_eq!(ch.quote(&["db", "t"]), "`db`.`t`");
         // postgres and mysql are covered once a connection can be built
         // without a server; quoting itself is pure and shares these rules

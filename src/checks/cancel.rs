@@ -366,9 +366,15 @@ async fn timeout_phase() -> bool {
 
     // 192.0.2.1 is TEST-NET-1: it black-holes rather than refusing, which is
     // what a dropped VPN route looks like. A 2s deadline here, with no outer
-    // guard, so only our own timeout can end this.
-    let Ok(db) = Db::clickhouse("http://192.0.2.1:8123", dev_creds(), Access::ReadWrite).await
-    else {
+    // guard, so only our own timeout can end this. The client is built
+    // without `Db::clickhouse`, which now asks the server something while
+    // opening and would wait out its own deadline before this one is tried.
+    let Ok(db) = adit::db::clickhouse::ClickHouseDb::connect(
+        "http://192.0.2.1:8123",
+        dev_creds(),
+        Access::ReadWrite,
+    ) else {
+        println!("  timeout:     FAIL (the client could not be built)");
         return false;
     };
     let deadline = Duration::from_secs(2);

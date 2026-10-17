@@ -482,8 +482,9 @@ async fn connect_failures() -> Result<String> {
 
     unanswering().await?;
     second_database().await?;
+    clickhouse_read_write().await?;
 
-    Ok("refused in under 2s and named · 28P01 / 28000 on a wrong password, kept when the message quotes it · an unanswering host times out connecting · a second database is named in its own error".into())
+    Ok("refused in under 2s and named · 28P01 / 28000 on a wrong password, kept when the message quotes it · an unanswering host times out connecting · a second database is named in its own error · read-write ClickHouse answers before it opens".into())
 }
 
 /// TEST-NET-1 black-holes rather than refusing, so only the deadline ends
@@ -566,6 +567,52 @@ async fn second_database() -> Result<()> {
             "{name}: the error names the profile's database: {why:?}"
         );
     }
+    Ok(())
+}
+
+/// A read-write `ClickHouse` connection does no IO of its own until a
+/// query: only a read-only one asks the server anything while opening. So a
+/// wrong password or a dead port opened fine, "test connection" passed it,
+/// and the failure came at the first query instead. Opening has to answer.
+async fn clickhouse_read_write() -> Result<()> {
+    use adit::db::access::Access;
+    use std::time::{Duration, Instant};
+
+    let open = |url: &'static str, password: &'static str| async move {
+        let creds = adit::db::Creds {
+            password,
+            ..super::dev_creds()
+        };
+        let t0 = Instant::now();
+        let got = adit::db::Db::clickhouse(url, creds, Access::ReadWrite).await;
+        (got, t0.elapsed())
+    };
+
+    let (got, _) = open("http://127.0.0.1:18123", "NotAditsPassword").await;
+    let e = got
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("ch read-write: a wrong password opened a connection"))?;
+    let code = adit::db::ServerError::from_error(&e).code;
+    ensure!(
+        code.as_deref() == Some("516"),
+        "ch read-write: a wrong password is code {code:?}, not 516: {e:#}"
+    );
+
+    let (got, took) = open("http://127.0.0.1:1", "adit").await;
+    let e = got.err().ok_or_else(|| {
+        anyhow::anyhow!("ch read-write: a port with nothing listening opened a connection")
+    })?;
+    ensure!(
+        took < Duration::from_secs(2),
+        "ch read-write: a refused port took {took:?} to fail"
+    );
+    ensure!(
+        format!("{e:#}").to_lowercase().contains("refused"),
+        "ch read-write: the refusal is not named: {e:#}"
+    );
+
+    let (got, _) = open("http://127.0.0.1:18123", "adit").await;
+    got.map_err(|e| anyhow::anyhow!("ch read-write: the right password did not open: {e:#}"))?;
     Ok(())
 }
 

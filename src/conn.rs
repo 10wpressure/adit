@@ -780,7 +780,7 @@ mod tests {
     #[tokio::test]
     async fn tightening_a_group_reopens_its_members() {
         let mut reg = grouped();
-        reg.insert("orders-dev", std::sync::Arc::new(fake_db().await));
+        reg.insert("orders-dev", std::sync::Arc::new(fake_db()));
         assert_eq!(reg.access_for("orders-dev"), Access::ReadWrite);
 
         let tighter: Config = toml::from_str(
@@ -849,10 +849,8 @@ mod tests {
 
     /// A read-write `ClickHouse` client does no IO to build, so none of
     /// the reload tests touch the network.
-    async fn fake_db() -> Db {
-        Db::clickhouse("http://x", crate::db::Creds::default(), Access::ReadWrite)
-            .await
-            .expect("building a ClickHouse client is offline")
+    fn fake_db() -> Db {
+        Db::clickhouse_offline()
     }
 
     /// Editing a host and reloading used to leave you talking to the old
@@ -865,7 +863,7 @@ mod tests {
         let mut reg = Registry::new(cfg.clone());
 
         // pretend both are open, and a secondary database of `a` too
-        let db = std::sync::Arc::new(fake_db().await);
+        let db = std::sync::Arc::new(fake_db());
         for name in ["a", "b", "a/other"] {
             reg.insert(name, db.clone());
         }
@@ -895,7 +893,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.profiles.insert("a".into(), profile("http://one", None));
         let mut reg = Registry::new(cfg.clone());
-        reg.insert("a", std::sync::Arc::new(fake_db().await));
+        reg.insert("a", std::sync::Arc::new(fake_db()));
 
         assert_eq!(reg.adopt(cfg).await, Vec::<String>::new());
         assert!(reg.is_open("a"));
@@ -908,7 +906,7 @@ mod tests {
         cfg.profiles
             .insert("gone".into(), profile("http://one", None));
         let mut reg = Registry::new(cfg);
-        reg.insert("gone", std::sync::Arc::new(fake_db().await));
+        reg.insert("gone", std::sync::Arc::new(fake_db()));
 
         assert_eq!(reg.adopt(Config::default()).await, ["gone"]);
         assert!(!reg.is_open("gone"));

@@ -22,7 +22,6 @@ mod tabs;
 
 use super::*;
 use crate::conn::ProfileRow;
-use crate::db::Creds;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use edtui::EditorMode;
 use ratatui::{Terminal, backend::TestBackend};
@@ -106,17 +105,10 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
 fn app(focus: Focus, mode: EditorMode) -> App {
     app_with(focus, mode, QueryResult::default())
 }
-/// A read-write `ClickHouse` client does no IO to build, so this never touches
-/// the network.
+/// A `ClickHouse` client that has asked the server nothing, so this never
+/// touches the network.
 fn test_db() -> Arc<Db> {
-    Arc::new(
-        futures::executor::block_on(Db::clickhouse(
-            "http://x",
-            Creds::default(),
-            Access::ReadWrite,
-        ))
-        .expect("building a ClickHouse client is offline"),
-    )
+    Arc::new(Db::clickhouse_offline())
 }
 /// `apply` with a channel nothing reads: these tests assert state, and a
 /// dropped receiver only makes the spawned sends no-ops.

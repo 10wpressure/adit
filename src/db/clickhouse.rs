@@ -84,6 +84,15 @@ impl ClickHouseDb {
         Ok(())
     }
 
+    /// One round trip, so a connection that will not answer fails while it
+    /// is being opened, where the error says so.
+    pub async fn ping(&self) -> Result<()> {
+        self.query("SELECT 1")
+            .await
+            .map(|_| ())
+            .context("connecting to ClickHouse")
+    }
+
     /// the crate reads `?` as a bind placeholder; we never bind, so escape it
     pub(crate) fn escape(sql: &str) -> String {
         sql.replace('?', "??")
