@@ -21,10 +21,12 @@ src/
   config.rs       profiles, groups, secret resolution, who may write it
   config_edit.rs  the profile form's writes, comments kept (toml_edit)
   conn.rs         the registry: open, reuse, close, access level
-  query.rs        adit query (in the binary)
-  catalog_cli.rs  adit profiles, tables, describe (in the binary)
+  seed.rs         generated rows, for bin/seed.rs
+  -- in the binary only (the `mod` lines in main.rs), not in lib.rs:
+  query.rs        adit query
+  catalog_cli.rs  adit profiles, tables, describe
   batch.rs        splitting a file into statements
-  demo.rs, seed.rs
+  demo.rs         the --demo database
   db/
     mod.rs        the Db enum, the shared cell model, redaction
     clickhouse.rs, postgres.rs, mysql.rs, sqlite.rs
@@ -38,7 +40,7 @@ src/
     tabs.rs, history.rs, complete.rs, paste.rs      the editor
     picker.rs, form.rs, leader.rs, theme.rs, ...
     tests/        the UI's tests, one file per behaviour
-  checks/         the --*-check subcommands, against dev/compose.yaml
+  checks/         the --*-check subcommands, against dev/compose.yaml (binary)
   bin/seed.rs     generated rows for the cross-engine check
 ```
 

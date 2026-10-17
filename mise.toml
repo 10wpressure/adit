@@ -1,8 +1,8 @@
 # Toolchain and task runner.  `mise tasks` to list, `mise run <task>`.
 #
-# Tests do NOT use these containers — integration tests own their own via
-# testcontainers, so `cargo test` works on a clean checkout. The compose
-# stack here is for interactive development.
+# `cargo test` needs no server and works on a clean checkout. The compose
+# stack here is for interactive development and for `mise run smoke`, whose
+# --*-check subcommands are the tests that need a real database.
 
 [tools]
 rust = "1.99"

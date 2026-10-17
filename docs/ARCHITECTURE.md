@@ -156,7 +156,8 @@ connection loss without promising that every network failure is cancellable.
 
 Test server process disappearance for confirmed cancellation, denied/timeout
 cancellation, reconnect races, unreachable hosts, slow consumers and oversized
-rows. Future PostgreSQL/MySQL cancellation mechanisms need their own validation.
+rows. PostgreSQL and MySQL cancel by connection (`pg_cancel_backend`, `KILL
+QUERY`), and `--cancel-check` validates both alongside ClickHouse.
 
 ## Keys
 
@@ -170,7 +171,8 @@ Pressing it shows the menu in the hint bar and waits — Zellij's model, a
 visible state rather than a race against a timeout. The table in
 `ui/leader.rs` is the one source for the bindings and the menu.
 
-Only two chords are left, because each is needed where the leader is not:
+Only two global chords are left, because each is needed where the leader
+is not:
 `^E` runs from any pane in any mode — leaving insert to run a query would
 break the core loop — and `^C` quits from anywhere, asking first when a
 buffer holds SQL that was typed and is saved nowhere; a second `^C`
@@ -283,8 +285,9 @@ ClickHouse. Keying by profile makes that unrepresentable rather than something
 to remember. The result grid is cleared on switch and, if it somehow outlives
 one, labelled with the profile that produced it.
 
-Access is resolved strictest-first: a read-only group, then an explicit
-`␣r` choice, then the
+Access is resolved in this order: `--read-only` (or `--demo`) for the
+whole run, which nothing loosens; a read-only group; then an explicit `␣r`
+choice; then the
 profile's own `read_only`, then `default_access`, which is **read-only**.
 The wrong default there is a write to the wrong database, and the right one
 costs a keystroke to undo.
@@ -304,9 +307,12 @@ connection live and says so — the badge never changes on a failed swap.
 Tightening is never interrupted; making a `production` profile writable asks
 first. `read_only` in config is that profile's default, not a lock.
 
-Switching cancels the in-flight query server-side first, through the same
-`cancel_in_flight` used on quit. The editor buffer survives a switch: the
-query you were writing is yours, not the connection's.
+Switching starts a server-side cancel of the in-flight query, through the
+same `cancel_in_flight` used on quit, without waiting for it to finish.
+Each connection keeps its own buffers and tabs: a switch parks the ones you
+were in with the connection you left, and a connection never visited before
+starts with the text that was on screen, since running the same query
+against another server is something people do on purpose.
 
 **Navigating is the interface.** Every configured connection is a row in
 the left pane: move the cursor to one, press `⏎`, it opens; move to
@@ -445,8 +451,8 @@ Config contains references, never credential values. Resolve only the selected
 profile on connect; startup must not invoke secret helpers. Select at most one
 source: a `_command` (`password_command = "gopass show -o db/analytics"`),
 a `_env` naming a variable, or a literal for the url and user — never for the
-password. Two sources for one field is a config error, and a failed source
-does not fall back to another.
+password. Two sources for one field is an error when that profile
+connects, and a failed source does not fall back to another.
 
 A command is a string run through `sh -c`, so it may use a pipe or `$HOME`;
 it is the user's own config, which is why who may write it is checked below.
@@ -480,8 +486,8 @@ horizontal navigation and contextual hints. Execute the complete buffer with
 an explicit shortcut; Enter retains editor behavior. Esc leaves editor mode;
 cancellation has a separate discoverable shortcut. No Neovim-parity promise.
 
-Use a small semantic palette and terminal ANSI defaults. Theme import formats
-and shipped themes are post-MVP. Restore terminal state after error, panic and
+Use a small semantic palette and terminal ANSI defaults. A few built-in
+themes ship; importing base16/base24 schemes is not supported. Restore terminal state after error, panic and
 quit; handle resize/narrow terminals. Copy is a deliberate user action, never
 implicit OSC52 output triggered by database values.
 
@@ -561,7 +567,8 @@ connection is read-only for the same reasons in both.
   The catalog commands are always read-only.
 - **stdout is data and nothing else**; notes, caveats and failures go to
   stderr. With `-f json`, every failure is also one
-  `{"error": {"code", "message", "detail", "hint"}}` object on stdout:
+  `{"error": {"code", "message", "detail", "hint"}}` object on stdout (under
+  `--batch`, each failed statement's entry is that object):
   the server's SQLSTATE or number, or one of adit's own codes —
   `adit:usage`, `adit:config`, `adit:not-found`, `adit:gpg-blocked`. Only a
   command line that cannot be parsed is stderr alone, since until it is
@@ -629,7 +636,9 @@ backstop:
    `KNOWN_SECRETS`, and `ServerError::from_error` — the funnel every later
    error passes through — cuts them out. In the UI, `ui::reason` (the
    server's words and code) and `ui::whole` (the chain) are the only ways
-   an error becomes text; a test reads the source and fails on any other.
+   an error becomes text. A test reads the source and fails on `{e:#}`,
+   `{e:?}`, `e.to_string()` or a raw `error::chain`; plain `{e}` is left to
+   review, since a file's or a terminal's own error is worded that way.
 
 Secrets shorter than four characters are left to the structural layer:
 replacing every `ab` in a message garbles it for a password nobody should
