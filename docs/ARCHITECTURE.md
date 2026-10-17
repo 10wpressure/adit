@@ -3,19 +3,20 @@
 Why adit is shaped the way it is, and what was measured rather than
 assumed. Every claim here about a database's behaviour was checked against
 a real server — the `--*-check` subcommands are those checks, and they run
-in `mise run smoke` and in CI.
+in `mise run smoke`. `.github/workflows/ci.yml` lists the same ones, and a
+test keeps the two lists equal, but it runs only once there is a remote:
+until then smoke and the pre-commit hook are the gates that actually run.
 
-## First implementation
+## Scope
 
-ClickHouse only, one active user query, a lazy catalog, modal editor and bounded
-result preview. Use ratatui, crossterm, edtui and Tokio as candidates; resolve
-and compile their exact versions/features together in the first experiment.
-MySQL/PostgreSQL and sqlx are later work. Do not add dependencies for them now.
-
-Use a concrete editor wrapper only where needed. Extract shared driver/editor
-traits when a second implementation creates a real need. A plugin registry,
-Adapter/Connection factory hierarchy and future capability matrix are not MVP
-requirements. Adding another engine may change config and registration code.
+adit began as ClickHouse only — one active query, a lazy catalog, a modal
+editor and a bounded result preview on ratatui, crossterm, edtui and Tokio —
+and kept that rule for abstraction: a shared shape is extracted when a second
+implementation needs it, not before. It now has four engines: ClickHouse over
+its official HTTP client, PostgreSQL and MySQL through sqlx, and SQLite
+through sqlx for local files. They meet in one `Db` enum rather than a trait
+object or a plugin registry, so adding an engine is an enum arm and the match
+arms the compiler then asks for.
 
 ## ClickHouse transport and dynamic results
 
@@ -90,8 +91,8 @@ the others print `true`/`false`; the declared type name is checked first to
 keep them consistent. Expect more of these as backends grow — the shared
 fixture exists to surface them.
 
-The two backends are shaped very differently, which is the reason for
-building both before abstracting. ClickHouse streams text over HTTP and is
+The backends are shaped very differently, which is the reason for
+building two before abstracting. ClickHouse streams text over HTTP and is
 parsed by hand; sqlx returns typed rows with runtime metadata and is
 converted cell by cell. A trait guessed from the first would have fitted the
 second badly.
@@ -160,20 +161,26 @@ rows. Future PostgreSQL/MySQL cancellation mechanisms need their own validation.
 ## Keys
 
 One grouping mechanism: **space is the leader**, normal-mode only as in vim.
-`<space>hjkl` moves between panes over the real layout, `<space>p` profiles,
-`<space>r` swaps access, `<space>b` goes back, `<space>c` cancels,
-`<space>q` quits. Pressing it shows the menu in the hint bar and waits —
-Zellij's model, a visible state rather than a race against a timeout.
+`␣hjkl` (or the arrows) moves between panes over the real layout and `␣⇥`
+cycles them; `␣p` opens the config, `␣r` swaps access, `␣c` cancels,
+`␣[`/`␣]` step through the query history, `␣f` finds a table on any open
+connection, `␣t`, `␣x` and `␣1`–`␣9` open, close and pick a query tab, `␣w`
+writes the query to a file, `␣y` copies the last message and `␣q` quits.
+Pressing it shows the menu in the hint bar and waits — Zellij's model, a
+visible state rather than a race against a timeout. The table in
+`ui/leader.rs` is the one source for the bindings and the menu.
 
-Always available, in any mode, because leaving insert to run a query would
-break the core loop: `^E` run, `^Y` copy the last message, `^C` quit.
+Only two chords are left, because each is needed where the leader is not:
+`^E` runs from any pane in any mode — leaving insert to run a query would
+break the core loop — and `^C` quits from anywhere, asking first when a
+buffer holds SQL that was typed and is saved nowhere; a second `^C`
+answers yes. In insert mode `^N`/`^P` drive completion.
 
-`^P`, `^R` and `^B` remain as aliases and are no longer the documented
-spelling. Two of them never worked where adit is usually run: **tmux takes
-`^B` as its prefix and Zellij takes `^P`, `^T`, `^N`, `^S`, `^O`, `^G` and
-`^B`** as mode keys, so neither reached us inside a multiplexer. Space is
-claimed by none of them, and Neovim's terminal forwards it — it reserves
-only `^\^N`.
+Chords were the first design and were removed, not kept as aliases: **tmux
+takes `^B` as its prefix and Zellij takes `^P`, `^T`, `^N`, `^S`, `^O`, `^G`
+and `^B`** as mode keys, so they never reached adit inside a multiplexer.
+Space is claimed by none of them, and Neovim's terminal forwards it — it
+reserves only `^\^N`.
 
 `^W` was the first proposal and would have been the worst choice available:
 it is Vim's `'termwinkey'`, the literal prefix in Terminal-Job mode.
@@ -187,7 +194,8 @@ hint bar.
 ## Copying
 
 `y` copies the cell, `Y` the row tab-separated, `y` in the catalog the
-qualified name, and `^Y` the last message — an error you cannot copy is an
+qualified name (or, on a row that would not open, the whole error), and
+`␣y` the last message — an error you cannot copy is an
 error you retype into a bug report by hand.
 
 What is copied is the **stored** value, never the escaped form that is
@@ -216,10 +224,9 @@ anywhere in widget code, because raw colours arrive one at a time and each
 is a corner no theme can reach.
 
 The default is terminal ANSI, so adit inherits whatever scheme the terminal
-is already right in, including light ones, with no configuration. Concrete
-themes are later work: mapping base16/base24 onto this struct buys
-Catppuccin, Tokyo Night and the rest wholesale, rather than hand-porting
-each. The editor's `keyword`, `string`, `number` and `comment` roles feed a small
+is already right in, including light ones, with no configuration. A few
+built-in themes can be named in `[theme]`, and each role can be overridden
+there; importing base16/base24 schemes wholesale is not done. The editor's `keyword`, `string`, `number` and `comment` roles feed a small
 SQL lexer in `ui::sql`, not syntect. edtui ships syntect and it was already
 in the binary, but its highlighter emits `Color::Rgb`, so a syntect theme
 paints fixed colours over whatever scheme the terminal is using — and the
@@ -276,19 +283,20 @@ ClickHouse. Keying by profile makes that unrepresentable rather than something
 to remember. The result grid is cleared on switch and, if it somehow outlives
 one, labelled with the profile that produced it.
 
-Access is resolved strictest-first: an explicit `^R` choice, then the
+Access is resolved strictest-first: a read-only group, then an explicit
+`␣r` choice, then the
 profile's own `read_only`, then `default_access`, which is **read-only**.
 The wrong default there is a write to the wrong database, and the right one
 costs a keystroke to undo.
 
-An explicit `^R` **holds for the rest of the session**. Choosing read-only
+An explicit `␣r` **holds for the rest of the session**. Choosing read-only
 and then opening another database used to hand back a writable connection,
 because each profile was resolved from config alone. The one thing a
 session choice may not do is silently open a profile marked `production`
-that asked to be read-only — that still takes a deliberate `^R` on the
+that asked to be read-only — that still takes a deliberate `␣r` on the
 connection itself, with its confirmation.
 
-`^R` reopens the active profile at the other access level. It is a swap, not
+`␣r` reopens the active profile at the other access level. It is a swap, not
 a flag: the old connection is closed and a new one opened through the same
 constructor, so a connection that says read-only is read-only because the
 server confirmed it. A swap that cannot establish the guard leaves the old
@@ -308,7 +316,9 @@ than a thing you ask for separately.
 
 That shape replaced a modal picker and a pair of chords, and removed them
 rather than keeping both: under a tree there is only a cursor, so `^P`,
-`^B` and a `switched to X` status had nothing left to mean. `Generation`
+`^B` and a `switched to X` status had nothing left to mean. The `␣f` picker
+that exists now is a different thing: it finds a table on any open
+connection and opens it through the tree's own path. `Generation`
 is per-profile for the same reason — several connections are live at once,
 so one global counter could not say which reply was stale.
 
@@ -433,14 +443,18 @@ than generalizing earlier certificate observations.
 
 Config contains references, never credential values. Resolve only the selected
 profile on connect; startup must not invoke secret helpers. Select at most one
-source: an argv command such as `["gopass", "show", "-o", "db/analytics"]`,
-an environment reference, or a prompt when no source is configured. A failed
-configured source must not silently fall back to another.
+source: a `_command` (`password_command = "gopass show -o db/analytics"`),
+a `_env` naming a variable, or a literal for the url and user — never for the
+password. Two sources for one field is a config error, and a failed source
+does not fall back to another.
 
-Execute argv directly without an implicit shell. Apply finite timeout and output
-limits, terminate/reap on cancellation, and keep helper IO off the UI loop.
-Remove one trailing line ending while preserving password whitespace. Helpers
-requiring a terminal must not capture raw-mode editor input.
+A command is a string run through `sh -c`, so it may use a pipe or `$HOME`;
+it is the user's own config, which is why who may write it is checked below.
+It runs with stdin closed, a finite timeout and off the UI loop. Trailing
+`\n`/`\r` are removed; other whitespace is kept, since it may be part of a
+password. A command that fails reports its stderr, which is how a sandboxed
+GPG is recognised (`adit:gpg-blocked`); its stdout, the secret, is never
+printed.
 
 Load command-bearing configuration only from an explicit user config location,
 not automatically from the current directory. On Unix reject a config owned
@@ -449,9 +463,14 @@ the directory it is in, unless that directory is sticky; a symlink is judged
 where it leads. Readable non-secret references alone are not grounds for
 rejection: a config others can read is warned about and loaded.
 
-Redact secrets through nested errors, Debug and failed connection messages;
-never print helper output or resolved DSNs. Test with synthetic canary secrets.
-Do not persist query/results or credentials by default. History is later work.
+Unknown keys are refused — a misspelled `read_only` used to be ignored and
+left a profile writable — naming the line and the key that was probably
+meant, never the value. A config that will not parse is reported by line and
+column, never by quoting the line, which can hold an inline password.
+
+Redaction is described under **Secrets in errors** below. Query buffers and
+history are kept in memory only: a query can hold an inlined credential, and
+writing SQL down is a decision with a security shape of its own.
 
 ## Interaction and styling
 
@@ -483,7 +502,7 @@ the application inside a single `draw()`. The event loop was healthy; it
 never got back to it. Symptom is indistinguishable from a deadlock: stale
 frame, dead input, no way to quit.
 
-Two rules follow, and both are covered by `ui::render_perf`:
+Two rules follow, and both are covered by `src/ui/tests/performance.rs`:
 
 1. **Column widths are computed once per result**, not per frame, from
    header and cell content, clamped to 4..40.
@@ -495,7 +514,7 @@ The regression test renders 10, 40 and 120 columns and fails above 150 ms.
 
 ## Local environment and tests
 
-Two separate things, deliberately not shared.
+The dev stack, and what runs against it.
 
 **`dev/compose.yaml` is for interactive development.** ClickHouse (HTTP
 18123, native 19000), MySQL 13306, PostgreSQL 15432, seeded from
@@ -505,12 +524,13 @@ collide with a real local install or a tunnelled production port. MySQL runs
 condition where TLS is mandatory but the server's auto-generated certificate
 is rejected by Rust and Go TLS stacks.
 
-**Integration tests own their containers.** Use `testcontainers` with
-`testcontainers-modules` (`clickhouse`, `mysql`, `postgres`). Tests must not
-reach for the compose stack: `cargo test` has to work on a clean checkout and
-in CI, and must not fail confusingly because someone ran `docker compose
-down`. The cost is slower tests; the benefit is tests that are true
-statements about the code rather than about the developer's machine.
+**The database checks use that stack; `cargo test` does not.** Unit tests
+need no server — the UI is tested through an offline ClickHouse client and
+SQLite files — so `cargo test` works on a clean checkout. Everything that
+needs a real server is a `--*-check` subcommand against `dev/compose.yaml`,
+run by `mise run smoke`. Each check exits non-zero on any failure, and a
+phase that could not run is a failure, not a skip. Moving them to cargo tests
+that start their own containers (`testcontainers`) is planned, not done.
 
 Fixtures exist to make specific failures reproducible, not for realism:
 
@@ -527,6 +547,115 @@ Fixtures exist to make specific failures reproducible, not for realism:
 Tasks run through `mise` (`mise tasks` to list), which also pins the
 toolchain. Throwaway spikes live in `.scripts/`, which is git-ignored;
 anything worth keeping from a spike becomes a document here, not code there.
+
+## The headless CLI
+
+`adit query`, `adit profiles`, `adit tables` and `adit describe` are the
+same engine without a terminal, for scripts and agents. They share the
+registry, the verifying constructors and the error type with the TUI, so a
+connection is read-only for the same reasons in both.
+
+- **Read-only unless `--allow-writes`**, whatever the profile says, and
+  `--allow-writes` lifts only that floor: a read-only group, the profile's
+  own `read_only` or `default_access` still win, and stderr says which.
+  The catalog commands are always read-only.
+- **stdout is data and nothing else**; notes, caveats and failures go to
+  stderr. With `-f json`, every failure is also one
+  `{"error": {"code", "message", "detail", "hint"}}` object on stdout:
+  the server's SQLSTATE or number, or one of adit's own codes —
+  `adit:usage`, `adit:config`, `adit:not-found`, `adit:gpg-blocked`. Only a
+  command line that cannot be parsed is stderr alone, since until it is
+  read there is no `-f` to honour.
+- **Exit codes** are `0` ok, `1` the query failed, `2` could not connect or
+  the config would not load, `3` usage — a bad query and a bad tunnel are
+  told apart without parsing a message.
+- **`--batch`** runs several statements on one connection, resolving the
+  password once; a failing statement does not stop the rest.
+- Values are strings, SQL NULL is JSON `null`, and a value adit cannot read
+  is `null` with a caveat naming its column — never a stand-in that reads
+  as data.
+
+## Groups
+
+`[groups.<name>]` puts profiles under a heading in the tree, and may make
+every member read-only or production. A group can only make its members
+stricter: `read_only = false` on a member of a read-only group is warned
+about and ignored, and neither `␣r` nor `--allow-writes` gets past it. `-g`
+limits a run to the named groups as a hard scope — profiles outside are not
+loaded at all, so a mistyped `-p` is refused rather than opening something
+else. `[tree] group_order` sets the order of the headings.
+
+## The catalog cache and what the tree remembers
+
+Listing a server's databases, schemas and tables is the slow part of
+opening one, so what was listed is written to `$XDG_CACHE_HOME/adit/catalog`
+(the platform cache directory otherwise), one file per profile, and drawn
+at once next time, tagged `cached`, while a fresh listing runs. It is a
+cache, not a record: a file that will not parse, from another version, or
+saved before the profile was pointed somewhere else is simply not used, and
+loading it can never open a connection. Only names are stored — never rows,
+never credentials.
+
+A database or schema that would not open says why on its row (`✗` and the
+server's message), `y` copies the whole error and `⏎` tries again. The
+cache keeps only adit's own label for it and the time — never the server's
+text, which names hosts and users — and a remembered failure is drawn with
+its age, because a VPN that was down two days ago is no reason to believe
+it is down now.
+
+Hidden rows (`-`, shown again with `H`) and favourites (`m`) are what the
+user chose, not what adit learned, so they live apart from the cache, in
+`$XDG_STATE_HOME/adit/tree.toml`.
+
+A Postgres database whose only schema is `public` draws its tables directly
+under the database. Only the drawing changes: the schema node stays in the
+catalog, so qualifiers, completion and every lookup are what they were, and
+a second schema brings the level back.
+
+## Secrets in errors
+
+A connection error comes from sqlx, a server or a TLS library, and none of
+them promises to leave a credential out. Three layers, from structural to
+backstop:
+
+1. **`redact_url`** hides the userinfo and secret query parameters of any url
+   adit itself prints, by structure — up to the last `@`, since a password
+   may hold `/`, `?` or `(`.
+2. **At open**, an error that still holds a resolved secret is flattened to
+   its text with the secret cut out (`db::error::Scrubbed`). The server's
+   error is taken first and cut the same way, so its SQLSTATE survives, and
+   the original is not kept as a `source()`, or `{:#}` would print it again.
+3. **Afterwards**, every secret this process has resolved is remembered in
+   `KNOWN_SECRETS`, and `ServerError::from_error` — the funnel every later
+   error passes through — cuts them out. In the UI, `ui::reason` (the
+   server's words and code) and `ui::whole` (the chain) are the only ways
+   an error becomes text; a test reads the source and fails on any other.
+
+Secrets shorter than four characters are left to the structural layer:
+replacing every `ab` in a message garbles it for a password nobody should
+have. A config that will not parse is the one place no secret is known yet,
+which is why its errors never quote the file.
+
+## Editing
+
+The query buffer is edtui in vim mode. Three rules adit adds around it:
+
+- **A paste is text, never keys.** Bracketed paste is turned on, so a paste
+  arrives as one event and goes in at the cursor without opening or
+  accepting a completion, and one `u` takes it back. Typed as keys, a pasted
+  newline accepted the completion menu the text before it had opened.
+- **A key the editor is waiting for is the editor's.** After `f` or `t` the
+  next key is the character to find, so `fq` finds a `q` rather than
+  quitting, and space and esc go to the editor too. edtui keeps that state
+  private; adit reads it from the handler's `Debug`, and tests fail if that
+  stops being possible. edtui has no `F` or `T`: the character after one is
+  dropped and the status line says so.
+- **Text adit wrote is adit's until it is edited.** Opening a table writes a
+  `SELECT` into the buffer, and opening another may replace it — but only
+  while the buffer still reads exactly what adit wrote (`App::ours` holds
+  that text, not a flag every edit path would have to clear). Once it
+  differs by any edit at all it is the user's, and opening a table never
+  destroys it.
 
 ## Sources
 

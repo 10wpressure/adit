@@ -12,24 +12,34 @@ Rust has no `controllers/ services/ factories/` convention. Modules map to
 **domain concepts**, and the depth stays shallow. Measured file counts:
 tokio 373, sqlx-core 103, clickhouse 54, crossterm 47, serde_json 37.
 
-Where adit is heading:
+Where adit is:
 
 ```
 src/
-  main.rs        entry, arg handling, headless checks
-  app.rs         application state and the event loop
-  config.rs      profiles, secret resolution
+  main.rs         entry, argument handling, the --*-check dispatch
+  lib.rs          what the binaries and the tests share
+  config.rs       profiles, groups, secret resolution, who may write it
+  config_edit.rs  the profile form's writes, comments kept (toml_edit)
+  conn.rs         the registry: open, reuse, close, access level
+  query.rs        adit query (in the binary)
+  catalog_cli.rs  adit profiles, tables, describe (in the binary)
+  batch.rs        splitting a file into statements
+  demo.rs, seed.rs
   db/
-    mod.rs       Backend enum, shared cell model
-    clickhouse.rs
-    postgres.rs
-    mysql.rs
+    mod.rs        the Db enum, the shared cell model, redaction
+    clickhouse.rs, postgres.rs, mysql.rs, sqlite.rs
+    error.rs      ServerError: a failure in the server's words
+    access.rs, dsn.rs, pg_text.rs
   ui/
-    mod.rs       layout and draw
-    catalog.rs   tree pane
-    editor.rs    query pane
-    results.rs   grid pane
-    theme.rs     semantic palette
+    mod.rs        application state and the event loop
+    keys.rs       input dispatch
+    draw.rs       layout and drawing
+    catalog.rs, workspace.rs, cache.rs, marks.rs   the tree
+    tabs.rs, history.rs, complete.rs, paste.rs      the editor
+    picker.rs, form.rs, leader.rs, theme.rs, ...
+    tests/        the UI's tests, one file per behaviour
+  checks/         the --*-check subcommands, against dev/compose.yaml
+  bin/seed.rs     generated rows for the cross-engine check
 ```
 
 Rules:
@@ -39,10 +49,12 @@ Rules:
 - `mod.rs` holds the shared type and re-exports; siblings hold one concept
   each.
 - Keep it flat. Three levels deep is already a lot.
-- Binaries and integration tests live in `src/bin/` and `tests/`; unit tests
-  live in a `#[cfg(test)] mod tests` **inside** the file they test. That last
-  one surprises people from other languages: tests sit next to the code and
-  can see private items.
+- Binaries live in `src/bin/`. Unit tests live in a `#[cfg(test)] mod tests`
+  **inside** the file they test, which surprises people from other
+  languages: tests sit next to the code and can see private items. The UI is
+  the exception — its tests share one fixture, so they live in
+  `src/ui/tests/`, a child module that can still see `ui`'s private items.
+  There is no `tests/` directory: what needs a server is a `--*-check`.
 
 ## 2. File length
 
@@ -62,8 +74,9 @@ So: **median around 120–250 lines, with long files tolerated when cohesive.**
 
 Split a file when it has more than one reason to change, not when it crosses
 a number. A 600-line module describing one coherent thing is better than four
-150-line modules that must be read together. Our `ui.rs` is past the point of
-earning a split — it now holds layout, input dispatch and three panes.
+150-line modules that must be read together. `ui/mod.rs` is past that
+point: application state, the event loop, the profile form's flow and every
+background task are four reasons to change in one file.
 
 ## 3. Traits, enums, derives
 
@@ -104,7 +117,7 @@ The distinction that matters is **library versus application**:
 - A **library** abstracts at its boundary because its consumers are unknown.
   sqlx must work with backends it has never seen, so `Database`, `Row` and
   `Executor` are traits.
-- An **application** knows its set. adit has three backends and no plugin
+- An **application** knows its set. adit has four backends and no plugin
   API, so an enum is the better fit — and can become a trait later if an
   out-of-tree backend ever appears.
 
@@ -166,9 +179,11 @@ higher.
 
 ## 5. Errors
 
-`anyhow` for the application, with `.context()` at every boundary — already
-the pattern in `db.rs`. A library would use `thiserror` and a typed error
-enum instead, because callers need to match on failures.
+`anyhow` for the application, with `.context()` at every boundary — the
+pattern throughout `db/`. A library would use `thiserror` and a typed error
+enum instead, because callers need to match on failures; adit has the few
+places where it does carry a type, `db::error::ServerError` (the SQLSTATE a
+script branches on) and `config::GpgBlocked`, and found by downcasting.
 
 `unwrap`, `expect` and `panic!` are **denied by lint**. A TUI must not die on
 an unexpected row; surface the error in the status bar instead.

@@ -65,6 +65,7 @@ impl Default for Palette {
 /// A hex literal as a terminal colour. `const`, so the built-ins below
 /// are compile-time tables rather than functions that run at startup.
 const fn rgb(v: u32) -> Color {
+    // the truncation is the point: each `as u8` keeps one byte of the hex
     #[allow(clippy::cast_possible_truncation)]
     Color::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }

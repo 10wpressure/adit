@@ -192,6 +192,8 @@ async fn detects_a_missing_guard() -> bool {
     ok
 }
 
+// one engine's claims in order, each read against the same connections;
+// split up, the parts would pass a dozen locals between them
 #[allow(clippy::too_many_lines)]
 async fn engine_phase(e: &Engine, rw: &Db) -> bool {
     let ro = match open(e.name, true).await {

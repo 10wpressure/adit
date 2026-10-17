@@ -238,6 +238,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 }
 
 fn draw_confirm(f: &mut Frame, question: &str, theme: Palette) {
+    // clamped to 24..=80 before the cast, so it always fits
     #[allow(clippy::cast_possible_truncation)]
     let area = centred(f.area(), (question.width() + 4).clamp(24, 80) as u16, 3);
     f.render_widget(Clear, area);

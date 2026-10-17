@@ -287,9 +287,8 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
     }
 
     // Completion owns these keys while SQL is being typed, and takes them
-    // before the legacy chords: `^P` is Profiles everywhere else, but in
-    // insert mode it is the vim spelling of "previous completion", and a
-    // profile picker is not what a half-typed column name wants.
+    // before the global chords: in insert mode `^N`/`^P` are the vim
+    // spelling of "next/previous completion". Elsewhere `^P` is unbound.
     if app.focus == Focus::Editor
         && app.editor.mode == EditorMode::Insert
         && complete_key(app, k, tx)
