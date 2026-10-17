@@ -353,7 +353,7 @@ fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
 fn write_atomically(path: &Path, text: &str) -> Result<()> {
     use std::io::Write;
     let parent = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    crate::config::create_private_dir(parent)?;
 
     let temp = parent.join(format!(
         ".{}.{}.tmp",
@@ -418,6 +418,27 @@ user = "me"
 
     fn written(path: &std::path::Path) -> String {
         std::fs::read_to_string(path).expect("the file should exist")
+    }
+
+    /// A first profile saved where no directory exists yet: the directory
+    /// adit makes is its owner's alone, so the config it wrote loads. Under
+    /// a `002` umask it came out `775` and was refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_made_for_a_new_config_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("adit-edit-fresh-{}", std::process::id()));
+        let path = root.join("a/b/config.toml");
+        let saved = upsert(&path, &draft("my-new"), None);
+        let modes: Vec<u32> = ["a", "a/b"]
+            .iter()
+            .map(|d| std::fs::metadata(root.join(d)).map_or(0, |m| m.permissions().mode() & 0o777))
+            .collect();
+        let loaded = crate::config::Config::load(&path);
+        std::fs::remove_dir_all(&root).ok();
+        saved.expect("saved");
+        assert!(modes.iter().all(|m| *m == 0o700), "modes {modes:?}");
+        assert!(loaded.is_ok(), "{:#}", loaded.unwrap_err());
     }
 
     fn draft(name: &str) -> Draft {

@@ -250,6 +250,25 @@ pub struct Config {
 /// than having only one of them.
 pub const EXAMPLE: &str = include_str!("../docs/config.example.toml");
 
+/// Create `dir` and any missing parents as `0700`, leaving existing ones
+/// as they are.
+///
+/// `create_dir_all` takes its mode from the umask, and under `002` — the
+/// default where every user has a group of their own — that is `775`,
+/// which `Config::load` refuses as writable by others. adit would then
+/// refuse the config it had just written for you.
+pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)
+        .with_context(|| format!("creating {}", dir.display()))
+}
+
 /// Write the reference config, refusing to touch one that already exists.
 ///
 /// `0600` from the start rather than written and then chmodded: between
@@ -261,8 +280,7 @@ pub fn write_example(path: &Path) -> Result<()> {
         bail!("{} already exists; not overwriting it", path.display());
     }
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        create_private_dir(parent)?;
     }
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -1512,6 +1530,21 @@ mod permission_tests {
         let got = Config::load(&path);
         gone(&dir);
         assert!(got.is_ok(), "{:#}", got.unwrap_err());
+    }
+
+    /// The reference config, written where no directory exists yet, loads:
+    /// the directory adit made for it is private.
+    #[test]
+    fn the_config_adit_writes_for_you_loads() {
+        let root = std::env::temp_dir().join(format!("adit-perm-fresh-{}", std::process::id()));
+        let path = root.join("adit/config.toml");
+        write_example(&path).expect("written");
+        let dir_mode =
+            std::fs::metadata(root.join("adit")).map_or(0, |m| m.permissions().mode() & 0o777);
+        let loaded = Config::load(&path);
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(dir_mode & 0o077, 0, "mode {dir_mode:o}");
+        assert!(loaded.is_ok(), "{:#}", loaded.unwrap_err());
     }
 
     /// A dotfiles symlink is judged by the file it points at.
