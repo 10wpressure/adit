@@ -58,6 +58,7 @@ pub enum Backend {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Profile {
     pub backend: Backend,
     /// Every field below comes in three spellings: the value, a `_command`
@@ -111,6 +112,7 @@ pub struct Profile {
 /// profile added in a hurry, copied from a dev one and dropped into the
 /// prod group, is protected by being there.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Group {
     #[serde(default)]
     pub read_only: Option<bool>,
@@ -126,6 +128,7 @@ pub struct Group {
 /// are separate characters, and a layout that only maps the lowercase ones
 /// leaves `G` and `Y` unreachable.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Layout {
     /// what your keyboard sends
     pub from: String,
@@ -134,6 +137,7 @@ pub struct Layout {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct History {
     /// How many queries to keep. In memory only — nothing is written
     /// to disk, because a query can hold an inlined credential and
@@ -159,6 +163,7 @@ fn default_focus_query() -> bool {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Tree {
     /// Close the previous database or schema when another is opened, so
     /// only one path is unfolded at a time.
@@ -200,6 +205,7 @@ impl Default for Tree {
 /// `[theme]`. Absent means the terminal's own colours, which is the
 /// default and not a placeholder — see `ui::theme`.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Theme {
     /// one of `ui::theme::BUILT_IN`
     #[serde(default)]
@@ -212,6 +218,7 @@ pub struct Theme {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Keys {
     /// Added to the built-in Cyrillic table rather than replacing it. An
     /// entry here wins for the characters it names, so a layout that
@@ -221,6 +228,7 @@ pub struct Keys {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub default_profile: Option<String>,
@@ -273,7 +281,56 @@ pub(crate) fn parse_failure(
         })
         .unwrap_or_default();
     let said = redact_quoted(message);
+    let said = match unknown_key_hint(message) {
+        Some(hint) => format!("{}; {hint}", said.trim_end()),
+        None => said,
+    };
     anyhow::anyhow!("parsing {}{at}: {}", path.display(), said.trim_end())
+}
+
+/// What to say about an unknown key, from serde's own message:
+/// ``unknown field `readonly`, expected one of `backend`, `url`, …``.
+///
+/// A key adit does not know used to be ignored, so `readonly = true` left a
+/// profile writable under `default_access = "read-write"` without a word.
+/// Refusing it is not enough on its own: the nearest real key is what the
+/// person meant. The key is named, never its value, which may be a secret.
+fn unknown_key_hint(message: &str) -> Option<String> {
+    let rest = message.strip_prefix("unknown field `")?;
+    let (key, rest) = rest.split_once('`')?;
+    if key == "password" {
+        return Some(
+            "a password is never written in the config: use password_command (a command \
+             that prints it) or password_env (a variable that holds it)"
+                .into(),
+        );
+    }
+    let fold = |k: &str| k.to_ascii_lowercase().replace(['-', '_'], "");
+    let known: Vec<&str> = rest.split('`').skip(1).step_by(2).collect();
+    let best = known
+        .iter()
+        .map(|k| (distance(&fold(key), &fold(k)), *k))
+        .min()
+        .filter(|(d, _)| *d <= 2)?;
+    Some(format!("did you mean `{}`?", best.1))
+}
+
+/// Edit distance, for keys a few characters long.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let here = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != *cb))
+                .min(row[j] + 1)
+                .min(here + 1);
+            prev = here;
+        }
+    }
+    row[b.len()]
 }
 
 /// `message` with every quoted value that could be a url redacted whole.
@@ -1745,6 +1802,64 @@ mod parse_failure_tests {
             "[profiles.x]\nurl = \"postgres://h/db?password=FakePw456\n",
         );
         assert!(!why.contains("FakePw456"), "{why}");
+    }
+
+    /// A key adit does not know is refused, with the one that was meant,
+    /// and never its value. `readonly = true` was ignored, which left a
+    /// profile writable under `default_access = "read-write"`.
+    #[test]
+    fn an_unknown_key_is_refused_with_the_one_that_was_meant() {
+        for (tag, line, meant) in [
+            ("ro", "readonly = true", "read_only"),
+            ("ro-dash", "read-only = true", "read_only"),
+            ("prod", "prodution = true", "production"),
+        ] {
+            let why = refused(
+                tag,
+                &format!(
+                    "default_access = \"read-write\"\n[profiles.x]\nbackend = \"postgres\"\nurl = \"u\"\n{line}\n"
+                ),
+            );
+            assert!(
+                why.contains(&format!("did you mean `{meant}`?")),
+                "{tag}: {why}"
+            );
+            assert!(why.contains("line 5"), "{tag}: {why}");
+        }
+        for (tag, text, meant) in [
+            ("tree", "[tree]\nfold_other = true\n", "fold_others"),
+            ("keys", "[keys]\nlayout = 1\n", "layouts"),
+            ("top", "default_acess = \"read-only\"\n", "default_access"),
+        ] {
+            let why = refused(tag, text);
+            assert!(
+                why.contains(&format!("did you mean `{meant}`?")),
+                "{tag}: {why}"
+            );
+        }
+    }
+
+    /// A password in the config is refused for what it is, and the
+    /// message does not repeat it.
+    #[test]
+    fn a_password_key_points_at_the_ways_to_give_one() {
+        let why = refused(
+            "password",
+            "[profiles.x]\nbackend = \"postgres\"\nurl = \"u\"\npassword = \"FakePwKey\"\n",
+        );
+        assert!(why.contains("password_command"), "{why}");
+        assert!(!why.contains("FakePwKey"), "{why}");
+    }
+
+    /// Nothing near enough, nothing suggested: a wrong guess is worse.
+    #[test]
+    fn a_key_like_no_other_gets_no_guess() {
+        let why = refused(
+            "far",
+            "[profiles.x]\nbackend = \"postgres\"\nurl = \"u\"\nzzzzzz = 1\n",
+        );
+        assert!(why.contains("unknown field `zzzzzz`"), "{why}");
+        assert!(!why.contains("did you mean"), "{why}");
     }
 
     /// A value in the wrong place is quoted by the message itself; a url

@@ -55,7 +55,10 @@ is still read while `~/.config` has none. Its
 password and url commands run as you, so adit refuses a config that anyone
 else could have changed: one writable by group or others, owned by another
 user, or in a directory others can write to. `chmod 600` it; one others can
-merely read is loaded with a warning. It looks like this:
+merely read is loaded with a warning. A key adit does not know is refused
+too, naming it and the key it probably meant (`readonly` → `read_only`):
+ignored, a typo in an access setting would have left a profile writable.
+It looks like this:
 
 ```toml
 default_profile = "analytics"
