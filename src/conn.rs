@@ -395,22 +395,25 @@ impl Registry {
             .get(name)
             .cloned()
             .with_context(|| format!("profile {name:?} is not in the config"))?;
+        // Opened before anything changes, so a failure leaves everything as
+        // it was: the old connection open and registered, and no choice
+        // recorded. Closing first left nothing open, and the UI holding a
+        // pool that no longer answered, behind a badge saying "still".
+        let db = Arc::new(open(name, &profile, access).await?);
         // an explicit choice, so it holds for everything opened afterwards
         self.session_access = Some(access);
-
-        // closed first, so the level being left gives its sockets back now
-        // rather than lingering until the idle sweep
-        if let Some(entry) = self.open.remove(name) {
-            entry.db.close().await;
-        }
-        let db = Arc::new(open(name, &profile, access).await?);
-        self.open.insert(
+        let old = self.open.insert(
             name.to_owned(),
             Entry {
                 db: db.clone(),
                 idle_since: None,
             },
         );
+        // the level being left gives its sockets back now rather than
+        // lingering until the idle sweep
+        if let Some(entry) = old {
+            entry.db.close().await;
+        }
         Ok(db)
     }
 
@@ -1182,5 +1185,72 @@ mod access_tests {
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(stale, ["p"]);
         assert_eq!(after.expect("reopens"), Access::ReadWrite);
+    }
+
+    /// A failed access swap leaves everything as it was: the old
+    /// connection open, registered and answering, and no session choice
+    /// recorded. The old pool was closed and the choice made before the
+    /// new one was tried, so a failure left nothing open, a UI holding a
+    /// closed pool, and the choice in force for profiles opened later.
+    /// The file is moved away so the new open fails while the old pool,
+    /// whose connection already holds it, would still answer.
+    #[tokio::test]
+    async fn a_failed_access_swap_keeps_the_old_connection() {
+        for (from, to) in [
+            (Access::ReadOnly, Access::ReadWrite),
+            (Access::ReadWrite, Access::ReadOnly),
+        ] {
+            let tag = format!("swap-{}", from.label());
+            let (cfg, dir) = on_a_file(&tag, "read-only", &[("p", Some(from.is_read_only()))]);
+            let mut reg = Registry::new(cfg);
+            let old = reg.acquire("p").await.expect("opens");
+            old.query("SELECT 1").await.expect("answers");
+            std::fs::rename(
+                std::path::Path::new(&dir).join("probe.db"),
+                std::path::Path::new(&dir).join("moved.db"),
+            )
+            .expect("move the file");
+
+            let swapped = reg.reopen_with("p", to).await;
+            let answers = old.query("SELECT 1").await;
+            let still = reg.acquire("p").await;
+            let session = reg.session_access();
+            std::fs::remove_dir_all(&dir).ok();
+
+            assert!(
+                swapped.is_err(),
+                "{tag}: the file is gone, the open must fail"
+            );
+            assert!(
+                answers.is_ok(),
+                "{tag}: the old connection was closed: {answers:?}"
+            );
+            let still = still.expect("still registered");
+            assert!(
+                std::sync::Arc::ptr_eq(&old, &still),
+                "{tag}: not the old pool"
+            );
+            assert_eq!(still.access(), from, "{tag}");
+            assert_eq!(session, None, "{tag}: the failed choice was kept");
+        }
+    }
+
+    /// The control: a swap that works replaces the pool, records the
+    /// choice, and the old pool is the one let go.
+    #[tokio::test]
+    async fn a_successful_access_swap_replaces_the_connection() {
+        let (cfg, dir) = on_a_file("swap-ok", "read-only", &[("p", None)]);
+        let mut reg = Registry::new(cfg);
+        let old = reg.acquire("p").await.expect("opens");
+        let new = reg.reopen_with("p", Access::ReadWrite).await;
+        let still = reg.acquire("p").await;
+        let old_answers = old.query("SELECT 1").await;
+        std::fs::remove_dir_all(&dir).ok();
+
+        let new = new.expect("swapped");
+        assert_eq!(new.access(), Access::ReadWrite);
+        assert!(std::sync::Arc::ptr_eq(&new, &still.expect("registered")));
+        assert_eq!(reg.session_access(), Some(Access::ReadWrite));
+        assert!(old_answers.is_err(), "the old pool was left open");
     }
 }

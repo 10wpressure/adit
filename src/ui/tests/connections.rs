@@ -853,3 +853,46 @@ async fn a_reload_says_what_it_closed_and_why() {
         a.status
     );
 }
+
+/// `␣r` that cannot open the new level leaves you on the old one, and
+/// that has to be true of the connection, not only of the words. The
+/// status said "still read-only" while the registry had already closed
+/// the pool and dropped it, so the next query ran on a closed pool and
+/// the next switch opened a fresh one.
+#[tokio::test]
+async fn a_failed_swap_leaves_the_ui_and_the_registry_agreeing() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let before = a.dbs["ch-dev"].clone();
+    let level = a.access;
+    // a profile whose next open must fail: its file does not exist
+    let missing = std::env::temp_dir().join(format!("adit-ui-swap-{}.db", std::process::id()));
+    let cfg: crate::config::Config = toml::from_str(&format!(
+        "[profiles.ch-dev]\nbackend = \"sqlite\"\nurl = \"{}\"\n",
+        missing.display()
+    ))
+    .expect("parse");
+    let mut reg = crate::conn::Registry::new(cfg);
+    reg.insert("ch-dev", before.clone());
+    let reg = Arc::new(Mutex::new(reg));
+
+    let (tx, mut rx) = mpsc::channel::<Msg>(8);
+    crate::ui::profiles::reopen(&mut a, &reg, &tx, Access::ReadWrite);
+    drop(tx);
+    while let Some(msg) = rx.recv().await {
+        apply_t(&mut a, msg);
+    }
+
+    assert!(a.status.starts_with("still read-only"), "{}", a.status);
+    assert_eq!(a.access, level, "the badge moved");
+    assert!(
+        Arc::ptr_eq(&a.dbs["ch-dev"], &before),
+        "the UI let go of it"
+    );
+    let mut reg = reg.lock().await;
+    let registered = reg.acquire("ch-dev").await.expect("still registered");
+    assert!(
+        Arc::ptr_eq(&registered, &before),
+        "the registry let go of it"
+    );
+    assert_eq!(reg.session_access(), None, "the failed choice was kept");
+}
