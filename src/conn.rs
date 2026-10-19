@@ -1035,4 +1035,32 @@ mod access_tests {
         // a non-production profile follows the session choice as asked
         assert_eq!(r.access_for("dev"), Access::ReadWrite);
     }
+
+    /// The same guard, after the profile is renamed in the form. Nothing
+    /// in the name or url says prod, so the mark is the file's or nothing.
+    /// A rename used to drop it, and a writable session choice then opened
+    /// the renamed profile writable with no question asked.
+    #[test]
+    fn a_renamed_production_profile_is_still_guarded() {
+        let dir = std::env::temp_dir().join(format!("adit-conn-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "[profiles.wh]\nbackend = \"postgres\"\nurl = \"postgres://wh.example:5432/app\"\n\
+             production = true\nread_only = true\n",
+        )
+        .expect("write");
+        let mut d = crate::config_edit::draft_from(&path, "wh").expect("opens in the form");
+        d.name = "analytics".into();
+        let renamed = crate::config_edit::upsert(&path, &d, Some("wh"));
+        let loaded = Config::load(&path);
+        std::fs::remove_dir_all(&dir).ok();
+        renamed.expect("renamed");
+
+        let mut r = Registry::new(loaded.expect("loads"));
+        assert!(r.is_production("analytics"), "the mark went");
+        r.session_access = Some(Access::ReadWrite);
+        assert_eq!(r.access_for("analytics"), Access::ReadOnly);
+    }
 }
