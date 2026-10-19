@@ -267,6 +267,16 @@ pub fn upsert(path: &Path, draft: &Draft, replacing: Option<&str>) -> Result<()>
         !taken || replacing == Some(name),
         "a profile called `{name}` already exists — pick another name, or edit that one"
     );
+    // A rename moves the table to its new name before the form's fields go
+    // in, so what the form never showed goes with it: `production`, and the
+    // comments. Rebuilt from the draft, a production profile came back
+    // unmarked. The old name goes in this same document, not a second write.
+    if let Some(old) = replacing.filter(|o| *o != name)
+        && let Some(t) = profiles.as_table_mut()
+        && let Some(moved) = t.remove(old)
+    {
+        t.insert(name, moved);
+    }
     let entry = &mut profiles[name];
     if entry.is_none() {
         *entry = toml_edit::table();
@@ -296,12 +306,6 @@ pub fn upsert(path: &Path, draft: &Draft, replacing: Option<&str>) -> Result<()>
         Source::Command(c) => t["password_command"] = toml_edit::value(c.trim()),
         Source::Env(v) => t["password_env"] = toml_edit::value(v.trim()),
         Source::None => {}
-    }
-
-    if let Some(old) = replacing.filter(|o| *o != name)
-        && let Some(t) = doc.get_mut("profiles").and_then(|p| p.as_table_mut())
-    {
-        t.remove(old);
     }
 
     write_atomically(path, &doc.to_string())
@@ -761,6 +765,41 @@ user = "me"
 
         let cfg: crate::config::Config = toml::from_str(&after).expect("valid");
         assert_eq!(cfg.profiles.len(), 2);
+    }
+
+    /// A rename moves the profile rather than rebuilding it, so what the
+    /// form cannot show goes with it: `production`, and the comments around
+    /// it. Rebuilt, a production profile lost its label and the question
+    /// before `␣r` made it writable. Both spellings are checked, since the
+    /// url says `prod` and a lost `false` would turn into a guessed `true`.
+    #[test]
+    fn a_rename_keeps_what_the_form_does_not_show() {
+        for flag in [true, false] {
+            let path = scratch(&format!("rename-production-{flag}"));
+            std::fs::write(
+                &path,
+                format!(
+                    "# the warehouse\n[profiles.warehouse]\nbackend = \"postgres\"\n\
+                     url = \"postgres://prod-wh.example:5432/app\"\n\
+                     # never write here\nproduction = {flag}\nread_only = true\n"
+                ),
+            )
+            .expect("write");
+
+            let mut d = draft_from(&path, "warehouse").expect("opens in the form");
+            d.name = "analytics".into();
+            upsert(&path, &d, Some("warehouse")).expect("renamed");
+
+            let after = written(&path);
+            let cfg: crate::config::Config = toml::from_str(&after).expect("valid");
+            assert!(!cfg.profiles.contains_key("warehouse"), "{after}");
+            let p = &cfg.profiles["analytics"];
+            assert_eq!(p.production, Some(flag), "{after}");
+            assert_eq!(p.is_production("analytics"), flag, "{after}");
+            assert_eq!(p.read_only, Some(true), "{after}");
+            assert!(after.contains("# the warehouse"), "{after}");
+            assert!(after.contains("# never write here"), "{after}");
+        }
     }
 
     /// Editing without renaming must not remove anything.
