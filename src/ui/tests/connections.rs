@@ -533,7 +533,7 @@ fn the_idle_sweep_marks_connections_rather_than_hiding_them() {
         crate::ui::workspace::Live::Open
     );
 
-    apply_t(&mut a, Msg::Closed(vec!["ch-dev".into()]));
+    apply_t(&mut a, Msg::Closed(vec!["ch-dev".into()], ClosedBy::Idle));
     assert!(!a.dbs.contains_key("ch-dev"), "the sweep closed it");
     assert_eq!(
         a.workspace.live("ch-dev", false),
@@ -816,5 +816,40 @@ fn a_misspelled_key_shows_the_one_that_was_meant() {
     assert!(
         screen.contains("read_only"),
         "the suggestion is not on screen:\n{screen}"
+    );
+}
+
+/// A reload that closes the connection you are on has to say so. The
+/// close was sent first and "N profiles loaded" landed on top of it, so
+/// the tree was the only trace — in the idle sweep's words either way.
+/// Here only the default's access changes; the profile is identical.
+#[tokio::test]
+async fn a_reload_says_what_it_closed_and_why() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let dir = std::env::temp_dir().join(format!("adit-ui-reload-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("config.toml");
+    let profile = "[profiles.ch-dev]\nbackend = \"clickhouse\"\nurl = \"http://127.0.0.1:1\"\n";
+    std::fs::write(&path, format!("default_access = \"read-only\"\n{profile}")).expect("write");
+    let loose: crate::config::Config =
+        toml::from_str(&format!("default_access = \"read-write\"\n{profile}")).expect("parse");
+    let mut reg = crate::conn::Registry::new(loose);
+    reg.insert("ch-dev", test_db());
+    let reg = Arc::new(Mutex::new(reg));
+
+    let (tx, mut rx) = mpsc::channel::<Msg>(8);
+    crate::ui::profiles::reload_profiles(&reg, &tx, a.origin("ch-dev"), path);
+    drop(tx);
+    // every message, in the order the app would see them
+    while let Some(msg) = rx.recv().await {
+        apply_t(&mut a, msg);
+    }
+    std::fs::remove_dir_all(&dir).ok();
+
+    assert!(!a.dbs.contains_key("ch-dev"), "the reload closed it");
+    assert!(
+        a.status.contains("closed ch-dev") && a.status.contains("config changed"),
+        "{}",
+        a.status
     );
 }

@@ -1,8 +1,9 @@
 //! Profile editing, configuration reloads and connection lifecycle.
 
 use super::{
-    App, Confirm, Msg, Origin, Pending, Work, cancel_in_flight, catalog, drop_cached_under,
-    load_catalog_if_needed, refresh_stale_tables, save_cache, spawn_schemas, verbose, whole,
+    App, ClosedBy, Confirm, Msg, Origin, Pending, Work, cancel_in_flight, catalog,
+    drop_cached_under, load_catalog_if_needed, refresh_stale_tables, save_cache, spawn_schemas,
+    verbose, whole,
 };
 use crate::conn::{IDLE_TIMEOUT, ProfileRow, Registry};
 use crate::db::{Access, Db};
@@ -88,13 +89,17 @@ pub(super) fn save_profile(
                 let closed = guard.adopt(cfg).await;
                 let rows = guard.rows();
                 drop(guard);
-                if !closed.is_empty() {
-                    let _ = tx.send(Msg::Closed(closed)).await;
-                }
                 let _ = tx
                     .send(Msg::Work(origin.clone(), Work::Profiles(rows)))
                     .await;
-                Work::ProfileSaved(Ok(name))
+                let _ = tx
+                    .send(Msg::Work(origin, Work::ProfileSaved(Ok(name))))
+                    .await;
+                // last, so "saved" does not write over what it closed
+                if !closed.is_empty() {
+                    let _ = tx.send(Msg::Closed(closed, ClosedBy::Reload)).await;
+                }
+                return;
             }
             Err(e) => Work::ProfileSaved(Err(format!(
                 "wrote it, but could not read it back: {}",
@@ -126,7 +131,7 @@ pub(super) fn sweep_idle(reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
     tokio::spawn(async move {
         let closed = reg.lock().await.close_idle(IDLE_TIMEOUT).await;
         if !closed.is_empty() {
-            let _ = tx.send(Msg::Closed(closed)).await;
+            let _ = tx.send(Msg::Closed(closed, ClosedBy::Idle)).await;
         }
     });
 }
@@ -163,12 +168,18 @@ pub(super) fn switch_failed(
 /// A connection it closed reopens silently on next use, so the tree
 /// must not show it as one that was never opened — the second has not
 /// been tried and may yet prompt for a password.
-pub(super) fn swept(app: &mut App, names: &[String]) {
+pub(super) fn swept(app: &mut App, names: &[String], by: ClosedBy) {
     for name in names {
         app.dbs.remove(name);
         app.workspace.went_idle(name);
     }
-    app.status = format!("closed idle: {}", names.join(", "));
+    app.status = match by {
+        ClosedBy::Idle => format!("closed idle: {}", names.join(", ")),
+        ClosedBy::Reload => format!(
+            "closed {}: the config changed how it opens · ⏎ reopens",
+            names.join(", ")
+        ),
+    };
 }
 
 /// Let go of one connection.
@@ -360,13 +371,15 @@ pub(super) fn reload_profiles(
                 let closed = guard.adopt(cfg).await;
                 let rows = guard.rows();
                 drop(guard);
+                let _ = tx.send(Msg::Work(origin, Work::Profiles(rows))).await;
+                // the message the idle sweep sends, so the tree stops
+                // claiming they are open by the path that already knows
+                // how — and after the reload, so "profiles loaded" does
+                // not write over what was closed
                 if !closed.is_empty() {
-                    // the same message the idle sweep sends, so the tree
-                    // stops claiming they are open by the path that
-                    // already knows how
-                    let _ = tx.send(Msg::Closed(closed)).await;
+                    let _ = tx.send(Msg::Closed(closed, ClosedBy::Reload)).await;
                 }
-                Work::Profiles(rows)
+                return;
             }
             Err(e) => Work::Status(format!(
                 "wrote it, but could not read it back: {}",

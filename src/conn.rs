@@ -1127,37 +1127,60 @@ mod access_tests {
     }
 
     /// The controls: a change to the default that leaves a connection's
-    /// access where it was closes nothing. Its own `read_only` decides it,
-    /// or a session choice made with `␣r` does.
+    /// access where it was closes nothing. Each case decides alone — a
+    /// session choice would otherwise decide for the profile's own
+    /// `read_only` too, and the first would prove nothing.
     #[tokio::test]
     async fn a_default_that_changes_nothing_closes_nothing() {
-        let (loose, dir) = on_a_file(
-            "unchanged",
-            "read-write",
-            &[("own", Some(false)), ("p", None)],
-        );
-        let (tight, _) = on_a_file(
-            "unchanged",
-            "read-only",
-            &[("own", Some(false)), ("p", None)],
-        );
+        // its own `read_only`, and no session choice
+        let (loose, dir) = on_a_file("own", "read-write", &[("own", Some(false))]);
+        let (tight, _) = on_a_file("own", "read-only", &[("own", Some(false))]);
         let mut reg = Registry::new(loose);
-        reg.session_access = Some(Access::ReadWrite);
         let own = reg.acquire("own").await.expect("opens");
-        let chosen = reg.acquire("p").await.expect("opens");
-
         let stale = reg.adopt(tight).await;
         let own_after = reg.acquire("own").await.expect("still open");
-        let chosen_after = reg.acquire("p").await.expect("still open");
         std::fs::remove_dir_all(&dir).ok();
-        assert!(stale.is_empty(), "{stale:?}");
+        assert!(stale.is_empty(), "own read_only: {stale:?}");
         assert!(
             std::sync::Arc::ptr_eq(&own, &own_after),
             "own read_only: reopened"
         );
+
+        // a session choice, on a profile that would inherit the default
+        let (loose, dir) = on_a_file("chosen", "read-write", &[("p", None)]);
+        let (tight, _) = on_a_file("chosen", "read-only", &[("p", None)]);
+        let mut reg = Registry::new(loose);
+        reg.session_access = Some(Access::ReadWrite);
+        let chosen = reg.acquire("p").await.expect("opens");
+        let stale = reg.adopt(tight).await;
+        let chosen_after = reg.acquire("p").await.expect("still open");
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(stale.is_empty(), "session choice: {stale:?}");
         assert!(
             std::sync::Arc::ptr_eq(&chosen, &chosen_after),
             "session choice: reopened"
         );
+    }
+
+    /// The other direction, pinned because it is deliberate: loosening
+    /// the default closes the read-only connection that inherited it, and
+    /// the next open is writable. A production profile that inherits the
+    /// default goes the same way — the production guard holds only where
+    /// read-only was configured — so a production profile that must stay
+    /// read-only says `read_only = true` itself.
+    #[tokio::test]
+    async fn loosening_the_default_reopens_what_inherited_it() {
+        let (tight, dir) = on_a_file("loosen", "read-only", &[("p", None)]);
+        let (loose, _) = on_a_file("loosen", "read-write", &[("p", None)]);
+        let mut reg = Registry::new(tight);
+        assert_eq!(
+            reg.acquire("p").await.expect("opens").access(),
+            Access::ReadOnly
+        );
+        let stale = reg.adopt(loose).await;
+        let after = reg.acquire("p").await.map(|db| db.access());
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(stale, ["p"]);
+        assert_eq!(after.expect("reopens"), Access::ReadWrite);
     }
 }

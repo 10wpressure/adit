@@ -92,8 +92,17 @@ impl Origin {
 enum Msg {
     /// tagged with the connection it ran on
     Work(Origin, Work),
-    /// the idle sweep closed these; not tied to any query
-    Closed(Vec<String>),
+    /// these were closed, and why; not tied to any query
+    Closed(Vec<String>, ClosedBy),
+}
+
+/// Why connections were closed, so the status line says the right thing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClosedBy {
+    /// nobody used them for a while
+    Idle,
+    /// a reload changed how they open: their settings or their access
+    Reload,
 }
 
 /// `(database, qualifier, name)` per table, and whether the row cap cut
@@ -976,7 +985,7 @@ pub async fn run(
 /// had started, so every profile after the first showed an empty tree.
 fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
     let (origin, work) = match msg {
-        Msg::Closed(names) => return swept(app, &names),
+        Msg::Closed(names, by) => return swept(app, &names, by),
         Msg::Work(o, work) => (o, work),
     };
     // The picker's previews answer to their own generation rather than to
