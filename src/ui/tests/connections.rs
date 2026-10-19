@@ -883,6 +883,9 @@ async fn a_failed_swap_leaves_the_ui_and_the_registry_agreeing() {
     }
 
     assert!(a.status.starts_with("still read-only"), "{}", a.status);
+    // the attempt dropped the database list this connection was fetching;
+    // it is asked for again, without the asking taking the status line
+    assert!(a.busy, "nothing asked for the catalog again");
     assert_eq!(a.access, level, "the badge moved");
     assert!(
         Arc::ptr_eq(&a.dbs["ch-dev"], &before),

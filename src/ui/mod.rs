@@ -1084,6 +1084,10 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
         }
         Work::ReopenFailed(access, why) => {
             app.busy = false;
+            // the attempt dropped a database list still on its way from
+            // this connection, and it is the live one again: ask again.
+            // Before the status, which is the line worth leaving on screen.
+            load_catalog_if_needed(app, tx);
             // the old connection is still the live one: a failed swap must
             // never leave the badge claiming a level nobody established
             app.status = format!(
