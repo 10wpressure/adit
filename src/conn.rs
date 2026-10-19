@@ -255,10 +255,6 @@ impl Registry {
 
     /// Replace the profile list with a newly loaded config.
     ///
-    /// Open connections are left alone. The only case this serves is a
-    /// config written where there was none, so the one live connection is
-    /// the local fallback — still usable until the user switches away,
-    /// and not worth closing underneath them.
     /// Returns the connections it closed, so the UI can say so.
     ///
     /// A profile that changed takes its connection with it. Leaving them
@@ -275,7 +271,7 @@ impl Registry {
         if !self.scope.is_empty() {
             config.retain_groups(&self.scope);
         }
-        let stale: Vec<String> = self
+        let mut stale: Vec<String> = self
             .open
             .keys()
             .filter(|name| {
@@ -288,11 +284,29 @@ impl Registry {
             })
             .cloned()
             .collect();
+        // So is the access it resolved to, which can change with nothing in
+        // the profile or its group changing: one that inherited
+        // `default_access` kept a writable pool after the default was made
+        // read-only. Compared through `access_for` before and after, so a
+        // profile's own `read_only` or a `␣r` choice that still decides it
+        // leaves the connection alone.
+        let access_before: Vec<(String, Access)> = self
+            .open
+            .keys()
+            .filter(|name| !stale.contains(name))
+            .map(|name| (name.clone(), self.access_for(split_conn(name).0)))
+            .collect();
 
         self.default_access = config.default_access;
         self.profiles = config.profiles;
         self.groups = config.groups;
         self.group_order = config.tree.group_order;
+        stale.extend(
+            access_before
+                .into_iter()
+                .filter(|(name, was)| self.access_for(split_conn(name).0) != *was)
+                .map(|(name, _)| name),
+        );
         for name in &stale {
             self.close(name).await;
         }
@@ -1062,5 +1076,88 @@ mod access_tests {
         assert!(r.is_production("analytics"), "the mark went");
         r.session_access = Some(Access::ReadWrite);
         assert_eq!(r.access_for("analytics"), Access::ReadOnly);
+    }
+
+    /// One empty SQLite file per test, and a config of profiles on it
+    /// whose access is set by `default_access` and each profile's own
+    /// `read_only`.
+    fn on_a_file(tag: &str, default: &str, profiles: &[(&str, Option<bool>)]) -> (Config, String) {
+        use std::fmt::Write as _;
+        let dir = std::env::temp_dir().join(format!("adit-adopt-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("probe.db");
+        std::fs::write(&file, b"").expect("an empty file is an empty database");
+        let mut toml = format!("default_access = \"{default}\"\n");
+        for (name, read_only) in profiles {
+            let _ = write!(
+                toml,
+                "[profiles.{name}]\nbackend = \"sqlite\"\nurl = \"{}\"\n",
+                file.display()
+            );
+            if let Some(v) = read_only {
+                let _ = writeln!(toml, "read_only = {v}");
+            }
+        }
+        (
+            toml::from_str(&toml).expect("parse"),
+            dir.display().to_string(),
+        )
+    }
+
+    /// Tightening `default_access` and reloading must not leave a writable
+    /// connection open for a profile that took its access from it. Only
+    /// profile and group settings were compared, so the old pool was handed
+    /// back, writable, while `access_for` already said read-only.
+    #[tokio::test]
+    async fn tightening_the_default_reopens_what_inherited_it() {
+        let (loose, dir) = on_a_file("default", "read-write", &[("p", None)]);
+        let (tight, _) = on_a_file("default", "read-only", &[("p", None)]);
+        let mut reg = Registry::new(loose);
+        let before = reg.acquire("p").await.expect("opens");
+        assert_eq!(before.access(), Access::ReadWrite);
+        // a second database of the same profile follows the same policy
+        reg.insert("p/other", std::sync::Arc::new(Db::clickhouse_offline()));
+
+        let stale = reg.adopt(tight).await;
+        let after = reg.acquire("p").await.map(|db| db.access());
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(stale.contains(&"p".to_string()), "{stale:?}");
+        assert!(stale.contains(&"p/other".to_string()), "{stale:?}");
+        assert_eq!(after.expect("reopens"), Access::ReadOnly);
+    }
+
+    /// The controls: a change to the default that leaves a connection's
+    /// access where it was closes nothing. Its own `read_only` decides it,
+    /// or a session choice made with `␣r` does.
+    #[tokio::test]
+    async fn a_default_that_changes_nothing_closes_nothing() {
+        let (loose, dir) = on_a_file(
+            "unchanged",
+            "read-write",
+            &[("own", Some(false)), ("p", None)],
+        );
+        let (tight, _) = on_a_file(
+            "unchanged",
+            "read-only",
+            &[("own", Some(false)), ("p", None)],
+        );
+        let mut reg = Registry::new(loose);
+        reg.session_access = Some(Access::ReadWrite);
+        let own = reg.acquire("own").await.expect("opens");
+        let chosen = reg.acquire("p").await.expect("opens");
+
+        let stale = reg.adopt(tight).await;
+        let own_after = reg.acquire("own").await.expect("still open");
+        let chosen_after = reg.acquire("p").await.expect("still open");
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(stale.is_empty(), "{stale:?}");
+        assert!(
+            std::sync::Arc::ptr_eq(&own, &own_after),
+            "own read_only: reopened"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&chosen, &chosen_after),
+            "session choice: reopened"
+        );
     }
 }
