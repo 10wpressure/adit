@@ -334,6 +334,7 @@ async fn a_failed_query_shows_the_reason_the_server_gave() {
         &tx,
         "SELECT * FROM missing_table".into(),
         "q1".into(),
+        1,
         CancellationToken::new(),
         origin,
     );
@@ -361,7 +362,7 @@ fn a_failed_query_replaces_the_last_result() {
     let mut a = app_with(Focus::Results, EditorMode::Normal, r);
     let g = a.origin(&a.active.clone());
     let why = "running query: permission denied for table efx_mappings";
-    apply_t(&mut a, Msg::Work(g, Work::Query(Box::new(Err(why.into())))));
+    apply_t(&mut a, Msg::Work(g, query_reply("q1", 1, Err(why.into()))));
 
     let screen = render(&mut a, 80, 16);
     assert!(screen.contains("permission denied"), "{screen}");
@@ -381,7 +382,7 @@ fn the_next_result_clears_a_failure() {
     let g = a.origin(&a.active.clone());
     apply_t(
         &mut a,
-        Msg::Work(g.clone(), Work::Query(Box::new(Err("boom".into())))),
+        Msg::Work(g.clone(), query_reply("q1", 1, Err("boom".into()))),
     );
     assert!(a.result_error.is_some());
     let ok = QueryResult {
@@ -389,7 +390,7 @@ fn the_next_result_clears_a_failure() {
         rows: vec![vec!["1".into()]],
         ..Default::default()
     };
-    apply_t(&mut a, Msg::Work(g, Work::Query(Box::new(Ok(ok)))));
+    apply_t(&mut a, Msg::Work(g, query_reply("q2", 1, Ok(ok))));
     assert!(
         a.result_error.is_none(),
         "a success still shows the old failure"

@@ -480,8 +480,13 @@ pub(super) fn connected(app: &mut App, name: &str, db: &Arc<Db>, tx: &mpsc::Send
     app.active.push_str(name);
     app.access = db.access();
     app.dbs.insert(name.to_owned(), db.clone());
-    // the grid belongs to the connection that produced it
-    app.clear_grid();
+    // the grid belongs to the connection that produced it. One of this
+    // connection's own, parked in its tab while you were elsewhere — a
+    // result that finished after you left among them — is left alone;
+    // anything else is another server's rows and goes
+    if app.result_from != name {
+        app.clear_grid();
+    }
     app.status = format!("on {name} · {}", verbose(app.access));
     app.workspace.expand(&profile);
     app.workspace.opened(&profile);

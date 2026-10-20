@@ -86,7 +86,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         result,
         result_from: "ch-dev".into(),
         result_error: None,
-        query_tab: 1,
+        superseded: HashSet::new(),
         widths,
         col_offset: 0,
         row: 0,
@@ -111,6 +111,14 @@ fn app(focus: Focus, mode: EditorMode) -> App {
 /// touches the network.
 fn test_db() -> Arc<Db> {
     Arc::new(Db::clickhouse_offline())
+}
+/// A query's reply, addressed as `spawn_query` addresses it.
+fn query_reply(id: &str, tab: usize, result: Result<QueryResult, String>) -> Work {
+    Work::Query(Box::new(QueryReply {
+        id: id.into(),
+        tab,
+        result,
+    }))
 }
 /// `apply` with a channel nothing reads: these tests assert state, and a
 /// dropped receiver only makes the spawned sends no-ops.

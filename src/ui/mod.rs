@@ -60,7 +60,10 @@ use profiles::{
     request_switch, save_profile, sweep_idle, swept, switch_failed,
 };
 pub use query::cancel_in_flight;
-use query::{accept_completion, after_typing, open_menu, refresh_menu, start_query, step_history};
+use query::{
+    accept_completion, after_typing, open_menu, query_replied, refresh_menu, start_query,
+    step_history,
+};
 
 /// Everything a spawned task reports back.
 /// Which connection a reply came from, and whether that connection is
@@ -156,9 +159,12 @@ enum Work {
     /// a profile was written, or could not be: the name, or why not
     ProfileSaved(Result<String, String>),
     /// a query outcome, success or failure — the one thing that clears
-    /// `running`, so a catalog reply arriving mid-query cannot silently
-    /// discard the handle that would have cancelled it
-    Query(Box<Result<QueryResult, String>>),
+    /// `running`, and only when it is the reply to that query
+    Query(Box<QueryReply>),
+    /// a table's columns or indexes, drawn in the grid. Not `Query`: it
+    /// answers no query, and taking `running` with it left a query still
+    /// on the server with nothing to cancel it by
+    Catalogue(Box<Result<QueryResult, String>>),
     Status(String),
     /// the profile list changed under us
     Profiles(Vec<ProfileRow>),
@@ -170,6 +176,20 @@ enum Work {
     ListFailed(Unlisted),
     Reopened(Access, Arc<Db>),
     ReopenFailed(Access, String),
+}
+
+/// A query's answer, addressed to the request and the tab that sent it.
+///
+/// The connection is the reply's `Origin`. Addressed rather than handed to
+/// whatever is on screen when it lands: an older query's reply cleared a
+/// newer one's handle, and a result from the connection you had just left
+/// was drawn under the one you had moved to.
+pub struct QueryReply {
+    /// the id `running` holds while this query is in flight
+    pub id: String,
+    /// the tab it was run from, on its own connection
+    pub tab: usize,
+    pub result: Result<QueryResult, String>,
 }
 
 /// What could not be listed: a database's schemas (no qualifier) or a
@@ -310,12 +330,11 @@ struct App {
     /// the grid: the previous result left on screen under a failed query
     /// looks like that query's answer.
     result_error: Option<String>,
-    /// the tab the running query was started on. One query runs at a
-    /// time, so one is enough. A result that outlives a tab switch is
-    /// parked in the tab that asked for it. A `result_tab` field existed
-    /// to label that case while the grid was shared; giving each tab its
-    /// own grid removed the sharing and the label with it.
-    query_tab: usize,
+    /// queries a newer one cancelled. Their replies are dropped: the newer
+    /// query's answer is the one wanted, and an older reply landing after
+    /// it would replace it. A query cancelled any other way — esc, a
+    /// switch — still says how that went, in the tab that ran it.
+    superseded: HashSet<String>,
     widths: Vec<u16>,
     col_offset: usize,
     /// The selected row and the first one drawn. Owned here rather than left
@@ -812,7 +831,7 @@ fn build_app(
         result: QueryResult::default(),
         result_from: active.to_owned(),
         result_error: None,
-        query_tab: 1,
+        superseded: HashSet::new(),
         widths: Vec::new(),
         col_offset: 0,
         row: 0,
@@ -1010,13 +1029,10 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
     match work {
         // taken above, before the epoch guard
         Work::PreviewDue(..) | Work::Previewed(..) => {}
-        Work::Query(r) => {
-            app.busy = false;
-            app.running = None;
-            match *r {
-                Ok(r) => app.result_arrived(r),
-                Err(e) => app.query_failed(e),
-            }
+        Work::Query(reply) => query_replied(app, &origin.profile, *reply),
+        Work::Catalogue(r) => {
+            app.busy = app.running.is_some();
+            app.view_arrived(&origin.profile, *r);
         }
         Work::Databases(names) => databases_arrived(app, &origin, names, tx),
         Work::Columns(database, table, names) => {

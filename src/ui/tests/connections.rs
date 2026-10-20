@@ -141,7 +141,7 @@ fn a_catalog_reply_does_not_discard_the_cancel_handle() {
     let g = a.origin(&a.active.clone());
     apply_t(
         &mut a,
-        Msg::Work(g.clone(), Work::Query(Box::new(Ok(QueryResult::default())))),
+        Msg::Work(g.clone(), query_reply("q1", 1, Ok(QueryResult::default()))),
     );
     assert!(a.running.is_none());
     assert!(!a.busy);
@@ -898,4 +898,174 @@ async fn a_failed_swap_leaves_the_ui_and_the_registry_agreeing() {
         "the registry let go of it"
     );
     assert_eq!(reg.session_access(), None, "the failed choice was kept");
+}
+
+fn rows_of(text: &str) -> QueryResult {
+    QueryResult {
+        columns: vec![("v".into(), "String".into())],
+        rows: vec![vec![text.into()]],
+        ..Default::default()
+    }
+}
+
+/// A query superseded by a newer one is answered by the newer one. Its
+/// own reply cleared `running`, so esc then said "nothing running" while
+/// the newer query carried on, and its rows could replace the newer
+/// query's. Both a result and a failure are checked: either cleared it.
+#[tokio::test]
+async fn a_superseded_reply_leaves_the_newer_query_alone() {
+    for old_reply in [Ok(rows_of("from-the-old-query")), Err("cancelled".into())] {
+        let mut a = app(Focus::Editor, EditorMode::Normal);
+        let (tx, _rx) = mpsc::channel::<Msg>(8);
+        start_query(&mut a, &tx, "SELECT 1".into());
+        let old = a.running.as_ref().expect("running").0.clone();
+        let origin = a.origin(&a.active.clone());
+        start_query(&mut a, &tx, "SELECT 2".into());
+        let new = a.running.as_ref().expect("running").0.clone();
+
+        apply_t(&mut a, Msg::Work(origin, query_reply(&old, 1, old_reply)));
+
+        assert_eq!(a.running.as_ref().map(|(id, _)| id), Some(&new));
+        assert!(a.busy, "the spinner stopped with the newer query running");
+        assert!(
+            a.result.rows.is_empty() && a.result_error.is_none(),
+            "the old reply was shown"
+        );
+    }
+}
+
+/// The control: the running query's own reply clears it and is shown, and
+/// so is one cancelled with esc — that says how the cancel went.
+#[tokio::test]
+async fn the_running_query_and_a_cancelled_one_are_both_answered() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+    start_query(&mut a, &tx, "SELECT 1".into());
+    let id = a.running.as_ref().expect("running").0.clone();
+    let origin = a.origin(&a.active.clone());
+    apply_t(
+        &mut a,
+        Msg::Work(origin.clone(), query_reply(&id, 1, Ok(rows_of("mine")))),
+    );
+    assert!(a.running.is_none() && !a.busy);
+    assert_eq!(a.result.rows, [["mine"]]);
+
+    start_query(&mut a, &tx, "SELECT 2".into());
+    let id = a.running.as_ref().expect("running").0.clone();
+    press(&mut a, "\u{1b}"); // esc cancels it
+    assert!(a.running.is_none(), "esc did not cancel");
+    let why = "cancelled, but the server may still be running it: refused";
+    apply_t(
+        &mut a,
+        Msg::Work(origin, query_reply(&id, 1, Err(why.into()))),
+    );
+    assert_eq!(
+        a.result_error.as_deref(),
+        Some(why),
+        "how the cancel went was dropped"
+    );
+}
+
+/// A table's columns or indexes answer no query, so they leave a running
+/// one cancellable. They went through the query's reply and took its
+/// handle, after which esc had nothing to cancel. A real SQLite table, a
+/// real lookup, and the reply it actually sends.
+#[tokio::test]
+async fn a_table_view_leaves_a_running_query_cancellable() {
+    for what in [crate::ui::Catalogue::Columns, crate::ui::Catalogue::Indexes] {
+        let mut a = app(Focus::Catalog, EditorMode::Normal);
+        // a file, not `:memory:`: each pooled connection would have its own
+        let path = std::env::temp_dir().join(format!("adit-ui-view-{}.db", std::process::id()));
+        std::fs::write(&path, b"").expect("an empty file is an empty database");
+        let db = Arc::new(
+            Db::sqlite(&path.to_string_lossy(), Access::ReadWrite)
+                .await
+                .expect("open"),
+        );
+        db.query("CREATE TABLE t (id INTEGER)")
+            .await
+            .expect("create");
+        db.query("CREATE INDEX t_id ON t (id)")
+            .await
+            .expect("index");
+        a.running = Some(("user-query".into(), CancellationToken::new()));
+        a.busy = true;
+
+        let (tx, mut rx) = mpsc::channel::<Msg>(8);
+        let origin = a.origin(&a.active.clone());
+        crate::ui::spawn_catalog_view(&db, &tx, "main".into(), "t".into(), origin, what);
+        let reply = rx.recv().await.expect("a reply");
+        apply_t(&mut a, reply);
+        db.close().await;
+        std::fs::remove_file(&path).ok();
+
+        assert_eq!(
+            a.running.as_ref().map(|(id, _)| id.as_str()),
+            Some("user-query")
+        );
+        assert!(a.busy, "the spinner stopped with the query running");
+        assert!(!a.result.rows.is_empty(), "the view was not shown");
+        assert_eq!(a.result_from, "ch-dev");
+    }
+}
+
+/// A result from the connection you have just left belongs to it. It was
+/// drawn under the one you had moved to, labelled as that one's: rows
+/// from one server passed off as another's. It waits in its own tab and
+/// is there when you go back, a failure the same as rows.
+#[tokio::test]
+async fn a_result_from_the_connection_you_left_waits_there() {
+    for (reply, shows) in [
+        (Ok(rows_of("from-ch-dev")), "from-ch-dev"),
+        (Err("permission denied".to_string()), "permission denied"),
+    ] {
+        let mut a = app(Focus::Editor, EditorMode::Normal);
+        let left = a.origin("ch-dev");
+        let g = a.invalidate("pg-prod");
+        apply_t(
+            &mut a,
+            Msg::Work(g, Work::Connected("pg-prod".into(), test_db())),
+        );
+        assert_eq!(a.active, "pg-prod");
+
+        apply_t(&mut a, Msg::Work(left, query_reply("q1", 1, reply)));
+        assert!(
+            a.result.rows.is_empty() && a.result_error.is_none(),
+            "it was drawn under pg-prod, from {:?}",
+            a.result_from
+        );
+        assert!(a.status.contains("ch-dev tab 1"), "{}", a.status);
+
+        let g = a.invalidate("ch-dev");
+        apply_t(
+            &mut a,
+            Msg::Work(g, Work::Connected("ch-dev".into(), test_db())),
+        );
+        let back = render(&mut a, 100, 30);
+        assert!(
+            back.contains(shows),
+            "it was not waiting in ch-dev:\n{back}"
+        );
+        assert_eq!(a.result_from, "ch-dev");
+    }
+}
+
+/// A connection you are not on, whose tab is gone: nowhere it belongs is
+/// left, and the screen is another server's, so it is dropped and said.
+#[tokio::test]
+async fn a_result_for_a_closed_tab_elsewhere_is_dropped_and_said() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    let left = a.origin("ch-dev");
+    let g = a.invalidate("pg-prod");
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Connected("pg-prod".into(), test_db())),
+    );
+
+    apply_t(
+        &mut a,
+        Msg::Work(left, query_reply("q1", 7, Ok(rows_of("orphan")))),
+    );
+    assert!(!render(&mut a, 100, 30).contains("orphan"));
+    assert!(a.status.contains("dropped"), "{}", a.status);
 }

@@ -148,6 +148,18 @@ impl Tabs {
         Ok(())
     }
 
+    /// Put a grid into a tab of a connection that is not on screen, where
+    /// every tab is parked — its current one too, which `put_grid` refuses
+    /// because on screen that one is live in `App`. `Err` hands it back
+    /// when the tab was closed.
+    pub fn put_grid_parked(&mut self, tab: usize, grid: Grid) -> Result<(), Grid> {
+        if !self.open.contains(&tab) {
+            return Err(grid);
+        }
+        self.parked.entry(tab).or_insert_with(blank).grid = grid;
+        Ok(())
+    }
+
     /// Take back this connection's current tab, if it has ever had one.
     ///
     /// `None` for a connection never visited, which the caller answers

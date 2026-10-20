@@ -276,7 +276,7 @@ pub(super) fn spawn_catalog_view(
             Catalogue::Columns => db.structure(&database, &table).await,
             Catalogue::Indexes => db.indexes(&database, &table).await,
         };
-        let work = Work::Query(Box::new(got.map_err(|e| reason(&e))));
+        let work = Work::Catalogue(Box::new(got.map_err(|e| reason(&e))));
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
 }

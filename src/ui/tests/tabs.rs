@@ -82,13 +82,16 @@ fn each_tab_keeps_its_own_result() {
 
     // a result of tab two's own
     let origin = a.invalidate(&a.active.clone());
-    a.query_tab = a.tab_position().0;
+    let tab = a.tab_position().0;
     let second = QueryResult {
         columns: vec![("c".into(), "String".into())],
         rows: vec![vec!["from-tab-two".into()]],
         ..Default::default()
     };
-    apply_t(&mut a, Msg::Work(origin, Work::Query(Box::new(Ok(second)))));
+    apply_t(
+        &mut a,
+        Msg::Work(origin, query_reply("q1", tab, Ok(second))),
+    );
     assert!(render(&mut a, 100, 30).contains("from-tab-two"));
 
     press(&mut a, " 1");
@@ -319,8 +322,8 @@ fn a_late_result_waits_in_the_tab_that_asked_for_it() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
     press(&mut a, " t");
     let origin = a.invalidate(&a.active.clone());
-    a.query_tab = a.tab_position().0;
-    assert_eq!(a.query_tab, 2);
+    let tab = a.tab_position().0;
+    assert_eq!(tab, 2);
 
     press(&mut a, " 1");
     let r = QueryResult {
@@ -328,7 +331,7 @@ fn a_late_result_waits_in_the_tab_that_asked_for_it() {
         rows: vec![vec!["late".into()]],
         ..Default::default()
     };
-    apply_t(&mut a, Msg::Work(origin, Work::Query(Box::new(Ok(r)))));
+    apply_t(&mut a, Msg::Work(origin, query_reply("q1", tab, Ok(r))));
 
     let here = render(&mut a, 100, 30);
     assert!(
@@ -352,14 +355,14 @@ fn a_late_result_waits_in_the_tab_that_asked_for_it() {
 fn a_result_for_a_tab_that_is_gone_lands_where_you_are() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
     let origin = a.invalidate(&a.active.clone());
-    a.query_tab = 7; // never opened
+    let tab = 7; // never opened
 
     let r = QueryResult {
         columns: vec![("c".into(), "String".into())],
         rows: vec![vec!["orphan".into()]],
         ..Default::default()
     };
-    apply_t(&mut a, Msg::Work(origin, Work::Query(Box::new(Ok(r)))));
+    apply_t(&mut a, Msg::Work(origin, query_reply("q1", tab, Ok(r))));
     assert!(
         render(&mut a, 100, 30).contains("orphan"),
         "the rows were dropped"
@@ -371,14 +374,14 @@ fn a_result_for_a_tab_that_is_gone_lands_where_you_are() {
 fn a_result_on_its_own_tab_is_not_labelled() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
     let origin = a.invalidate(&a.active.clone());
-    a.query_tab = a.tab_position().0;
+    let tab = a.tab_position().0;
 
     let r = QueryResult {
         columns: vec![("c".into(), "String".into())],
         rows: vec![vec!["mine".into()]],
         ..Default::default()
     };
-    apply_t(&mut a, Msg::Work(origin, Work::Query(Box::new(Ok(r)))));
+    apply_t(&mut a, Msg::Work(origin, query_reply("q1", tab, Ok(r))));
 
     let screen = render(&mut a, 100, 30);
     assert!(screen.contains("rows 1-1/1"), "{screen}");

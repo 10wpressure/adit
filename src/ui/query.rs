@@ -1,6 +1,6 @@
 //! Query editing, execution, cancellation and result delivery.
 
-use super::{App, Msg, Origin, Work, complete, draw, reason, spawn_columns, tabs};
+use super::{App, Msg, Origin, QueryReply, Work, complete, draw, reason, spawn_columns, tabs};
 use crate::db::{Db, QUERY_TIMEOUT, QueryResult, SHUTDOWN_GRACE};
 use edtui::{EditorState, Lines};
 use std::collections::HashMap;
@@ -63,6 +63,7 @@ pub(super) fn spawn_query(
     tx: &mpsc::Sender<Msg>,
     sql: String,
     id: String,
+    tab: usize,
     cancel: CancellationToken,
     origin: Origin,
 ) {
@@ -90,7 +91,14 @@ pub(super) fn spawn_query(
                 Ok(_) => format!("cancelled, but {unconfirmed}"),
             });
         }
-        let _ = tx.send(Msg::Work(origin, Work::Query(Box::new(out)))).await;
+        let reply = QueryReply {
+            id,
+            tab,
+            result: out,
+        };
+        let _ = tx
+            .send(Msg::Work(origin, Work::Query(Box::new(reply))))
+            .await;
     });
 }
 
@@ -99,17 +107,38 @@ pub(super) fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
         app.status = "not connected · ^P to pick a profile".into();
         return;
     };
-    if let Some((_, tok)) = &app.running {
+    if let Some((old, tok)) = app.running.take() {
         tok.cancel(); // supersede whatever is in flight
+        app.superseded.insert(old);
     }
     app.history.remember(&sql, &app.active);
     let id = new_query_id();
     let cancel = CancellationToken::new();
     app.running = Some((id.clone(), cancel.clone()));
-    app.query_tab = app.tab_position().0;
+    let tab = app.tab_position().0;
     app.busy = true;
     app.status = "running… (esc cancels)".into();
-    spawn_query(&db, tx, sql, id, cancel, app.origin(&app.active));
+    spawn_query(&db, tx, sql, id, tab, cancel, app.origin(&app.active));
+}
+
+/// A query's reply, to the request that sent it.
+///
+/// Only the reply to the query in `running` clears it: a superseded one
+/// clearing it left the newer query with nothing to cancel it by. A query
+/// superseded by a newer one is dropped outright; any other — cancelled
+/// with esc, left behind by a switch — is delivered to its own tab.
+pub(super) fn query_replied(app: &mut App, conn: &str, reply: QueryReply) {
+    if app.superseded.remove(&reply.id) {
+        return;
+    }
+    if app.running.as_ref().is_some_and(|(id, _)| *id == reply.id) {
+        app.running = None;
+    }
+    app.busy = app.running.is_some();
+    match reply.result {
+        Ok(r) => app.result_arrived(conn, reply.tab, r),
+        Err(why) => app.query_failed(conn, reply.tab, why),
+    }
 }
 
 /// Step through the queries you have had.
@@ -158,39 +187,81 @@ fn new_query_id() -> String {
 }
 
 impl App {
-    /// A query finished. The grid goes to the tab that asked for it.
+    /// A query finished. The grid goes to the tab that asked for it, on
+    /// the connection that ran it.
     ///
     /// A result can arrive after a tab switch. Park it on the original
     /// tab so the rows are there when the user returns.
-    pub(super) fn result_arrived(&mut self, r: QueryResult) {
+    pub(super) fn result_arrived(&mut self, conn: &str, tab: usize, r: QueryResult) {
         let note = describe(&r);
         let grid = tabs::Grid {
             widths: draw::column_widths(&r),
             result: r,
-            from: self.active.clone(),
+            from: conn.to_owned(),
             ..tabs::Grid::default()
         };
-        self.deliver(grid, note);
+        self.deliver(conn, tab, grid, note);
     }
 
     /// A query failed. The reason replaces the grid in the tab that asked,
     /// exactly where its rows would have gone.
-    pub(super) fn query_failed(&mut self, why: String) {
+    pub(super) fn query_failed(&mut self, conn: &str, tab: usize, why: String) {
         let grid = tabs::Grid {
-            from: self.active.clone(),
+            from: conn.to_owned(),
             error: Some(why.clone()),
             ..tabs::Grid::default()
         };
-        self.deliver(grid, why);
+        self.deliver(conn, tab, grid, why);
+    }
+
+    /// A table's columns or indexes, for whatever is on screen: a view
+    /// asked for now, belonging to no query and no tab. Labelled with the
+    /// connection it was read from, which need not be the editor's.
+    pub(super) fn view_arrived(&mut self, conn: &str, r: Result<QueryResult, String>) {
+        let grid = match r {
+            Ok(r) => {
+                self.status = describe(&r);
+                tabs::Grid {
+                    widths: draw::column_widths(&r),
+                    result: r,
+                    from: conn.to_owned(),
+                    ..tabs::Grid::default()
+                }
+            }
+            Err(why) => {
+                self.status.clone_from(&why);
+                tabs::Grid {
+                    from: conn.to_owned(),
+                    error: Some(why),
+                    ..tabs::Grid::default()
+                }
+            }
+        };
+        self.put_grid(grid);
     }
 
     /// Put a finished query's grid in the tab that ran it, and say so.
-    pub(super) fn deliver(&mut self, grid: tabs::Grid, note: String) {
-        let wanted = self.query_tab;
+    fn deliver(&mut self, conn: &str, tab: usize, grid: tabs::Grid, note: String) {
+        // Its connection is not the one on screen: every tab of it is
+        // parked, the one it ran in among them. Drawn here instead, the
+        // rows of the server you had left were labelled as the one you
+        // were on.
+        if conn != self.active {
+            let parked = self
+                .tabs
+                .get_mut(conn)
+                .is_some_and(|t| t.put_grid_parked(tab, grid).is_ok());
+            self.status = if parked {
+                format!("{note} · in {conn} tab {tab}")
+            } else {
+                format!("a result from {conn} was dropped: its tab is gone")
+            };
+            return;
+        }
         let grid = match self.tabs.get_mut(&self.active) {
-            Some(tabs) => match tabs.put_grid(wanted, grid) {
+            Some(tabs) => match tabs.put_grid(tab, grid) {
                 Ok(()) => {
-                    self.status = format!("{note} · in tab {wanted}");
+                    self.status = format!("{note} · in tab {tab}");
                     return;
                 }
                 // it is this tab, or that tab is gone: show it here rather
