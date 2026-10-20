@@ -160,6 +160,14 @@ impl Tabs {
         Ok(())
     }
 
+    /// Drop every parked grid, keeping the text: for a connection whose
+    /// rows came from a server it no longer points at.
+    pub fn clear_grids(&mut self) {
+        for parked in self.parked.values_mut() {
+            parked.grid = Grid::default();
+        }
+    }
+
     /// Take back this connection's current tab, if it has ever had one.
     ///
     /// `None` for a connection never visited, which the caller answers

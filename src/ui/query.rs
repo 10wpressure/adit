@@ -80,9 +80,11 @@ pub(super) fn spawn_query(
             }
         };
         // stopping our read does not stop the server; kill it explicitly
+        let mut still_running = false;
         if cancel.is_cancelled()
             && let Err(e) = db.kill(&id).await
         {
+            still_running = true;
             let unconfirmed = format!("the server may still be running it: {}", reason(&e));
             // a statement that failed on its own keeps its reason: the
             // kill is precautionary there, and its failure is the footnote
@@ -95,6 +97,7 @@ pub(super) fn spawn_query(
             id,
             tab,
             result: out,
+            still_running,
         };
         let _ = tx
             .send(Msg::Work(origin, Work::Query(Box::new(reply))))
@@ -129,6 +132,13 @@ pub(super) fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
 /// with esc, left behind by a switch — is delivered to its own tab.
 pub(super) fn query_replied(app: &mut App, conn: &str, reply: QueryReply) {
     if app.superseded.remove(&reply.id) {
+        // the one thing about it still worth hearing: the newer query's
+        // rows will say nothing about a statement the server kept running
+        if reply.still_running {
+            app.status = format!(
+                "an earlier query on {conn} may still be running: its cancel was not confirmed"
+            );
+        }
         return;
     }
     if app.running.as_ref().is_some_and(|(id, _)| *id == reply.id) {
@@ -247,6 +257,14 @@ impl App {
         // rows of the server you had left were labelled as the one you
         // were on.
         if conn != self.active {
+            // A second database's tabs are parked under its own key but
+            // taken back under its profile's, so rows parked for it would
+            // never be seen again: said, rather than promised.
+            if crate::conn::split_conn(conn).1.is_some() {
+                self.status =
+                    format!("a result from {conn} arrived after you left it, and was not kept");
+                return;
+            }
             let parked = self
                 .tabs
                 .get_mut(conn)

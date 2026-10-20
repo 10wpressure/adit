@@ -190,6 +190,8 @@ pub struct QueryReply {
     /// the tab it was run from, on its own connection
     pub tab: usize,
     pub result: Result<QueryResult, String>,
+    /// it was cancelled and the server did not confirm the kill
+    pub still_running: bool,
 }
 
 /// What could not be listed: a database's schemas (no qualifier) or a

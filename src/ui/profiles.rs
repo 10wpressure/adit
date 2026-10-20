@@ -541,6 +541,16 @@ pub(super) fn profiles_reloaded(app: &mut App, rows: Vec<ProfileRow>) {
     for name in moved {
         app.catalogs.remove(&name);
         app.invalidate(&name);
+        // nor any rows: a grid is kept for its connection now, and these
+        // came from the server it pointed at before
+        for (conn, tabs) in &mut app.tabs {
+            if crate::conn::split_conn(conn).0 == name {
+                tabs.clear_grids();
+            }
+        }
+        if crate::conn::split_conn(&app.active).0 == name {
+            app.clear_grid();
+        }
     }
     app.profiles = rows;
 }

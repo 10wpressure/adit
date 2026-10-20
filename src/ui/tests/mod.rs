@@ -118,6 +118,7 @@ fn query_reply(id: &str, tab: usize, result: Result<QueryResult, String>) -> Wor
         id: id.into(),
         tab,
         result,
+        still_running: false,
     }))
 }
 /// `apply` with a channel nothing reads: these tests assert state, and a

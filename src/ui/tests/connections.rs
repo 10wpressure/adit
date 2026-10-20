@@ -1069,3 +1069,113 @@ async fn a_result_for_a_closed_tab_elsewhere_is_dropped_and_said() {
     assert!(!render(&mut a, 100, 30).contains("orphan"));
     assert!(a.status.contains("dropped"), "{}", a.status);
 }
+
+/// Rows kept for a connection are that server's rows, so a profile edited
+/// to point at another server keeps none — on screen or parked. Returning
+/// to a connection keeps its grid now, and without this it would have
+/// shown the old server's rows under the profile's new target.
+#[tokio::test]
+async fn a_repointed_profile_keeps_no_rows() {
+    for (repoint, kept) in [(true, false), (false, true)] {
+        let mut a = app(Focus::Editor, EditorMode::Normal);
+        let g = a.origin("ch-dev");
+        apply_t(
+            &mut a,
+            Msg::Work(g, query_reply("q1", 1, Ok(rows_of("old-server")))),
+        );
+        assert_eq!(a.result.rows, [["old-server"]]);
+
+        // away to pg-prod, so ch-dev's grid is parked rather than live
+        let g = a.invalidate("pg-prod");
+        apply_t(
+            &mut a,
+            Msg::Work(g, Work::Connected("pg-prod".into(), test_db())),
+        );
+        let mut rows = a.profiles.clone();
+        if repoint {
+            let ch = rows
+                .iter_mut()
+                .find(|p| p.name == "ch-dev")
+                .expect("ch-dev");
+            ch.target = "http://another-server:8123".into();
+        }
+        let g = a.origin(&a.active.clone());
+        apply_t(&mut a, Msg::Work(g, Work::Profiles(rows)));
+
+        let g = a.invalidate("ch-dev");
+        apply_t(
+            &mut a,
+            Msg::Work(g, Work::Connected("ch-dev".into(), test_db())),
+        );
+        assert_eq!(
+            !a.result.rows.is_empty(),
+            kept,
+            "repointed={repoint}: rows {:?}",
+            a.result.rows
+        );
+    }
+}
+
+/// The same, for the grid on screen when the profile is re-pointed.
+#[test]
+fn a_repointed_active_profile_drops_its_grid() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    let g = a.origin("ch-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(g.clone(), query_reply("q1", 1, Ok(rows_of("old-server")))),
+    );
+    let mut rows = a.profiles.clone();
+    rows.iter_mut()
+        .find(|p| p.name == "ch-dev")
+        .expect("ch-dev")
+        .target = "http://another-server:8123".into();
+    apply_t(&mut a, Msg::Work(g, Work::Profiles(rows)));
+    assert!(a.result.rows.is_empty(), "{:?}", a.result.rows);
+}
+
+/// A superseded query's reply is dropped, except for the one thing in it
+/// worth hearing: the server did not confirm it stopped. The newer
+/// query's rows say nothing about a statement still running beside it.
+#[tokio::test]
+async fn a_superseded_query_the_server_kept_running_is_said() {
+    for still_running in [true, false] {
+        let mut a = app(Focus::Editor, EditorMode::Normal);
+        let (tx, _rx) = mpsc::channel::<Msg>(8);
+        start_query(&mut a, &tx, "UPDATE t SET a = 1".into());
+        let old = a.running.as_ref().expect("running").0.clone();
+        let origin = a.origin(&a.active.clone());
+        start_query(&mut a, &tx, "SELECT 2".into());
+
+        let reply = Work::Query(Box::new(QueryReply {
+            id: old,
+            tab: 1,
+            result: Err("cancelled, but the server may still be running it: refused".into()),
+            still_running,
+        }));
+        apply_t(&mut a, Msg::Work(origin, reply));
+
+        assert!(a.running.is_some() && a.result_error.is_none());
+        assert_eq!(
+            a.status.contains("may still be running"),
+            still_running,
+            "still_running={still_running}: {}",
+            a.status
+        );
+    }
+}
+
+/// A second database's tabs are parked under its own key and taken back
+/// under its profile's, so a late result parked for it would never be
+/// seen. Until that is one key, it is said rather than promised.
+#[tokio::test]
+async fn a_late_result_for_a_second_database_is_not_promised() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    let left = a.origin("pg-prod/other");
+    apply_t(
+        &mut a,
+        Msg::Work(left, query_reply("q1", 1, Ok(rows_of("elsewhere")))),
+    );
+    assert!(a.result.rows.is_empty(), "{:?}", a.result.rows);
+    assert!(a.status.contains("not kept"), "{}", a.status);
+}
