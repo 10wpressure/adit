@@ -1689,6 +1689,7 @@ mod lock_tests {
     impl Drop for Gate {
         fn drop(&mut self) {
             self.release();
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
