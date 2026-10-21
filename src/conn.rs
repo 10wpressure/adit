@@ -4,6 +4,21 @@
 //! a VPN it is slow, and with `password_command` it means a GPG prompt each
 //! time. So connections are kept — but not forever, because a laptop that
 //! sleeps with several pools open wakes with several dead ones.
+//!
+//! ## The lock
+//!
+//! The UI shares one `Mutex<Registry>`, and nothing slow happens while it
+//! is held. Opening a connection may run a password helper that waits a
+//! minute for a pinentry; held across that, it kept every other profile
+//! from being switched to, closed or swept. So an open is three steps: a
+//! ticket under the lock, which snapshots what to open and at what access;
+//! the helper and the connect outside it; and a commit under it again,
+//! which inserts only if the ticket is still current and what it
+//! snapshotted is still what the config and the session say. Closing is
+//! the same: an entry leaves the map under the lock and is closed after.
+//! [`acquire`], [`reopen`], [`close`], [`close_idle`], [`close_all`] and
+//! [`adopt`] are those steps over the shared lock; the methods of the same
+//! names are for a caller that owns its registry outright.
 
 use crate::config::{Backend, Config, DefaultAccess, Group, Profile, group_of};
 use crate::db::{Access, Creds, Db};
@@ -11,6 +26,7 @@ use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, watch};
 
 /// How long a connection nobody is using may stay open.
 pub const IDLE_TIMEOUT: Duration = Duration::from_mins(5);
@@ -68,6 +84,62 @@ struct Entry {
     idle_since: Option<Instant>,
 }
 
+/// What an open being waited on ends in, for everyone waiting on it.
+type Outcome = Option<std::result::Result<Arc<Db>, OpenFailed>>;
+
+/// An open in flight. A second request for the same connection waits on
+/// it rather than running the helper a second time.
+struct Pending {
+    id: u64,
+    done: watch::Receiver<Outcome>,
+    /// what it was opened from, to tell whether it still applies
+    configured: Profile,
+    access: Access,
+    swap: bool,
+}
+
+/// Leave to open one connection, taken under the lock and spent under it.
+pub struct Ticket {
+    id: u64,
+    name: String,
+    configured: Profile,
+    /// `configured` with the database this connection is bound to
+    profile: Profile,
+    access: Access,
+    /// an access swap, which replaces the open connection and records the
+    /// session's choice, rather than a first open
+    swap: bool,
+    done: watch::Sender<Outcome>,
+}
+
+/// What a request for a connection found.
+pub enum Prepared {
+    Ready(Arc<Db>),
+    /// another request is opening it; this is its outcome, when it comes
+    Wait(watch::Receiver<Outcome>),
+    Open(Box<Ticket>),
+}
+
+/// An open that failed, shared with whoever waited for it.
+///
+/// Transparent: it says what the error said, and its causes are the
+/// error's causes, so `ServerError` and the `adit:gpg-blocked` check find
+/// in it exactly what they would have found in the original.
+#[derive(Debug, Clone)]
+pub struct OpenFailed(Arc<anyhow::Error>);
+
+impl std::fmt::Display for OpenFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl std::error::Error for OpenFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        (**self.0).source()
+    }
+}
+
 pub struct Registry {
     profiles: BTreeMap<String, Profile>,
     groups: BTreeMap<String, Group>,
@@ -84,6 +156,12 @@ pub struct Registry {
     /// `--read-only` was given. A floor nothing in the session can lift:
     /// not the profile, not `default_access`, not `␣r`.
     locked_read_only: bool,
+    pending: HashMap<String, Pending>,
+    next_ticket: u64,
+    /// the connection the latest switch was to, and that switch's number.
+    /// Switches finish out of order now that one does not wait for
+    /// another, and only the latest may say which connections are idle.
+    active: Option<(String, u64)>,
 }
 
 /// Name a connection: a profile, and on Postgres the database within
@@ -121,6 +199,9 @@ impl Registry {
             open: HashMap::new(),
             session_access: None,
             locked_read_only: false,
+            pending: HashMap::new(),
+            next_ticket: 0,
+            active: None,
         }
     }
 
@@ -177,6 +258,9 @@ impl Registry {
             default_access: DefaultAccess::default(),
             session_access: None,
             locked_read_only: false,
+            pending: HashMap::new(),
+            next_ticket: 0,
+            active: None,
         }
     }
 
@@ -265,7 +349,16 @@ impl Registry {
     /// Only the ones that changed. Closing every connection because one
     /// profile was edited would throw away work nobody asked to lose, and
     /// a profile adit did not touch has no reason to reconnect.
-    pub async fn adopt(&mut self, mut config: Config) -> Vec<String> {
+    pub async fn adopt(&mut self, config: Config) -> Vec<String> {
+        let (names, closing) = self.adopt_detached(config);
+        close_each(closing).await;
+        names
+    }
+
+    /// [`Registry::adopt`] without the closing: the connections it closed
+    /// come back, out of the map, for the caller to close once the lock is
+    /// released.
+    pub fn adopt_detached(&mut self, mut config: Config) -> (Vec<String>, Vec<Arc<Db>>) {
         // a scope set at the start is not widened by editing the file: a
         // profile moved out of the group leaves, one moved in arrives
         if !self.scope.is_empty() {
@@ -307,10 +400,12 @@ impl Registry {
                 .filter(|(name, was)| self.access_for(split_conn(name).0) != *was)
                 .map(|(name, _)| name),
         );
-        for name in &stale {
-            self.close(name).await;
-        }
-        stale
+        // an open still in flight from what was just replaced would insert
+        // a connection to the old settings; commit checks too, but this
+        // stops anyone new waiting on it
+        self.cancel_stale_opens();
+        let closing = stale.iter().filter_map(|n| self.take(n)).collect();
+        (stale, closing)
     }
 
     pub fn rows(&self) -> Vec<ProfileRow> {
@@ -342,13 +437,47 @@ impl Registry {
 
     /// The connection for `name`, opening it if needed. Marks it in use, so
     /// the sweep leaves it alone.
+    ///
+    /// For a registry nobody else holds; the UI's shared one goes through
+    /// [`acquire`], which keeps the open outside the lock.
     pub async fn acquire(&mut self, name: &str) -> Result<Arc<Db>> {
+        match self.prepare(name, false)? {
+            Prepared::Ready(db) => Ok(db),
+            // not reachable without waiting: a pending open is ignored here
+            Prepared::Wait(done) => wait(name, done).await,
+            Prepared::Open(ticket) => {
+                let opened = open(&ticket.name, &ticket.profile, ticket.access).await;
+                let (db, closing) = self.commit(&ticket, opened);
+                close_each(closing).await;
+                db
+            }
+        }
+    }
+
+    /// The first step of opening `name`: the connection if it is open, the
+    /// open already under way if `join` and there is one, or a ticket to
+    /// open it.
+    ///
+    /// The pending open comes first. During an access swap the old
+    /// connection is still in the map — a failed swap must leave it there —
+    /// and handing it out would hand out a pool the swap is about to close.
+    pub fn prepare(&mut self, name: &str, join: bool) -> Result<Prepared> {
+        if let Some(p) = self.pending.get(name) {
+            // an error here is a sender gone without an answer: the open
+            // was abandoned, and waiting on it would be waiting forever
+            if join && p.done.has_changed().is_ok() {
+                return Ok(Prepared::Wait(p.done.clone()));
+            }
+            if p.done.has_changed().is_err() || !p.swap {
+                self.pending.remove(name);
+            }
+        }
         if let Some(entry) = self.open.get_mut(name) {
             entry.idle_since = None;
-            return Ok(entry.db.clone());
+            return Ok(Prepared::Ready(entry.db.clone()));
         }
         let (profile_name, database) = split_conn(name);
-        let mut profile = self
+        let configured = self
             .profiles
             .get(profile_name)
             .with_context(|| format!("unknown profile {profile_name:?}"))?
@@ -356,19 +485,115 @@ impl Registry {
         // the one difference between a profile's connection and one of
         // its other databases, so everything else — the password
         // command, the access level, the verification — is identical
+        let mut profile = configured.clone();
         if let Some(d) = database {
-            profile.database = d.to_owned();
+            d.clone_into(&mut profile.database);
         }
         let access = self.access_for(profile_name);
-        let db = Arc::new(open(name, &profile, access).await?);
-        self.open.insert(
+        Ok(Prepared::Open(Box::new(
+            self.ticket(name, configured, profile, access, false),
+        )))
+    }
+
+    fn ticket(
+        &mut self,
+        name: &str,
+        configured: Profile,
+        profile: Profile,
+        access: Access,
+        swap: bool,
+    ) -> Ticket {
+        self.next_ticket += 1;
+        let (done, waiting) = watch::channel(None);
+        self.pending.insert(
             name.to_owned(),
+            Pending {
+                id: self.next_ticket,
+                done: waiting,
+                configured: configured.clone(),
+                access,
+                swap,
+            },
+        );
+        Ticket {
+            id: self.next_ticket,
+            name: name.to_owned(),
+            configured,
+            profile,
+            access,
+            swap,
+            done,
+        }
+    }
+
+    /// The last step: keep what `ticket` opened, if it still applies.
+    ///
+    /// It does not when the ticket was superseded — the connection closed
+    /// with `x`, the config reloaded, another swap begun — or when what it
+    /// snapshotted is no longer what the config and the session say: a
+    /// writable pool opened before the default was tightened is not let in
+    /// after it. Checked here as well as by those who cancel tickets, so a
+    /// way of changing policy that forgets to cancel cannot get one in.
+    ///
+    /// Returns the connection or why not, and the pools to close once the
+    /// lock is released: the one being replaced, or this one, unwanted.
+    pub fn commit(
+        &mut self,
+        ticket: &Ticket,
+        opened: Result<Db>,
+    ) -> (Result<Arc<Db>>, Vec<Arc<Db>>) {
+        let current = self
+            .pending
+            .get(&ticket.name)
+            .is_some_and(|p| p.id == ticket.id);
+        if current {
+            self.pending.remove(&ticket.name);
+        }
+        let db = match opened {
+            Ok(db) => Arc::new(db),
+            Err(e) => return (Err(failed(ticket, e)), Vec::new()),
+        };
+        if !(current
+            && still_holds(
+                self,
+                &ticket.name,
+                &ticket.configured,
+                ticket.access,
+                ticket.swap,
+            ))
+        {
+            let why = anyhow::anyhow!(
+                "{} changed while it was opening; ⏎ to open it again",
+                ticket.name
+            );
+            return (Err(failed(ticket, why)), vec![db]);
+        }
+        let mut closing = Vec::new();
+        if ticket.swap {
+            // an explicit choice, so it holds for everything opened afterwards
+            self.session_access = Some(ticket.access);
+            // and an open still in flight at the level just left is not let in
+            self.cancel_stale_opens();
+        } else if let Some(entry) = self.open.get_mut(&ticket.name) {
+            // opened meanwhile by a caller that did not wait: one is enough
+            entry.idle_since = None;
+            let kept = entry.db.clone();
+            let _ = ticket.done.send(Some(Ok(kept.clone())));
+            return (Ok(kept), vec![db]);
+        }
+        // the level being left gives its sockets back now rather than
+        // lingering until the idle sweep
+        if let Some(old) = self.open.insert(
+            ticket.name.clone(),
             Entry {
                 db: db.clone(),
                 idle_since: None,
             },
-        );
-        Ok(db)
+        ) {
+            closing.push(old.db);
+        }
+        let _ = ticket.done.send(Some(Ok(db.clone())));
+        (Ok(db), closing)
     }
 
     /// Reopen a profile at a different access level.
@@ -378,6 +603,20 @@ impl Registry {
     /// means the read-only guard is established and confirmed by the same
     /// constructor as always. Switching to read-only really is read-only.
     pub async fn reopen_with(&mut self, name: &str, access: Access) -> Result<Arc<Db>> {
+        let ticket = self.prepare_swap(name, access)?;
+        let opened = open(&ticket.name, &ticket.profile, ticket.access).await;
+        let (db, closing) = self.commit(&ticket, opened);
+        close_each(closing).await;
+        db
+    }
+
+    /// The ticket for [`Registry::reopen_with`].
+    ///
+    /// Opened before anything changes, so a failure leaves everything as
+    /// it was: the old connection open and registered, and no choice
+    /// recorded. Closing first left nothing open, and the UI holding a
+    /// pool that no longer answered, behind a badge saying "still".
+    pub fn prepare_swap(&mut self, name: &str, access: Access) -> Result<Ticket> {
         ensure!(
             !(self.locked_read_only && access == Access::ReadWrite),
             "this run was started with --read-only"
@@ -395,26 +634,45 @@ impl Registry {
             .get(name)
             .cloned()
             .with_context(|| format!("profile {name:?} is not in the config"))?;
-        // Opened before anything changes, so a failure leaves everything as
-        // it was: the old connection open and registered, and no choice
-        // recorded. Closing first left nothing open, and the UI holding a
-        // pool that no longer answered, behind a badge saying "still".
-        let db = Arc::new(open(name, &profile, access).await?);
-        // an explicit choice, so it holds for everything opened afterwards
-        self.session_access = Some(access);
-        let old = self.open.insert(
-            name.to_owned(),
-            Entry {
-                db: db.clone(),
-                idle_since: None,
-            },
-        );
-        // the level being left gives its sockets back now rather than
-        // lingering until the idle sweep
-        if let Some(entry) = old {
-            entry.db.close().await;
+        Ok(self.ticket(name, profile.clone(), profile, access, true))
+    }
+
+    /// Drop the pending opens that no longer apply, so nobody new waits on
+    /// one; their own commit refuses them anyway.
+    fn cancel_stale_opens(&mut self) {
+        let stale: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(name, p)| !still_holds(self, name, &p.configured, p.access, p.swap))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in stale {
+            self.pending.remove(&name);
         }
-        Ok(db)
+    }
+
+    /// A switch to `name`, the `seq`th, has its connection. The latest
+    /// switch starts everything else's idle clock; one overtaken by a later
+    /// switch starts its own, so a connection nobody ended up on is swept.
+    pub fn switched(&mut self, name: &str, seq: u64) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|(_, latest)| *latest > seq)
+        {
+            let active = self.active.as_ref().map(|(n, _)| n.as_str());
+            if active != Some(name)
+                && let Some(entry) = self.open.get_mut(name)
+            {
+                entry.idle_since.get_or_insert_with(Instant::now);
+            }
+            return;
+        }
+        self.active = Some((name.to_owned(), seq));
+        if let Some(entry) = self.open.get_mut(name) {
+            entry.idle_since = None;
+        }
+        self.release_all_but(name);
     }
 
     /// Start the idle clock for everything except the active profile.
@@ -435,13 +693,20 @@ impl Registry {
     /// tree and the caller is responsible for cancelling anything in
     /// flight first.
     pub async fn close(&mut self, name: &str) -> bool {
-        match self.open.remove(name) {
-            Some(entry) => {
-                entry.db.close().await;
+        match self.take(name) {
+            Some(db) => {
+                db.close().await;
                 true
             }
             None => false,
         }
+    }
+
+    /// Take `name` out of the registry, for the caller to close. An open of
+    /// it still in flight is cancelled with it: someone said let go.
+    pub fn take(&mut self, name: &str) -> Option<Arc<Db>> {
+        self.pending.remove(name);
+        self.open.remove(name).map(|e| e.db)
     }
 
     /// Close whatever has been idle too long. Returns the names closed, for
@@ -449,6 +714,12 @@ impl Registry {
     /// silently is indistinguishable from one that was never closed, and the
     /// difference matters when a reopen is going to prompt for a password.
     pub async fn close_idle(&mut self, older_than: Duration) -> Vec<String> {
+        let (names, closing) = self.take_idle(older_than);
+        close_each(closing).await;
+        names
+    }
+
+    pub fn take_idle(&mut self, older_than: Duration) -> (Vec<String>, Vec<Arc<Db>>) {
         let now = Instant::now();
         let stale: Vec<String> = self
             .open
@@ -456,20 +727,126 @@ impl Registry {
             .filter(|(_, e)| e.idle_since.is_some_and(|t| now - t >= older_than))
             .map(|(n, _)| n.clone())
             .collect();
-        for name in &stale {
-            if let Some(entry) = self.open.remove(name) {
-                entry.db.close().await;
-            }
-        }
-        stale
+        let closing = stale
+            .iter()
+            .filter_map(|n| self.open.remove(n).map(|e| e.db))
+            .collect();
+        (stale, closing)
     }
 
     /// Close everything, on the way out.
     pub async fn close_all(&mut self) {
-        for (_, entry) in self.open.drain() {
-            entry.db.close().await;
-        }
+        close_each(self.take_all()).await;
     }
+
+    pub fn take_all(&mut self) -> Vec<Arc<Db>> {
+        self.pending.clear();
+        self.open.drain().map(|(_, e)| e.db).collect()
+    }
+}
+
+/// Whether an open snapshotted as `configured` at `access` is still what
+/// the registry would do for `name`.
+fn still_holds(
+    reg: &Registry,
+    name: &str,
+    configured: &Profile,
+    access: Access,
+    swap: bool,
+) -> bool {
+    let (profile, _) = split_conn(name);
+    if reg.profiles.get(if swap { name } else { profile }) != Some(configured) {
+        return false;
+    }
+    if swap {
+        // a swap is a deliberate choice of level; only what refuses one
+        // outright can overrule it
+        access == Access::ReadOnly || !(reg.locked_read_only || reg.read_only_group(name).is_some())
+    } else {
+        reg.access_for(profile) == access
+    }
+}
+
+/// Tell whoever waited on `ticket` that it failed, and why, and hand the
+/// same error back: everyone gets one error, with one code.
+fn failed(ticket: &Ticket, why: anyhow::Error) -> anyhow::Error {
+    let why = OpenFailed(Arc::new(why));
+    let _ = ticket.done.send(Some(Err(why.clone())));
+    anyhow::Error::new(why)
+}
+
+async fn wait(name: &str, mut done: watch::Receiver<Outcome>) -> Result<Arc<Db>> {
+    let Ok(outcome) = done.wait_for(Option::is_some).await else {
+        anyhow::bail!("the open of {name} this was waiting on was abandoned; ⏎ to try again");
+    };
+    match &*outcome {
+        Some(Ok(db)) => Ok(db.clone()),
+        Some(Err(failed)) => Err(anyhow::Error::new(failed.clone())),
+        None => anyhow::bail!("the open of {name} ended without an answer"),
+    }
+}
+
+async fn close_each(dbs: Vec<Arc<Db>>) {
+    for db in dbs {
+        db.close().await;
+    }
+}
+
+/// [`Registry::acquire`] over the shared lock, held only to take a ticket
+/// and to commit it: the helper and the connect run with it released.
+pub async fn acquire(reg: &Mutex<Registry>, name: &str) -> Result<Arc<Db>> {
+    let prepared = reg.lock().await.prepare(name, true)?;
+    match prepared {
+        Prepared::Ready(db) => Ok(db),
+        Prepared::Wait(done) => wait(name, done).await,
+        Prepared::Open(ticket) => finish(reg, *ticket).await,
+    }
+}
+
+/// [`Registry::reopen_with`] over the shared lock.
+pub async fn reopen(reg: &Mutex<Registry>, name: &str, access: Access) -> Result<Arc<Db>> {
+    let ticket = reg.lock().await.prepare_swap(name, access)?;
+    finish(reg, ticket).await
+}
+
+async fn finish(reg: &Mutex<Registry>, ticket: Ticket) -> Result<Arc<Db>> {
+    let opened = open(&ticket.name, &ticket.profile, ticket.access).await;
+    let (db, closing) = reg.lock().await.commit(&ticket, opened);
+    close_each(closing).await;
+    db
+}
+
+/// [`Registry::close`] over the shared lock.
+pub async fn close(reg: &Mutex<Registry>, name: &str) -> bool {
+    let db = reg.lock().await.take(name);
+    let closed = db.is_some();
+    close_each(db.into_iter().collect()).await;
+    closed
+}
+
+/// [`Registry::close_idle`] over the shared lock.
+pub async fn close_idle(reg: &Mutex<Registry>, older_than: Duration) -> Vec<String> {
+    let (names, closing) = reg.lock().await.take_idle(older_than);
+    close_each(closing).await;
+    names
+}
+
+/// [`Registry::close_all`] over the shared lock.
+pub async fn close_all(reg: &Mutex<Registry>) {
+    let closing = reg.lock().await.take_all();
+    close_each(closing).await;
+}
+
+/// [`Registry::adopt`] over the shared lock, with the rows the new config
+/// gives, taken under the same lock so they match what was adopted.
+pub async fn adopt(reg: &Mutex<Registry>, config: Config) -> (Vec<String>, Vec<ProfileRow>) {
+    let (names, closing, rows) = {
+        let mut guard = reg.lock().await;
+        let (names, closing) = guard.adopt_detached(config);
+        (names, closing, guard.rows())
+    };
+    close_each(closing).await;
+    (names, rows)
 }
 
 /// Resolve the password and connect. The password command runs on a blocking
@@ -1252,5 +1629,279 @@ mod access_tests {
         assert!(std::sync::Arc::ptr_eq(&new, &still.expect("registered")));
         assert_eq!(reg.session_access(), Some(Access::ReadWrite));
         assert!(old_answers.is_err(), "the old pool was left open");
+    }
+}
+
+/// What happens while one open is slow: the helper runs outside the lock,
+/// so everything else carries on, and what it opened is let in only if it
+/// still applies when it finishes.
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// Holds profile `a`'s helper while it is shut, and counts its runs.
+    /// Released on drop: tokio waits for blocking work at shutdown, and a
+    /// failed assert must not leave a helper waiting out its deadline.
+    struct Gate {
+        dir: PathBuf,
+    }
+
+    impl Gate {
+        fn hold(&self) {
+            std::fs::write(self.dir.join("hold"), b"").expect("hold");
+        }
+        fn release(&self) {
+            let _ = std::fs::remove_file(self.dir.join("hold"));
+        }
+        fn runs(&self) -> usize {
+            std::fs::read_to_string(self.dir.join("runs")).map_or(0, |s| s.lines().count())
+        }
+        /// Wait until the helper has started `n` times.
+        async fn started(&self, n: usize) {
+            let waited = tokio::time::timeout(Duration::from_secs(5), async {
+                while self.runs() < n {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(waited.is_ok(), "the helper never started run {n}");
+        }
+    }
+
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    /// `a` opens through a held helper; `b` opens at once. Both are SQLite
+    /// files of their own. `a_url` overrides where `a`'s helper points.
+    fn gated(tag: &str, default: &str, a_url: Option<&str>) -> (Config, Gate) {
+        let dir = std::env::temp_dir().join(format!("adit-lock-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        for f in ["a.db", "b.db"] {
+            std::fs::write(dir.join(f), b"").expect("an empty file is an empty database");
+        }
+        let d = dir.display();
+        let a_url = a_url.map_or_else(|| format!("{d}/a.db"), str::to_owned);
+        let toml = format!(
+            "default_access = \"{default}\"\n\
+             [profiles.a]\nbackend = \"sqlite\"\n\
+             url_command = 'echo run >> {d}/runs; while [ -e {d}/hold ]; do sleep 0.02; done; printf %s {a_url}'\n\
+             [profiles.b]\nbackend = \"sqlite\"\nurl = \"{d}/b.db\"\n"
+        );
+        (toml::from_str(&toml).expect("parse"), Gate { dir })
+    }
+
+    /// The bound every "carries on" below is held to: generous, because
+    /// it is not a latency claim, only proof nothing waited on the helper.
+    const BOUND: Duration = Duration::from_secs(2);
+
+    /// The acceptance case: with `a`'s helper held, an open `b` can be
+    /// taken, closed and swept, and a reload goes through. All of that
+    /// queued behind the open while the lock was held across it.
+    #[tokio::test]
+    async fn a_slow_open_holds_up_nothing_else() {
+        let (cfg, gate) = gated("others", "read-only", None);
+        let reg = Arc::new(Mutex::new(Registry::new(cfg.clone())));
+        let b = acquire(&reg, "b").await.expect("b opens");
+        gate.hold();
+        let slow = tokio::spawn({
+            let reg = reg.clone();
+            async move { acquire(&reg, "a").await }
+        });
+        gate.started(1).await;
+
+        let others = tokio::time::timeout(BOUND, async {
+            let again = acquire(&reg, "b").await.expect("b is still there");
+            assert!(Arc::ptr_eq(&b, &again), "b was opened again");
+            assert!(close(&reg, "b").await, "b was open");
+            let _ = close_idle(&reg, Duration::ZERO).await;
+            let _ = adopt(&reg, cfg).await;
+        })
+        .await;
+        assert!(others.is_ok(), "something waited on a's helper");
+        assert!(!slow.is_finished(), "a's helper was not actually held");
+
+        gate.release();
+        let a = slow.await.expect("joined");
+        assert!(a.as_ref().err().is_none(), "{:?}", a.err());
+        assert!(reg.lock().await.is_open("a"));
+    }
+
+    /// Two requests for one connection while it opens: one helper run,
+    /// one pool, both answered with it.
+    #[tokio::test]
+    async fn two_requests_for_one_connection_open_it_once() {
+        let (cfg, gate) = gated("twice", "read-only", None);
+        let reg = Arc::new(Mutex::new(Registry::new(cfg)));
+        gate.hold();
+        let first = tokio::spawn({
+            let reg = reg.clone();
+            async move { acquire(&reg, "a").await }
+        });
+        gate.started(1).await;
+        let second = tokio::spawn({
+            let reg = reg.clone();
+            async move { acquire(&reg, "a").await }
+        });
+        // long enough for a second helper to have started, were there one
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        gate.release();
+        let first = first.await.expect("joined").expect("opens");
+        let second = second.await.expect("joined").expect("opens");
+        assert!(Arc::ptr_eq(&first, &second), "two pools for one connection");
+        assert_eq!(gate.runs(), 1, "the helper ran for each request");
+    }
+
+    /// Whoever waited on a failed open is told what the opener was: the
+    /// same words and the same code, since the reply on screen may be the
+    /// waiter's.
+    #[tokio::test]
+    async fn everyone_waiting_on_a_failed_open_hears_the_same() {
+        let (cfg, gate) = gated("fails", "read-only", Some("/nonexistent/adit/x.db"));
+        let reg = Arc::new(Mutex::new(Registry::new(cfg)));
+        gate.hold();
+        let first = tokio::spawn({
+            let reg = reg.clone();
+            async move { acquire(&reg, "a").await }
+        });
+        gate.started(1).await;
+        let second = tokio::spawn({
+            let reg = reg.clone();
+            async move { acquire(&reg, "a").await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        gate.release();
+        let Err(first) = first.await.expect("joined") else {
+            panic!("no such file, yet it opened");
+        };
+        let Err(second) = second.await.expect("joined") else {
+            panic!("no such file, yet it opened");
+        };
+        assert_eq!(crate::ui::whole(&first), crate::ui::whole(&second));
+        assert_eq!(
+            crate::db::ServerError::from_error(&first),
+            crate::db::ServerError::from_error(&second)
+        );
+        assert_eq!(gate.runs(), 1);
+    }
+
+    /// A default tightened while `a` was opening writable: what it opened
+    /// is not let in, and the next request opens it read-only.
+    #[tokio::test]
+    async fn a_writable_open_finished_after_tightening_is_not_let_in() {
+        let (loose, gate) = gated("tighten", "read-write", None);
+        let tight = {
+            let mut c = loose.clone();
+            c.default_access = DefaultAccess::ReadOnly;
+            c
+        };
+        let reg = Arc::new(Mutex::new(Registry::new(loose)));
+        gate.hold();
+        let slow = tokio::spawn({
+            let reg = reg.clone();
+            async move { acquire(&reg, "a").await }
+        });
+        gate.started(1).await;
+        let _ = adopt(&reg, tight).await;
+        gate.release();
+        let Err(e) = slow.await.expect("joined") else {
+            panic!("a stale open was handed out");
+        };
+        assert!(
+            format!("{e:#}").contains("changed while it was opening"),
+            "{e:#}"
+        );
+        assert!(!reg.lock().await.is_open("a"), "a stale open was let in");
+        let again = acquire(&reg, "a").await.expect("opens");
+        assert_eq!(again.access(), Access::ReadOnly);
+    }
+
+    /// `x` on a connection still opening lets go of it: the open finishes
+    /// into nothing.
+    #[tokio::test]
+    async fn an_open_closed_while_opening_is_not_kept() {
+        let (cfg, gate) = gated("closed", "read-only", None);
+        let reg = Arc::new(Mutex::new(Registry::new(cfg)));
+        gate.hold();
+        let slow = tokio::spawn({
+            let reg = reg.clone();
+            async move { acquire(&reg, "a").await }
+        });
+        gate.started(1).await;
+        assert!(!close(&reg, "a").await, "nothing was open yet");
+        gate.release();
+        assert!(slow.await.expect("joined").is_err());
+        assert!(!reg.lock().await.is_open("a"));
+    }
+
+    /// Commit checks the policy itself rather than trusting that whatever
+    /// changed it also cancelled the ticket, and hands back what it will
+    /// not keep, for the caller to close.
+    #[tokio::test]
+    async fn commit_rechecks_what_the_ticket_assumed() {
+        let (cfg, _gate) = gated("recheck", "read-write", None);
+        let mut reg = Registry::new(cfg);
+        let Ok(Prepared::Open(ticket)) = reg.prepare("b", true) else {
+            panic!("b is not open, so this is a ticket");
+        };
+        assert_eq!(ticket.access, Access::ReadWrite);
+        // tightened behind the ticket's back: nothing cancels it
+        reg.default_access = DefaultAccess::ReadOnly;
+        let opened = Db::sqlite(&ticket.profile.url, ticket.access).await;
+        let (db, closing) = reg.commit(&ticket, opened);
+        assert!(
+            db.is_err(),
+            "a writable pool went in under a read-only policy"
+        );
+        assert_eq!(closing.len(), 1, "the unwanted pool was not handed back");
+        assert!(!reg.is_open("b"));
+    }
+
+    /// A switch back to a connection whose access swap is under way gets
+    /// the swap's pool, not the one the swap is about to close.
+    #[tokio::test]
+    async fn a_request_during_a_swap_waits_for_the_swap() {
+        let (cfg, gate) = gated("swap", "read-only", None);
+        let reg = Arc::new(Mutex::new(Registry::new(cfg)));
+        let old = acquire(&reg, "a").await.expect("opens");
+        gate.hold();
+        let swap = tokio::spawn({
+            let reg = reg.clone();
+            async move { reopen(&reg, "a", Access::ReadWrite).await }
+        });
+        gate.started(2).await;
+        let back = tokio::spawn({
+            let reg = reg.clone();
+            async move { acquire(&reg, "a").await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let waited = !back.is_finished();
+        gate.release();
+        let new = swap.await.expect("joined").expect("swaps");
+        let back = back.await.expect("joined").expect("answered");
+        assert!(waited, "it was handed the old pool without waiting");
+        assert!(Arc::ptr_eq(&new, &back), "not the swap's pool");
+        assert!(back.query("SELECT 1").await.is_ok(), "handed a closed pool");
+        assert!(
+            old.query("SELECT 1").await.is_err(),
+            "the old pool was left open"
+        );
+    }
+
+    /// Switches finish out of order: a slow one overtaken by a later one
+    /// must not mark the later one's connection idle, and its own is.
+    #[test]
+    fn an_overtaken_switch_does_not_decide_what_is_idle() {
+        let mut reg = Registry::new(Config::default());
+        reg.insert("a", Arc::new(Db::clickhouse_offline()));
+        reg.insert("b", Arc::new(Db::clickhouse_offline()));
+        reg.switched("b", 2);
+        reg.switched("a", 1);
+        let (idle, _) = reg.take_idle(Duration::ZERO);
+        assert_eq!(idle, ["a"], "the active connection went on the idle clock");
     }
 }
