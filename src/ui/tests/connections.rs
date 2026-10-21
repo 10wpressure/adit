@@ -900,6 +900,76 @@ async fn a_failed_swap_leaves_the_ui_and_the_registry_agreeing() {
     assert_eq!(reg.session_access(), None, "the failed choice was kept");
 }
 
+/// Switches no longer wait for one another, so a slow one can answer
+/// after a later one. Only the latest moves you: you asked for `pg-dev`,
+/// then went back to `ch-dev`, and `pg-dev` turning up late must not pull
+/// you off it.
+#[tokio::test]
+async fn a_switch_overtaken_by_a_later_one_moves_nothing() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let reg = Arc::new(Mutex::new(crate::conn::Registry::new(
+        crate::config::Config::default(),
+    )));
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+    crate::ui::profiles::request_switch(&mut a, &reg, &tx, "pg-dev".into());
+    let late = a.origin("pg-dev");
+    crate::ui::profiles::request_switch(&mut a, &reg, &tx, "ch-dev".into());
+    assert_eq!(a.status, "already on ch-dev");
+
+    apply_t(
+        &mut a,
+        Msg::Work(late.clone(), Work::Connected("pg-dev".into(), test_db())),
+    );
+    assert_eq!(a.active, "ch-dev", "the overtaken switch moved you");
+    apply_t(
+        &mut a,
+        Msg::Work(
+            late,
+            Work::SwitchFailed(
+                "pg-dev".into(),
+                "nope".into(),
+                crate::db::ServerError::default(),
+            ),
+        ),
+    );
+    assert_eq!(
+        a.status, "already on ch-dev",
+        "its failure took the status line"
+    );
+}
+
+/// A swap no longer holds up a switch either, so it can finish once you
+/// are elsewhere. Its pool is filed under the connection it swapped, not
+/// the one on screen, and the screen's badge is left alone.
+#[tokio::test]
+async fn a_swap_finished_after_you_left_is_filed_under_its_own_name() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let swapped = a.invalidate("ch-dev");
+    let g = a.invalidate("pg-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Connected("pg-dev".into(), test_db())),
+    );
+    let on_pg = a.dbs["pg-dev"].clone();
+    let level = a.access;
+
+    let new = test_db();
+    apply_t(
+        &mut a,
+        Msg::Work(swapped, Work::Reopened(Access::ReadWrite, new.clone())),
+    );
+    assert_eq!(a.active, "pg-dev");
+    assert!(
+        Arc::ptr_eq(&a.dbs["pg-dev"], &on_pg),
+        "pg-dev was handed ch-dev's pool"
+    );
+    assert!(
+        Arc::ptr_eq(&a.dbs["ch-dev"], &new),
+        "ch-dev did not get its new pool"
+    );
+    assert_eq!(a.access, level, "the badge took ch-dev's level");
+}
+
 fn rows_of(text: &str) -> QueryResult {
     QueryResult {
         columns: vec![("v".into(), "String".into())],

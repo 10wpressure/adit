@@ -87,6 +87,8 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         result_from: "ch-dev".into(),
         result_error: None,
         superseded: HashSet::new(),
+        switch_seq: 0,
+        switching_to: None,
         widths,
         col_offset: 0,
         row: 0,

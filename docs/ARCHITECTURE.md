@@ -272,6 +272,17 @@ are not kept forever either — a laptop that sleeps with several pools open
 wakes with several dead ones — so anything idle for five minutes is closed and
 transparently reopened on next use.
 
+The UI shares the registry behind one lock, and nothing slow happens while it
+is held: a password helper may wait a minute on a pinentry, and held across
+that it kept every other profile from being switched to, closed or swept. An
+open takes a ticket under the lock, runs the helper and the connect outside
+it, and commits under it again only if the ticket is still current and the
+profile and access it snapshotted are still what the config and session say.
+A second request for a connection being opened waits for that open rather
+than running the helper again; closing takes the entry out under the lock and
+closes it after. Switches can therefore finish out of order, so each carries a
+number and only the latest moves the UI or decides what is idle.
+
 Every spawned reply carries the `Generation` it started under, and `apply`
 drops replies from a generation the user has left. Without that, a slow
 catalog fetch lands in the profile switched *to*, showing one engine's

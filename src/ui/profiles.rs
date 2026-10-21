@@ -83,12 +83,9 @@ pub(super) fn save_profile(
         // `create_config` does, so the profile is usable without a restart
         let work = match crate::config::Config::load(&path) {
             Ok(cfg) => {
-                let mut guard = reg.lock().await;
                 // the profile just edited takes its connection with it,
                 // or the next query runs against the settings it replaced
-                let closed = guard.adopt(cfg).await;
-                let rows = guard.rows();
-                drop(guard);
+                let (closed, rows) = crate::conn::adopt(&reg, cfg).await;
                 let _ = tx
                     .send(Msg::Work(origin.clone(), Work::Profiles(rows)))
                     .await;
@@ -129,7 +126,7 @@ async fn test_connection(draft: &crate::config_edit::Draft) -> anyhow::Result<()
 pub(super) fn sweep_idle(reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
     let (reg, tx) = (reg.clone(), tx.clone());
     tokio::spawn(async move {
-        let closed = reg.lock().await.close_idle(IDLE_TIMEOUT).await;
+        let closed = crate::conn::close_idle(&reg, IDLE_TIMEOUT).await;
         if !closed.is_empty() {
             let _ = tx.send(Msg::Closed(closed, ClosedBy::Idle)).await;
         }
@@ -237,7 +234,7 @@ pub(super) fn close_now(app: &mut App, reg: &Arc<Mutex<Registry>>, profile: Stri
         if let (Some(db), Some(running)) = (db, running) {
             cancel_in_flight(&db, Some(running)).await;
         }
-        reg.lock().await.close(&profile).await;
+        crate::conn::close(&reg, &profile).await;
     });
 }
 
@@ -254,6 +251,11 @@ pub(super) fn request_switch(
     // the active connection is a name with nothing behind it, and ⏎ on
     // its row has to reconnect rather than congratulate you on being
     // there already.
+    // counted before "already on": staying put is a choice too, and a
+    // slower switch still on its way must not move you off it
+    app.switch_seq += 1;
+    let seq = app.switch_seq;
+    app.switching_to = Some(name.clone());
     if name == app.active && app.dbs.contains_key(&name) {
         app.status = format!("already on {name}");
         return;
@@ -272,15 +274,15 @@ pub(super) fn request_switch(
 
     let (reg, tx) = (reg.clone(), tx.clone());
     tokio::spawn(async move {
-        let mut guard = reg.lock().await;
-        let work = match guard.acquire(&name).await {
+        // the lock is held only to look and to file: the helper and the
+        // connect run without it, so a slow one holds up nothing else
+        let work = match crate::conn::acquire(&reg, &name).await {
             Ok(db) => {
-                guard.release_all_but(&name);
+                reg.lock().await.switched(&name, seq);
                 Work::Connected(name, db)
             }
             Err(e) => Work::SwitchFailed(name, whole(&e), crate::db::ServerError::from_error(&e)),
         };
-        drop(guard);
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
 }
@@ -367,10 +369,7 @@ pub(super) fn reload_profiles(
     tokio::spawn(async move {
         let work = match crate::config::Config::load(&path) {
             Ok(cfg) => {
-                let mut guard = reg.lock().await;
-                let closed = guard.adopt(cfg).await;
-                let rows = guard.rows();
-                drop(guard);
+                let (closed, rows) = crate::conn::adopt(&reg, cfg).await;
                 let _ = tx.send(Msg::Work(origin, Work::Profiles(rows))).await;
                 // the message the idle sweep sends, so the tree stops
                 // claiming they are open by the path that already knows
@@ -580,12 +579,10 @@ pub(super) fn create_config(
         // the same path a hand-edited file would report it
         let work = match crate::config::Config::load(&path) {
             Ok(cfg) => {
-                let mut guard = reg.lock().await;
                 // nothing to close: this path only runs where there was
                 // no config at all, so no profile has changed under a
                 // connection
-                let _ = guard.adopt(cfg).await;
-                Work::Profiles(guard.rows())
+                Work::Profiles(crate::conn::adopt(&reg, cfg).await.1)
             }
             Err(e) => Work::Status(format!(
                 "wrote it, but could not read it back: {}",
@@ -613,7 +610,7 @@ pub(super) fn reopen(
 
     let (reg, tx, name) = (reg.clone(), tx.clone(), app.active.clone());
     tokio::spawn(async move {
-        let work = match reg.lock().await.reopen_with(&name, access).await {
+        let work = match crate::conn::reopen(&reg, &name, access).await {
             Ok(db) => Work::Reopened(access, db),
             Err(e) => Work::ReopenFailed(access, whole(&e)),
         };

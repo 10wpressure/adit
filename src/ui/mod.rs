@@ -337,6 +337,12 @@ struct App {
     /// it would replace it. A query cancelled any other way — esc, a
     /// switch — still says how that went, in the tab that ran it.
     superseded: HashSet<String>,
+    /// how many switches were asked for, and where the latest one was to.
+    /// They no longer wait for one another, so one to a slow server can
+    /// finish after a later one to a fast server; only the latest moves
+    /// you.
+    switch_seq: u64,
+    switching_to: Option<String>,
     widths: Vec<u16>,
     col_offset: usize,
     /// The selected row and the first one drawn. Owned here rather than left
@@ -679,6 +685,11 @@ impl App {
 
     /// Invalidate everything in flight for one connection, without
     /// disturbing the others.
+    /// Whether a later switch than the one to `name` was asked for.
+    fn overtaken(&self, name: &str) -> bool {
+        self.switching_to.as_deref().is_some_and(|to| to != name)
+    }
+
     fn invalidate(&mut self, profile: &str) -> Origin {
         let next = self.epoch(profile).next();
         self.epochs.insert(profile.to_owned(), next);
@@ -834,6 +845,8 @@ fn build_app(
         result_from: active.to_owned(),
         result_error: None,
         superseded: HashSet::new(),
+        switch_seq: 0,
+        switching_to: None,
         widths: Vec::new(),
         col_offset: 0,
         row: 0,
@@ -997,7 +1010,7 @@ pub async fn run(
     if let Some(db) = app.db() {
         cancel_in_flight(&db, app.running.take()).await;
     }
-    reg.lock().await.close_all().await;
+    crate::conn::close_all(&reg).await;
     Ok(())
 }
 
@@ -1083,9 +1096,19 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             app.busy = app.running.is_some();
             app.status = s;
         }
+        // a switch overtaken by a later one moves nothing: it is open, and
+        // the sweep will close it if you never come back to it
+        Work::Connected(name, _) | Work::SwitchFailed(name, ..) if app.overtaken(&name) => {}
         Work::Connected(name, db) => connected(app, &name, &db, tx),
         Work::SwitchFailed(name, why, server) => switch_failed(app, name, why, &server),
         Work::ListFailed(u) => list_failed(app, &origin.profile, &u),
+        // a swap no longer holds up a switch, so it can finish after you
+        // left: its connection is filed under its own name, and the screen
+        // is someone else's
+        Work::Reopened(_, db) if origin.profile != app.active => {
+            app.dbs.insert(origin.profile, db);
+        }
+        Work::ReopenFailed(..) if origin.profile != app.active => {}
         Work::Reopened(access, db) => {
             app.busy = false;
             app.running = None;
