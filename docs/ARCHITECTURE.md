@@ -456,7 +456,10 @@ connects, and a failed source does not fall back to another.
 
 A command is a string run through `sh -c`, so it may use a pipe or `$HOME`;
 it is the user's own config, which is why who may write it is checked below.
-It runs with stdin closed, a finite timeout and off the UI loop. Trailing
+It runs with stdin closed and off the UI loop, in a process group of its own.
+One finite timeout covers its output as well as its exit: a child still
+holding a pipe shortly after the shell exits is ended with the group, and
+stdout past 64 KiB fails the command. Trailing
 `\n`/`\r` are removed; other whitespace is kept, since it may be part of a
 password. A command that fails reports its stderr, which is how a sandboxed
 GPG is recognised (`adit:gpg-blocked`); its stdout, the secret, is never

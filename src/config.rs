@@ -796,54 +796,115 @@ fn run_secret_command(cmd: &str) -> Result<Secret> {
     run_secret_command_within(cmd, SECRET_TIMEOUT)
 }
 
+/// The most a secret command may print. A password or a url is a line;
+/// this is generous for either and small enough that a command printing
+/// forever is cut off at once rather than read into memory.
+const SECRET_OUTPUT_CAP: usize = 64 * 1024;
+
+/// How long the pipes may stay open once the shell has exited. Whatever
+/// the shell printed is already in them; one still open after this is
+/// held by a child it left behind, which may never close it.
+const PIPE_GRACE: Duration = Duration::from_millis(200);
+
 fn run_secret_command_within(cmd: &str, limit: Duration) -> Result<Secret> {
     use std::process::Stdio;
+    use std::sync::mpsc;
 
-    let mut child = std::process::Command::new("sh")
+    let mut command = std::process::Command::new("sh");
+    command
         .arg("-c")
         .arg(cmd)
         .stdin(Stdio::null()) // a helper that reads stdin waits forever otherwise
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("running: {cmd}"))?;
+        .stderr(Stdio::piped());
+    // A group of its own, so the deadline can end what the shell started,
+    // not only the shell.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command.spawn().with_context(|| format!("running: {cmd}"))?;
 
-    // Polled rather than a blocking wait, because `wait_with_output` has no
-    // deadline and there is no way to interrupt it. The poll also bounds
-    // output as a side effect: a command that floods its pipe blocks on a
-    // full buffer, never exits, and is killed here.
+    // Read on threads and collected here with a timeout, because a read
+    // has no deadline and a descendant that escaped the group can hold a
+    // pipe open forever. A thread stuck on such a pipe is left behind; it
+    // ends when the pipe closes or its next send finds nobody listening.
+    let (tx, rx) = mpsc::channel();
+    if let Some(out) = child.stdout.take() {
+        drain(out, true, tx.clone());
+    }
+    if let Some(err) = child.stderr.take() {
+        drain(err, false, tx);
+    }
+
     let deadline = std::time::Instant::now() + limit;
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut open = 2;
+    let mut exited = None;
+    let mut ended = false;
     let status = loop {
-        if let Some(status) = child.try_wait().context("waiting for the secret command")? {
-            break status;
+        if exited.is_none()
+            && let Some(status) = child.try_wait().context("waiting for the secret command")?
+        {
+            exited = Some((status, std::time::Instant::now()));
         }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait(); // reap it rather than leaving a zombie
-            bail!(
-                "secret command did not finish within {}s: {cmd}\n\
-                 If it needs a passphrase, unlock the store first — adit owns \
-                 the terminal and a prompt cannot reach you here.",
-                limit.as_secs()
-            );
+        let now = std::time::Instant::now();
+        match exited {
+            Some((status, _)) if open == 0 => break status,
+            Some((status, at)) => {
+                // a child holds a pipe: end it, then take what has arrived
+                if !ended && now >= at + PIPE_GRACE {
+                    end_group(&mut child);
+                    ended = true;
+                }
+                if now >= at + 2 * PIPE_GRACE {
+                    break status;
+                }
+            }
+            None if now >= deadline => {
+                end_group(&mut child);
+                let _ = child.wait(); // reap it rather than leaving a zombie
+                bail!(
+                    "secret command did not finish within {}s: {cmd}\n\
+                     If it needs a passphrase, unlock the store first — adit owns \
+                     the terminal and a prompt cannot reach you here.",
+                    limit.as_secs()
+                );
+            }
+            None => {}
         }
-        std::thread::sleep(Duration::from_millis(20));
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok((true, Some(bytes))) => {
+                stdout.extend_from_slice(&bytes);
+                if stdout.len() > SECRET_OUTPUT_CAP {
+                    end_group(&mut child);
+                    let _ = child.wait();
+                    // what it printed is the secret, so none of it is said
+                    bail!(
+                        "secret command printed more than {} KiB, which is no secret: {cmd}",
+                        SECRET_OUTPUT_CAP / 1024
+                    );
+                }
+            }
+            // stderr is only ever a diagnostic: keep its start, keep reading
+            // so a chatty helper does not block on a full pipe
+            Ok((false, Some(bytes))) => {
+                let room = SECRET_OUTPUT_CAP.saturating_sub(stderr.len());
+                stderr.extend_from_slice(&bytes[..bytes.len().min(room)]);
+            }
+            Ok((_, None)) => open -= 1,
+            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {}
+        }
     };
 
-    let out = child
-        .wait_with_output()
-        .with_context(|| format!("reading output of: {cmd}"))?;
-    let out = std::process::Output { status, ..out };
-    if !out.status.success() {
+    if !status.success() {
         // stderr may name the secret store entry; the value itself is not here
-        let err = String::from_utf8_lossy(&out.stderr);
-        let said = format!("secret command failed ({}): {}", out.status, err.trim());
+        let err = String::from_utf8_lossy(&stderr);
+        let said = format!("secret command failed ({status}): {}", err.trim());
         if GpgBlocked::seen_in(&err) {
             return Err(GpgBlocked { said }.into());
         }
         bail!(said);
     }
-    let v = String::from_utf8(out.stdout)
+    let v = String::from_utf8(stdout)
         .context("secret command produced non-utf8 output")?
         .trim_end_matches(['\n', '\r'])
         .to_string();
@@ -851,6 +912,42 @@ fn run_secret_command_within(cmd: &str, limit: Duration) -> Result<Secret> {
         bail!("secret command produced no output: {cmd}");
     }
     Ok(Secret(v))
+}
+
+/// Read `pipe` on a thread of its own, sending each chunk tagged with
+/// whether it is stdout, then `None` once it closes or fails.
+fn drain(
+    mut pipe: impl std::io::Read + Send + 'static,
+    is_stdout: bool,
+    tx: std::sync::mpsc::Sender<(bool, Option<Vec<u8>>)>,
+) {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send((is_stdout, Some(buf[..n].to_vec()))).is_err() {
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send((is_stdout, None));
+    });
+}
+
+/// End the helper and everything still in its process group. Errors are
+/// ignored: by now some or all of them may have exited already.
+fn end_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    let _ = rustix::process::kill_process_group(
+        rustix::process::Pid::from_child(child),
+        rustix::process::Signal::KILL,
+    );
+    let _ = child.kill();
 }
 
 /// A secret command that failed because GPG was kept away from its home
@@ -1203,6 +1300,124 @@ gpg: decryption failed: No secret key";
         let s = run_secret_command_within("printf hunter2", Duration::from_secs(5))
             .expect("a fast command must succeed");
         assert_eq!(s.expose(), "hunter2");
+    }
+
+    /// Run `cmd` with `$PIDS` naming a file its background children write
+    /// their pids to, and return the result, how long it took, and those
+    /// pids.
+    fn with_children(
+        tag: &str,
+        cmd: &str,
+        limit: Duration,
+    ) -> (Result<Secret>, Duration, Vec<String>) {
+        let pids = std::env::temp_dir().join(format!("adit-{tag}-{}.pids", std::process::id()));
+        let _ = std::fs::remove_file(&pids);
+        let cmd = cmd.replace("$PIDS", &pids.display().to_string());
+        let start = std::time::Instant::now();
+        let r = run_secret_command_within(&cmd, limit);
+        let took = start.elapsed();
+        let found = std::fs::read_to_string(&pids).unwrap_or_default();
+        let _ = std::fs::remove_file(&pids);
+        (
+            r,
+            took,
+            found.split_whitespace().map(String::from).collect(),
+        )
+    }
+
+    /// True once none of `pids` is running. An orphan is reaped by init,
+    /// so give that a moment rather than flaking on it.
+    fn all_gone(pids: &[String]) -> bool {
+        (0..50).any(|_| {
+            let alive = pids.iter().any(|p| {
+                std::process::Command::new("kill")
+                    .args(["-0", p])
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            });
+            if alive {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            !alive
+        })
+    }
+
+    /// The shell exits having printed the secret, but a child it left
+    /// behind still holds stdout. Waiting for that pipe to close is
+    /// waiting for the child, which may be never.
+    #[test]
+    fn a_child_holding_stdout_does_not_hold_up_the_secret() {
+        let (r, took, pids) = with_children(
+            "stdout",
+            "sleep 9 & echo $! > $PIDS; printf hunter2",
+            Duration::from_secs(3),
+        );
+        assert_eq!(r.expect("the shell succeeded").expose(), "hunter2");
+        assert!(took < Duration::from_secs(2), "it waited {took:?}");
+        assert_eq!(pids.len(), 1, "the child's pid was recorded");
+        assert!(all_gone(&pids), "the child was left running: {pids:?}");
+    }
+
+    #[test]
+    fn a_child_holding_stderr_does_not_hold_up_the_secret() {
+        let (r, took, pids) = with_children(
+            "stderr",
+            "sleep 9 >/dev/null & echo $! > $PIDS; printf hunter2",
+            Duration::from_secs(3),
+        );
+        assert_eq!(r.expect("the shell succeeded").expose(), "hunter2");
+        assert!(took < Duration::from_secs(2), "it waited {took:?}");
+        assert_eq!(pids.len(), 1, "the child's pid was recorded");
+        assert!(all_gone(&pids), "the child was left running: {pids:?}");
+    }
+
+    /// A child in a process group of its own is out of adit's reach, and
+    /// may hold stdout as long as it likes. The secret the shell printed
+    /// still arrives, on time.
+    #[test]
+    fn a_child_out_of_reach_does_not_hold_up_the_secret() {
+        let (r, took, pids) = with_children(
+            "escaped",
+            "set -m; sleep 9 & echo $! > $PIDS; printf hunter2",
+            Duration::from_secs(3),
+        );
+        // adit cannot end this one, so the test does
+        for p in &pids {
+            let _ = std::process::Command::new("kill").arg(p).status();
+        }
+        assert_eq!(r.expect("the shell succeeded").expose(), "hunter2");
+        assert!(took < Duration::from_secs(2), "it waited {took:?}");
+        assert_eq!(pids.len(), 1, "the child's pid was recorded");
+    }
+
+    /// Killing the shell at the deadline is not enough: its children keep
+    /// running, holding a pipe nobody reads.
+    #[test]
+    fn a_helper_past_its_deadline_leaves_no_children() {
+        let (r, took, pids) = with_children(
+            "deadline",
+            "sleep 9 & echo $! > $PIDS; sleep 9",
+            Duration::from_millis(300),
+        );
+        let e = r.expect_err("the shell was still running");
+        assert!(format!("{e:#}").contains("did not finish"), "{e:#}");
+        assert!(took < Duration::from_secs(2), "it waited {took:?}");
+        assert_eq!(pids.len(), 1, "the child's pid was recorded");
+        assert!(all_gone(&pids), "the child was left running: {pids:?}");
+    }
+
+    /// A secret is a line, not a stream: a helper that never stops writing
+    /// is cut off and said to be one, rather than read into memory until
+    /// the deadline.
+    #[test]
+    fn a_helper_that_floods_is_cut_off() {
+        let start = std::time::Instant::now();
+        let e = run_secret_command_within("yes", Duration::from_secs(5))
+            .expect_err("endless output is not a secret");
+        assert!(format!("{e:#}").contains("more than"), "{e:#}");
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(2), "it waited {took:?}");
     }
 
     fn scratch(tag: &str) -> PathBuf {
