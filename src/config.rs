@@ -827,12 +827,14 @@ fn run_secret_command_within(cmd: &str, limit: Duration) -> Result<Secret> {
     // has no deadline and a descendant that escaped the group can hold a
     // pipe open forever. A thread stuck on such a pipe is left behind; it
     // ends when the pipe closes or its next send finds nobody listening.
+    // `tx` is kept here so the channel never disconnects: with both pipes
+    // closed and the shell still running, the wait below must still wait.
     let (tx, rx) = mpsc::channel();
     if let Some(out) = child.stdout.take() {
         drain(out, true, tx.clone());
     }
     if let Some(err) = child.stderr.take() {
-        drain(err, false, tx);
+        drain(err, false, tx.clone());
     }
 
     let deadline = std::time::Instant::now() + limit;
@@ -840,6 +842,7 @@ fn run_secret_command_within(cmd: &str, limit: Duration) -> Result<Secret> {
     let mut open = 2;
     let mut exited = None;
     let mut ended = false;
+    let mut give_up = None;
     let status = loop {
         if exited.is_none()
             && let Some(status) = child.try_wait().context("waiting for the secret command")?
@@ -856,6 +859,11 @@ fn run_secret_command_within(cmd: &str, limit: Duration) -> Result<Secret> {
                     ended = true;
                 }
                 if now >= at + 2 * PIPE_GRACE {
+                    give_up = Some(status);
+                }
+                // and a child out of reach that never stops writing is not
+                // read forever
+                if now >= at + 3 * PIPE_GRACE {
                     break status;
                 }
             }
@@ -871,7 +879,13 @@ fn run_secret_command_within(cmd: &str, limit: Duration) -> Result<Secret> {
             }
             None => {}
         }
-        match rx.recv_timeout(Duration::from_millis(20)) {
+        // giving up on a held pipe still takes what is already queued
+        let wait = if give_up.is_some() {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(20)
+        };
+        match rx.recv_timeout(wait) {
             Ok((true, Some(bytes))) => {
                 stdout.extend_from_slice(&bytes);
                 if stdout.len() > SECRET_OUTPUT_CAP {
@@ -891,13 +905,26 @@ fn run_secret_command_within(cmd: &str, limit: Duration) -> Result<Secret> {
                 stderr.extend_from_slice(&bytes[..bytes.len().min(room)]);
             }
             Ok((_, None)) => open -= 1,
-            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {}
+            Err(_) => {
+                if let Some(status) = give_up {
+                    break status;
+                }
+            }
         }
     };
+    secret_from(cmd, status, stdout, &stderr)
+}
 
+/// What a finished secret command said: its trimmed stdout, or why not.
+fn secret_from(
+    cmd: &str,
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: &[u8],
+) -> Result<Secret> {
     if !status.success() {
         // stderr may name the secret store entry; the value itself is not here
-        let err = String::from_utf8_lossy(&stderr);
+        let err = String::from_utf8_lossy(stderr);
         let said = format!("secret command failed ({status}): {}", err.trim());
         if GpgBlocked::seen_in(&err) {
             return Err(GpgBlocked { said }.into());
