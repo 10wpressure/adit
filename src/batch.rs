@@ -17,9 +17,17 @@
 //!
 //! - `'…'` everywhere, `''` doubling a quote; a backslash escapes on MySQL
 //!   and `ClickHouse`, and on Postgres only in an `E'…'` string
-//! - `"…"` and `` `…` `` quoted names (and strings, on MySQL)
-//! - `-- …` and `/* … */` comments everywhere, `# …` on MySQL
+//! - `"…"` and `` `…` `` quoted names (and strings, on MySQL), and `[…]`
+//!   names on SQLite, which end at the first `]`
+//! - `-- …` comments everywhere, though on MySQL only before whitespace:
+//!   there `2--1` is two minus minus one
+//! - `# …` comments on MySQL, and on `ClickHouse` before a space or `!`
+//! - `/* … */` comments everywhere, nesting on Postgres and `ClickHouse`
 //! - `$tag$ … $tag$` bodies on Postgres
+//!
+//! A body with `;` inside it that is not quoted — a SQLite trigger's
+//! `BEGIN … END`, a Postgres `BEGIN ATOMIC` function — is split, wrongly;
+//! recognising those needs keywords, not a lexer.
 
 use adit::config::Backend;
 
@@ -27,8 +35,10 @@ use adit::config::Backend;
 /// `;` or a comment on its own does not count as one.
 pub fn split(sql: &str, backend: Backend) -> Vec<String> {
     let backslash = matches!(backend, Backend::MySql | Backend::ClickHouse);
-    let hash_comments = backend == Backend::MySql;
+    let mysql = backend == Backend::MySql;
     let dollar = backend == Backend::Postgres;
+    let nesting = matches!(backend, Backend::Postgres | Backend::ClickHouse);
+    let brackets = backend == Backend::Sqlite;
     let c: Vec<char> = sql.chars().collect();
     let mut out = Vec::new();
     let (mut start, mut i) = (0, 0);
@@ -37,14 +47,24 @@ pub fn split(sql: &str, backend: Backend) -> Vec<String> {
     let mut code = false;
     while i < c.len() {
         match c[i] {
-            '-' if c.get(i + 1) == Some(&'-') => i = line_end(&c, i),
-            '#' if hash_comments => i = line_end(&c, i),
-            '/' if c.get(i + 1) == Some(&'*') => {
-                i += 2;
-                while i < c.len() && !(c[i] == '*' && c.get(i + 1) == Some(&'/')) {
-                    i += 1;
-                }
-                i = (i + 2).min(c.len());
+            '-' if c.get(i + 1) == Some(&'-')
+                && (!mysql
+                    || c.get(i + 2)
+                        .is_none_or(|n| n.is_whitespace() || n.is_control())) =>
+            {
+                i = line_end(&c, i);
+            }
+            '#' if mysql => i = line_end(&c, i),
+            '#' if backend == Backend::ClickHouse && matches!(c.get(i + 1), Some(' ' | '!')) => {
+                i = line_end(&c, i);
+            }
+            '/' if c.get(i + 1) == Some(&'*') => i = comment_end(&c, i, nesting),
+            '[' if brackets => {
+                i = c[i..]
+                    .iter()
+                    .position(|&n| n == ']')
+                    .map_or(c.len(), |j| i + j + 1);
+                code = true;
             }
             q @ ('\'' | '"' | '`') => {
                 // E'…' is Postgres's escape-string syntax
@@ -81,6 +101,28 @@ fn line_end(c: &[char], mut i: usize) -> usize {
         i += 1;
     }
     i
+}
+
+/// Past the end of the `/* … */` comment opening at `i`, counting any
+/// opened inside it when the engine nests them; an unclosed one runs to
+/// the end.
+fn comment_end(c: &[char], i: usize, nesting: bool) -> usize {
+    let (mut depth, mut j) = (1, i + 2);
+    while j < c.len() {
+        if c[j] == '*' && c.get(j + 1) == Some(&'/') {
+            depth -= 1;
+            j += 2;
+            if depth == 0 {
+                return j;
+            }
+        } else if nesting && c[j] == '/' && c.get(j + 1) == Some(&'*') {
+            depth += 1;
+            j += 2;
+        } else {
+            j += 1;
+        }
+    }
+    c.len()
 }
 
 /// Past the closing quote of the string or name opening at `i`.
@@ -180,6 +222,73 @@ mod tests {
             split(r"SELECT 'a\';b'; SELECT 2", Backend::ClickHouse).len(),
             2
         );
+    }
+
+    /// SQLite takes `[…]` as a quoted name, as SQL Server does; elsewhere a
+    /// bracket is an array or a syntax error, never a quote.
+    #[test]
+    fn sqlite_brackets_quote_a_name() {
+        let lite = |s| split(s, Backend::Sqlite);
+        assert_eq!(lite("SELECT 1 AS [a;b]"), ["SELECT 1 AS [a;b]"]);
+        assert_eq!(
+            lite("SELECT 1 AS [a;b]; SELECT 2 AS normal"),
+            ["SELECT 1 AS [a;b]", "SELECT 2 AS normal"]
+        );
+        // `]` ends it outright: there is no doubling or escape inside
+        assert_eq!(lite("SELECT [x'] ; SELECT 2"), ["SELECT [x']", "SELECT 2"]);
+        assert_eq!(pg("SELECT ARRAY[1;2]").len(), 2, "not a quote on Postgres");
+    }
+
+    /// Postgres and `ClickHouse` nest block comments, as the standard says;
+    /// MySQL and SQLite end one at the first `*/`.
+    #[test]
+    fn block_comments_nest_where_the_engine_nests_them() {
+        let sql = "SELECT /* outer /* inner */ ; outer */ 1; SELECT 2";
+        let nested = ["SELECT /* outer /* inner */ ; outer */ 1", "SELECT 2"];
+        assert_eq!(pg(sql), nested);
+        assert_eq!(split(sql, Backend::ClickHouse), nested);
+        let flat = "SELECT /* a /* b */ 1; SELECT 2";
+        assert_eq!(
+            split(flat, Backend::MySql),
+            ["SELECT /* a /* b */ 1", "SELECT 2"]
+        );
+        assert_eq!(split(flat, Backend::Sqlite).len(), 2);
+        assert_eq!(
+            pg("/* a /* b */ ; */"),
+            Vec::<String>::new(),
+            "comment only"
+        );
+    }
+
+    /// MySQL wants whitespace after `--` for it to be a comment, so
+    /// `2--1` is two minus minus one. Everyone else comments it out.
+    #[test]
+    fn a_double_dash_is_a_comment_where_the_engine_says_so() {
+        assert_eq!(
+            split("SELECT 2--1; SELECT 3", Backend::MySql),
+            ["SELECT 2--1", "SELECT 3"]
+        );
+        assert_eq!(
+            split("SELECT 2 -- x;y\n; SELECT 3", Backend::MySql),
+            ["SELECT 2 -- x;y", "SELECT 3"]
+        );
+        assert_eq!(
+            split("SELECT 2 --\tx;y\n; SELECT 3", Backend::MySql).len(),
+            2,
+            "a tab is whitespace too"
+        );
+        assert_eq!(pg("SELECT 2--1; SELECT 3"), ["SELECT 2--1; SELECT 3"]);
+    }
+
+    /// `ClickHouse` takes `#` as a comment only before a space or `!`.
+    #[test]
+    fn clickhouse_hash_comments() {
+        let ch = |s| split(s, Backend::ClickHouse);
+        assert_eq!(
+            ch("SELECT 1 # x;y\n; SELECT 2"),
+            ["SELECT 1 # x;y", "SELECT 2"]
+        );
+        assert_eq!(ch("SELECT 1 #! x;y\n; SELECT 2").len(), 2);
     }
 
     #[test]

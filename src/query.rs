@@ -890,6 +890,40 @@ mod tests {
         assert_eq!(csv.code, USAGE);
     }
 
+    /// A `;` in a SQLite `[…]` name is part of the name: one statement,
+    /// with its column named as written, and in a batch the statements
+    /// around it are the ones the script has. A plain `SELECT 1; SELECT 2`
+    /// is still refused without `--batch`, in the test above.
+    #[tokio::test]
+    async fn a_semicolon_in_a_bracketed_name_does_not_split() {
+        let (cfg, dir) = lite("brackets", None);
+        let one = execute(cfg.clone(), ok(&["-p", "lite", "SELECT 1 AS [a;b]"])).await;
+        let two = execute(
+            cfg,
+            ok(&[
+                "-p",
+                "lite",
+                "--batch",
+                "SELECT 1 AS [a;b]; SELECT 2 AS normal",
+            ]),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(one.code, OK, "{}", one.data);
+        let v: serde_json::Value = serde_json::from_str(&one.data).expect("json");
+        assert_eq!(v["columns"][0]["name"], "a;b", "{v}");
+        assert_eq!(two.code, OK, "{}", two.data);
+        let v: serde_json::Value = serde_json::from_str(&two.data).expect("json");
+        let sql: Vec<&str> = v["statements"]
+            .as_array()
+            .expect("statements")
+            .iter()
+            .map(|s| s["sql"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(sql, ["SELECT 1 AS [a;b]", "SELECT 2 AS normal"], "{v}");
+        assert_eq!(v["failed"], 0, "{v}");
+    }
+
     /// A config that will not load, through the real path: exit 2 and an
     /// `adit:config` object on stdout under `-f json`. It used to print to
     /// stderr and return before any output was built.
