@@ -278,6 +278,12 @@ mod tests {
             "a tab is whitespace too"
         );
         assert_eq!(pg("SELECT 2--1; SELECT 3"), ["SELECT 2--1; SELECT 3"]);
+        assert_eq!(
+            split("--\n-- a;b", Backend::MySql),
+            Vec::<String>::new(),
+            "comment only"
+        );
+        assert_eq!(split("SELECT 1 --", Backend::MySql), ["SELECT 1 --"]);
     }
 
     /// `ClickHouse` takes `#` as a comment only before a space or `!`.
