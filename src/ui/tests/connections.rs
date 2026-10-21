@@ -915,6 +915,7 @@ async fn a_switch_overtaken_by_a_later_one_moves_nothing() {
     let late = a.origin("pg-dev");
     crate::ui::profiles::request_switch(&mut a, &reg, &tx, "ch-dev".into());
     assert_eq!(a.status, "already on ch-dev");
+    assert!(!a.busy, "the overtaken switch's spinner was left going");
 
     apply_t(
         &mut a,
@@ -936,6 +937,41 @@ async fn a_switch_overtaken_by_a_later_one_moves_nothing() {
         a.status, "already on ch-dev",
         "its failure took the status line"
     );
+}
+
+/// The registry hears where every switch left you, not only the ones that
+/// opened something: staying put, or a switch that failed, leaves you on
+/// the connection you were on, and a slower switch finishing afterwards
+/// must not put that one on the idle clock.
+#[tokio::test]
+async fn every_switch_tells_the_registry_where_it_left_you() {
+    for (tag, to) in [("stayed", "ch-dev"), ("failed", "pg-dev")] {
+        let mut a = app(Focus::Catalog, EditorMode::Normal);
+        let mut reg = crate::conn::Registry::new(crate::config::Config::default());
+        reg.insert("ch-dev", a.dbs["ch-dev"].clone());
+        reg.insert("slow", test_db());
+        let reg = Arc::new(Mutex::new(reg));
+        let (tx, mut rx) = mpsc::channel::<Msg>(8);
+        // `pg-dev` is in no config, so its open fails at once
+        crate::ui::profiles::request_switch(&mut a, &reg, &tx, to.into());
+        drop(tx);
+        while let Some(msg) = rx.recv().await {
+            apply_t(&mut a, msg);
+        }
+        // the "already on" report is spawned with nothing to wait on
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            if reg.lock().await.switched_to().is_some() {
+                break;
+            }
+        }
+        // a switch to `slow` asked for before this one, finishing now
+        let mut reg = reg.lock().await;
+        reg.switched("slow", 0);
+        let (idle, _) = reg.take_idle(std::time::Duration::ZERO);
+        assert_eq!(idle, ["slow"], "{tag}: the connection you are on went idle");
+        assert_eq!(a.active, "ch-dev", "{tag}");
+    }
 }
 
 /// A swap no longer holds up a switch either, so it can finish once you

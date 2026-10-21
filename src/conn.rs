@@ -115,8 +115,9 @@ pub struct Ticket {
 /// What a request for a connection found.
 pub enum Prepared {
     Ready(Arc<Db>),
-    /// another request is opening it; this is its outcome, when it comes
-    Wait(watch::Receiver<Outcome>),
+    /// another request is opening it; this is its outcome, when it comes,
+    /// and whether that open is an access swap
+    Wait(watch::Receiver<Outcome>, bool),
     Open(Box<Ticket>),
 }
 
@@ -444,7 +445,7 @@ impl Registry {
         match self.prepare(name, false)? {
             Prepared::Ready(db) => Ok(db),
             // not reachable without waiting: a pending open is ignored here
-            Prepared::Wait(done) => wait(name, done).await,
+            Prepared::Wait(done, _) => wait(name, done).await,
             Prepared::Open(ticket) => {
                 let opened = open(&ticket.name, &ticket.profile, ticket.access).await;
                 let (db, closing) = self.commit(&ticket, opened);
@@ -466,7 +467,7 @@ impl Registry {
             // an error here is a sender gone without an answer: the open
             // was abandoned, and waiting on it would be waiting forever
             if join && p.done.has_changed().is_ok() {
-                return Ok(Prepared::Wait(p.done.clone()));
+                return Ok(Prepared::Wait(p.done.clone(), p.swap));
             }
             if p.done.has_changed().is_err() || !p.swap {
                 self.pending.remove(name);
@@ -637,6 +638,11 @@ impl Registry {
         Ok(self.ticket(name, profile.clone(), profile, access, true))
     }
 
+    /// Where the latest switch left you, as far as the registry knows.
+    pub fn switched_to(&self) -> Option<&str> {
+        self.active.as_ref().map(|(n, _)| n.as_str())
+    }
+
     /// Drop the pending opens that no longer apply, so nobody new waits on
     /// one; their own commit refuses them anyway.
     fn cancel_stale_opens(&mut self) {
@@ -798,7 +804,18 @@ pub async fn acquire(reg: &Mutex<Registry>, name: &str) -> Result<Arc<Db>> {
     let prepared = reg.lock().await.prepare(name, true)?;
     match prepared {
         Prepared::Ready(db) => Ok(db),
-        Prepared::Wait(done) => wait(name, done).await,
+        // A swap that fails leaves the connection it started on, so its
+        // failure is not this request's: ask again, and that is what comes
+        // back. A first open that fails is final; asking again would run
+        // the helper a second time.
+        Prepared::Wait(done, true) => match wait(name, done).await {
+            Ok(db) => Ok(db),
+            Err(e) => match reg.lock().await.prepare(name, true)? {
+                Prepared::Ready(db) => Ok(db),
+                _ => Err(e),
+            },
+        },
+        Prepared::Wait(done, false) => wait(name, done).await,
         Prepared::Open(ticket) => finish(reg, *ticket).await,
     }
 }
@@ -1890,6 +1907,35 @@ mod lock_tests {
             old.query("SELECT 1").await.is_err(),
             "the old pool was left open"
         );
+    }
+
+    /// The twin, with a swap that fails: it leaves the connection it started
+    /// on, so the request that waited for it gets that one, not its error.
+    #[tokio::test]
+    async fn a_request_during_a_failed_swap_gets_the_old_pool() {
+        let (cfg, gate) = gated("swapfail", "read-only", None);
+        let reg = Arc::new(Mutex::new(Registry::new(cfg)));
+        let old = acquire(&reg, "a").await.expect("opens");
+        gate.hold();
+        let swap = tokio::spawn({
+            let reg = reg.clone();
+            async move { reopen(&reg, "a", Access::ReadWrite).await }
+        });
+        gate.started(2).await;
+        let back = tokio::spawn({
+            let reg = reg.clone();
+            async move { acquire(&reg, "a").await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // the swap's open will find no file
+        std::fs::rename(gate.dir.join("a.db"), gate.dir.join("moved.db")).expect("move");
+        gate.release();
+        assert!(swap.await.expect("joined").is_err(), "the file is gone");
+        let Ok(back) = back.await.expect("joined") else {
+            panic!("it was handed the failed swap's error");
+        };
+        assert!(Arc::ptr_eq(&old, &back), "not the pool the swap left");
+        assert!(back.query("SELECT 1").await.is_ok(), "handed a closed pool");
     }
 
     /// Switches finish out of order: a slow one overtaken by a later one

@@ -256,8 +256,17 @@ pub(super) fn request_switch(
     app.switch_seq += 1;
     let seq = app.switch_seq;
     app.switching_to = Some(name.clone());
+    // and the registry hears of every switch, whatever its outcome, with
+    // where it left you: a slower one finishing afterwards must not mark
+    // that connection idle
+    let staying = app.active.clone();
     if name == app.active && app.dbs.contains_key(&name) {
         app.status = format!("already on {name}");
+        // a switch still on its way was overtaken by this one, and it was
+        // what kept the spinner going
+        app.busy = app.running.is_some();
+        let reg = reg.clone();
+        tokio::spawn(async move { reg.lock().await.switched(&name, seq) });
         return;
     }
 
@@ -281,7 +290,10 @@ pub(super) fn request_switch(
                 reg.lock().await.switched(&name, seq);
                 Work::Connected(name, db)
             }
-            Err(e) => Work::SwitchFailed(name, whole(&e), crate::db::ServerError::from_error(&e)),
+            Err(e) => {
+                reg.lock().await.switched(&staying, seq);
+                Work::SwitchFailed(name, whole(&e), crate::db::ServerError::from_error(&e))
+            }
         };
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
