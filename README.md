@@ -254,10 +254,11 @@ in the shape a single result has (or its `error` object), each with its
 comments and Postgres `$$` bodies, by each engine's own rules — and, as
 `sqlite3` and psql count them, not inside a SQLite `CREATE TRIGGER … BEGIN
 … END`, a Postgres `BEGIN ATOMIC` body, or Postgres parentheses. A MySQL
-stored program with `BEGIN`, `IF` or a loop in it cannot be split from its
-text (mysql itself needs `DELIMITER`), so followed by anything it is
-refused whole, before anything runs. Without `--batch`, more than one
-statement is refused rather than half-run.
+stored program with `BEGIN`, `IF`, `CASE` or a loop in it cannot be split
+from its text (mysql itself needs `DELIMITER`), so followed by anything it
+is refused whole, before anything runs — even a `RETURN CASE …` or
+`RETURN IF(…)` that would have split cleanly, rather than guess. Without
+`--batch`, more than one statement is refused rather than half-run.
 
 The catalog has three commands of its own, so nobody has to read the
 config or write `information_schema` queries, differently for each engine:
