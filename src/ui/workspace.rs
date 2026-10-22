@@ -27,6 +27,17 @@
 //! buffer rather than copying it — so if `j` changed `active`, scrolling
 //! the tree would carry your half-written query to another database.
 //! `active` changes only on a deliberate action.
+//!
+//! ## The cursor holds a row, not a number
+//!
+//! The list is rebuilt every frame, and a reply for a background
+//! connection can add or take rows above the cursor. Keeping the cursor's
+//! number moved it onto whatever slid into that place, so `⏎`, `e` or `x`
+//! acted on a connection nobody had pointed at. Each row carries a
+//! `RowId` built with it — the catalog has already changed by the time the
+//! list is rebuilt, so an old `Node(i)` cannot be looked up again — and
+//! the cursor goes back to the row with the same id. See `Workspace::follow`
+//! for where it goes when that row is gone.
 
 use super::catalog::{Catalog, Node};
 use super::filter::Filter;
@@ -46,10 +57,53 @@ pub enum RowKind {
     Node(usize),
 }
 
+/// What a row is, wherever it is drawn: the thing the cursor holds on to
+/// while the list changes under it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RowId {
+    Group(String),
+    Connection(String),
+    Node {
+        profile: String,
+        /// `Node::key`
+        key: Vec<String>,
+        /// a table and a schema can share a key where the engine has no
+        /// schemas and a table is named like one
+        table: bool,
+    },
+}
+
+impl RowId {
+    fn node(profile: &str, node: &Node) -> Self {
+        RowId::Node {
+            profile: profile.to_owned(),
+            key: node.key(),
+            table: matches!(node, Node::Table { .. }),
+        }
+    }
+
+    /// The row this one is drawn under: a node's database or schema, a
+    /// database's connection, a connection's group.
+    fn parent(&self, group: Option<&str>) -> Option<RowId> {
+        match self {
+            RowId::Group(_) => None,
+            RowId::Connection(_) => group.map(|g| RowId::Group(g.to_owned())),
+            RowId::Node { profile, key, .. } if key.len() > 1 => Some(RowId::Node {
+                profile: profile.clone(),
+                key: key[..key.len() - 1].to_vec(),
+                table: false,
+            }),
+            RowId::Node { profile, .. } => Some(RowId::Connection(profile.clone())),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Row {
     pub profile: String,
     pub kind: RowKind,
+    /// what the cursor holds on to; see the module doc
+    pub id: RowId,
     /// characters the filter matched, for the highlight
     pub matched: Vec<u32>,
     /// hidden, and drawn only because `H` is showing hidden rows
@@ -200,6 +254,7 @@ impl Workspace {
                 rows.push(Row {
                     profile: String::new(),
                     kind: RowKind::Group(g.name.clone()),
+                    id: RowId::Group(g.name.clone()),
                     matched: Vec::new(),
                     hidden: false,
                     favourite: false,
@@ -217,6 +272,7 @@ impl Workspace {
             rows.push(Row {
                 profile: p.name.clone(),
                 kind: RowKind::Connection,
+                id: RowId::Connection(p.name.clone()),
                 matched: Vec::new(),
                 hidden: false,
                 favourite: false,
@@ -246,6 +302,7 @@ impl Workspace {
                 rows.push(Row {
                     profile: p.name.clone(),
                     kind: RowKind::Node(i),
+                    id: RowId::node(&p.name, &cat.nodes[i]),
                     matched: Vec::new(),
                     hidden,
                     favourite,
@@ -256,12 +313,79 @@ impl Workspace {
             }
         }
 
+        let before = std::mem::take(&mut self.rows);
         self.narrow(&rows, &labels);
+        self.follow(&before);
+    }
 
+    /// Put the cursor back on the row it was on in `before`.
+    ///
+    /// When that row is gone, somewhere near it, in this order:
+    ///
+    /// - the first row drawn below it: a lone
+    ///   `public` left out puts its tables in its place, and a filter can
+    ///   keep a database's tables and not the database;
+    /// - the nearest sibling still drawn, the next one first, so `-` down
+    ///   a list hides one row after another;
+    /// - the nearest ancestor still drawn;
+    /// - and failing all of those, the same number, clamped.
+    fn follow(&mut self, before: &[Row]) {
+        let at = self.state.selected();
+        // a cursor past the end (`G`, or `j` on the last row) holds no row
+        let held = at.and_then(|at| before.get(at).map(|r| (at, r)));
+        let to = held.and_then(|(at, held)| {
+            // the common frame: nothing moved
+            if self.rows.get(at).is_some_and(|r| r.id == held.id) {
+                return Some(at);
+            }
+            let drawn: HashMap<&RowId, usize> = self
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (&r.id, i))
+                .collect();
+            if let Some(&i) = drawn.get(&held.id) {
+                return Some(i);
+            }
+            let group = held.group.as_deref();
+            let below = |r: &Row| {
+                let group = r.group.as_deref();
+                let mut up = r.id.parent(group);
+                while let Some(id) = up {
+                    if id == held.id {
+                        return true;
+                    }
+                    up = id.parent(group);
+                }
+                false
+            };
+            // in the new list: a lone `public`'s tables arrive with the
+            // very reply that leaves it out
+            if let Some(i) = self.rows.iter().position(below) {
+                return Some(i);
+            }
+            let parent = held.id.parent(group);
+            let siblings = before[at + 1..].iter().chain(before[..at].iter().rev());
+            if let Some(i) = siblings
+                .filter(|r| r.id.parent(r.group.as_deref()) == parent)
+                .find_map(|r| drawn.get(&r.id).copied())
+            {
+                return Some(i);
+            }
+            let mut up = parent;
+            while let Some(id) = up {
+                if let Some(&i) = drawn.get(&id) {
+                    return Some(i);
+                }
+                up = id.parent(group);
+            }
+            None
+        });
         let last = self.rows.len().saturating_sub(1);
-        match self.state.selected() {
-            Some(s) if s > last => self.state.select(Some(last)),
-            None if !self.rows.is_empty() => self.state.select(Some(0)),
+        match (to, self.state.selected()) {
+            (Some(i), _) => self.state.select(Some(i)),
+            (None, Some(s)) if s > last => self.state.select(Some(last)),
+            (None, None) if !self.rows.is_empty() => self.state.select(Some(0)),
             _ => {}
         }
     }

@@ -18,6 +18,7 @@ mod performance;
 mod picker;
 mod profiles;
 mod results;
+mod selection;
 mod tabs;
 
 use super::export::{selected_cell, with_caveats, write_new};
