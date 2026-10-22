@@ -687,16 +687,18 @@ mod tests {
         assert_eq!(w.live("ch-dev", false), Live::Unopened);
     }
 
-    /// The cursor must survive the list changing under it rather than
-    /// landing past the end.
+    /// A cursor past the end holds no row — `G` puts it at `usize::MAX`,
+    /// and `j` on the last row one further — so the rebuild brings it back
+    /// onto the last one rather than leaving it nowhere.
     #[test]
-    fn the_cursor_is_clamped_when_the_tree_shrinks() {
+    fn a_cursor_past_the_end_is_clamped_to_the_last_row() {
         let (mut w, ps, cats) = built(&["ch-dev", "pg-dev"]);
-        w.state.select(Some(w.len() - 1));
-        w.collapse("ch-dev");
-        w.rebuild(&ps, &cats, &Marks::in_memory());
-        assert!(w.selected() < w.len(), "cursor left the list");
-        assert!(w.row().is_some());
+        for past in [usize::MAX, w.len()] {
+            w.state.select(Some(past));
+            w.rebuild(&ps, &cats, &Marks::in_memory());
+            assert_eq!(w.selected(), w.len() - 1, "from {past}");
+            assert!(w.row().is_some());
+        }
     }
 
     #[test]
