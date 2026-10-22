@@ -454,6 +454,11 @@ async fn outcome(cfg: Config, args: Args) -> Outcome {
         .profiles
         .get(&name)
         .map_or(adit::config::Backend::Postgres, |p| p.backend);
+    // before the count, which would only send a stored program to
+    // `--batch` to be refused there
+    if let Some(why) = crate::batch::unsplittable(&sql, backend) {
+        return Outcome::failed(USAGE, USAGE_FAILURE, why);
+    }
     let statements = crate::batch::split(&sql, backend);
     if !args.batch && statements.len() > 1 {
         return Outcome::failed(
@@ -924,7 +929,75 @@ mod tests {
         assert_eq!(v["failed"], 0, "{v}");
     }
 
-    /// A config that will not load, through the real path: exit 2 and an
+    /// A trigger is one statement: its body runs when the trigger fires,
+    /// not when the batch reaches it. Split, the second `INSERT` ran on its
+    /// own, and alone the trigger was refused as three statements.
+    #[tokio::test]
+    async fn a_trigger_body_runs_only_when_it_fires() {
+        let (cfg, dir) = lite("trigger", Some(false));
+        let batch = execute(
+            cfg.clone(),
+            ok(&[
+                "-p",
+                "lite",
+                "--batch",
+                "--allow-writes",
+                "CREATE TABLE a (x); CREATE TABLE log (y); \
+                 CREATE TRIGGER t AFTER INSERT ON a BEGIN \
+                 INSERT INTO log VALUES (1); INSERT INTO log VALUES (2); END; \
+                 SELECT count(*) AS n FROM log; \
+                 INSERT INTO a VALUES (1); \
+                 SELECT count(*) AS n FROM log",
+            ]),
+        )
+        .await;
+        let alone = execute(
+            cfg,
+            ok(&[
+                "-p",
+                "lite",
+                "--allow-writes",
+                "CREATE TRIGGER u AFTER DELETE ON a BEGIN DELETE FROM log; SELECT 1; END",
+            ]),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(batch.code, OK, "{}", batch.data);
+        let v: serde_json::Value = serde_json::from_str(&batch.data).expect("json");
+        let s = v["statements"].as_array().expect("statements");
+        assert_eq!(s.len(), 6, "{v}");
+        assert_eq!(s[3]["rows"][0][0], "0", "the body ran before it fired: {v}");
+        assert_eq!(s[5]["rows"][0][0], "2", "{v}");
+        assert_eq!(alone.code, OK, "{}", alone.data);
+    }
+
+    /// A MySQL stored program cut at an inner `;` would run its body as
+    /// statements of its own, so none of it runs: refused before adit even
+    /// connects, which the unreachable port proves.
+    #[tokio::test]
+    async fn a_mysql_stored_program_is_refused_before_connecting() {
+        let mut cfg = Config::default();
+        cfg.profiles.insert(
+            "my".into(),
+            adit::config::Profile {
+                backend: adit::config::Backend::MySql,
+                url: "mysql://u:p@127.0.0.1:1/x".into(),
+                ..adit::config::Profile::default()
+            },
+        );
+        let routine = "CREATE PROCEDURE p() BEGIN SELECT 1; DELETE FROM t; END";
+        for args in [
+            &["-p", "my", "--allow-writes", routine][..],
+            &["-p", "my", "--allow-writes", "--batch", routine][..],
+        ] {
+            let out = execute(cfg.clone(), ok(args)).await;
+            assert_eq!(out.code, USAGE, "{args:?}: {}", out.data);
+            assert!(out.data.contains("DELIMITER"), "{}", out.data);
+        }
+        let plain = execute(cfg, ok(&["-p", "my", "SELECT 1"])).await;
+        assert_eq!(plain.code, CANNOT_CONNECT, "the control: {}", plain.data);
+    }
+
     /// `adit:config` object on stdout under `-f json`. It used to print to
     /// stderr and return before any output was built.
     #[tokio::test]

@@ -591,7 +591,10 @@ connection is read-only for the same reasons in both.
   the config would not load, `3` usage — a bad query and a bad tunnel are
   told apart without parsing a message.
 - **`--batch`** runs several statements on one connection, resolving the
-  password once; a failing statement does not stop the rest.
+  password once; a failing statement does not stop the rest. It splits
+  as the engines' own clients do (`batch.rs`), so a trigger's or a
+  function's body is never run as statements of its own; a MySQL stored
+  program, which no client can split without `DELIMITER`, is refused.
 - Values are strings, SQL NULL is JSON `null`, and a value adit cannot read
   is `null` with a caveat naming its column — never a stand-in that reads
   as data.
