@@ -157,7 +157,12 @@ connection loss without promising that every network failure is cancellable.
 Test server process disappearance for confirmed cancellation, denied/timeout
 cancellation, reconnect races, unreachable hosts, slow consumers and oversized
 rows. PostgreSQL and MySQL cancel by connection (`pg_cancel_backend`, `KILL
-QUERY`), and `--cancel-check` validates both alongside ClickHouse.
+QUERY`), and `--cancel-check` validates both alongside ClickHouse. Only the
+query's own task learns that connection, so each running query is also
+registered under its id for `kill`: on quit the pool closes before that task
+runs again, its own cancel cannot get a connection, and a Postgres statement
+was measured still running after adit exited. The check's exit phases cover
+all three engines.
 
 ## Keys
 

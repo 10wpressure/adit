@@ -16,6 +16,8 @@ use tokio_util::sync::CancellationToken;
 pub struct MySqlDb {
     pool: sqlx::MySqlPool,
     access: Access,
+    /// the connection serving each running query, for `kill`
+    in_flight: super::InFlight<u64>,
 }
 
 impl MySqlDb {
@@ -73,7 +75,11 @@ impl MySqlDb {
             .max_connections(4)
             .acquire_timeout(deadline)
             .connect_lazy_with(opts);
-        Ok(Self { pool, access })
+        Ok(Self {
+            pool,
+            access,
+            in_flight: super::InFlight::new(),
+        })
     }
 
     pub fn access(&self) -> Access {
@@ -112,7 +118,7 @@ impl MySqlDb {
     pub async fn query_cancellable(
         &self,
         sql: &str,
-        _query_id: &str,
+        query_id: &str,
         cancel: &CancellationToken,
         deadline: Duration,
     ) -> Result<QueryResult> {
@@ -134,7 +140,7 @@ impl MySqlDb {
         }
 
         if !self.access.is_read_only() {
-            return self.run(&mut conn, sql, cancel, deadline).await;
+            return self.run(&mut conn, sql, query_id, cancel, deadline).await;
         }
 
         // re-sent for every statement rather than once per connection: the
@@ -148,7 +154,7 @@ impl MySqlDb {
         // refusal of SET TRANSACTION READ WRITE while a statement is in
         // flight, which the session setting alone does not give
         let mut tx = conn.begin().await.context("starting a transaction")?;
-        let out = self.run(&mut tx, sql, cancel, deadline).await;
+        let out = self.run(&mut tx, sql, query_id, cancel, deadline).await;
         // nothing was written, so a failed rollback is not worth replacing
         // the query's own error with; dropping tx queues one too
         let _ = tx.rollback().await;
@@ -159,6 +165,7 @@ impl MySqlDb {
         &self,
         conn: &mut MySqlConnection,
         sql: &str,
+        query_id: &str,
         cancel: &CancellationToken,
         deadline: Duration,
     ) -> Result<QueryResult> {
@@ -168,6 +175,8 @@ impl MySqlDb {
             .fetch_one(&mut *conn)
             .await
             .context("reading connection id")?;
+        // until this returns, `kill` can stop it from outside
+        let _held = self.in_flight.hold(query_id, conn_id);
 
         let run = sqlx::query(AssertSqlSafe(sql.to_owned())).fetch_all(&mut *conn);
         let rows: Vec<MySqlRow> = tokio::select! {
@@ -229,11 +238,16 @@ impl MySqlDb {
         Ok(out)
     }
 
-    /// Cancellation happens inside `query_cancellable`, which knows the
-    /// connection id. Nothing to do from the outside.
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
-    pub async fn kill(&self, _query_id: &str) -> Result<()> {
-        Ok(())
+    /// Stop the query running under `query_id`, by its connection. One that
+    /// has finished, or never started, has nothing left to stop.
+    pub async fn kill(&self, query_id: &str) -> Result<()> {
+        match self.in_flight.get(query_id) {
+            Some(conn_id) => self
+                .kill_conn(conn_id)
+                .await
+                .map_or(Ok(()), |why| Err(anyhow::anyhow!(why))),
+            None => Ok(()),
+        }
     }
 
     /// `KILL QUERY` stops the statement but leaves the session, which is

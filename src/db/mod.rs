@@ -42,6 +42,59 @@ pub const TOTAL_BYTES_CAP: usize = 16 * 1024 * 1024;
 /// than showing less.
 pub const ELIDED: &str = "…[truncated]";
 
+/// The server's handle on each query running under an id the caller
+/// chose — a Postgres backend pid, a `MySQL` connection id — for `kill` to
+/// find.
+///
+/// Only the query's own task learns that handle, and it sends the cancel
+/// itself once its token fires. On exit that is too late: the pool is
+/// closed before the task gets to run, its cancel cannot get a connection,
+/// and the statement goes on for a client that has gone. `kill` sends it
+/// from here instead, while the pool is still open.
+pub(crate) struct InFlight<T>(std::sync::Mutex<std::collections::HashMap<String, T>>);
+
+impl<T: Copy> InFlight<T> {
+    pub(crate) fn new() -> Self {
+        Self(std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    /// `handle` serves `id` until the returned guard is dropped. An empty
+    /// id is the caller saying it will never ask.
+    pub(crate) fn hold(&self, id: &str, handle: T) -> Held<'_, T> {
+        if !id.is_empty() {
+            self.lock().insert(id.to_owned(), handle);
+        }
+        Held {
+            of: self,
+            id: id.to_owned(),
+        }
+    }
+
+    pub(crate) fn get(&self, id: &str) -> Option<T> {
+        self.lock().get(id).copied()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, T>> {
+        // a panic elsewhere while holding it leaves a map still worth reading
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+pub(crate) struct Held<'a, T: Copy> {
+    of: &'a InFlight<T>,
+    id: String,
+}
+
+impl<T: Copy> Drop for Held<'_, T> {
+    fn drop(&mut self) {
+        if !self.id.is_empty() {
+            self.of.lock().remove(&self.id);
+        }
+    }
+}
+
 /// Bounds what a result may retain. Shared by all three backends so the
 /// limits cannot drift apart, and so the row loop cannot forget them.
 #[derive(Debug, Default)]
@@ -903,6 +956,21 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `kill` finds a query by its id only while it runs: afterwards the
+    /// pid may serve someone else's query, and cancelling it would stop
+    /// that instead.
+    #[test]
+    fn a_running_query_is_found_by_its_id_until_it_returns() {
+        let running = InFlight::new();
+        {
+            let _held = running.hold("q1", 42);
+            let _anonymous = running.hold("", 7);
+            assert_eq!(running.get("q1"), Some(42));
+            assert_eq!(running.get(""), None, "an empty id is never asked for");
+        }
+        assert_eq!(running.get("q1"), None, "kept after it returned");
+    }
 
     /// Capped before it is built, and marked as cut so the caveat fires.
     #[test]

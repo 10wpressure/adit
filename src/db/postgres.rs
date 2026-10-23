@@ -21,6 +21,8 @@ pub struct PgDb {
     /// JDBC and Go forms, and with `Creds.database` overriding them, so
     /// the server is the only source that is right in every case
     database: String,
+    /// the backend serving each running query, for `kill`
+    in_flight: super::InFlight<i32>,
 }
 
 impl PgDb {
@@ -61,6 +63,7 @@ impl PgDb {
             pool,
             access,
             database,
+            in_flight: super::InFlight::new(),
         })
     }
 
@@ -79,6 +82,7 @@ impl PgDb {
                 .connect_lazy_with(opts),
             access: Access::ReadOnly,
             database: database.to_owned(),
+            in_flight: super::InFlight::new(),
         }
     }
 
@@ -157,7 +161,7 @@ impl PgDb {
     pub async fn query_cancellable(
         &self,
         sql: &str,
-        _query_id: &str,
+        query_id: &str,
         cancel: &CancellationToken,
         deadline: Duration,
     ) -> Result<QueryResult> {
@@ -181,14 +185,14 @@ impl PgDb {
         }
 
         if !self.access.is_read_only() {
-            return self.run(&mut conn, sql, cancel, deadline).await;
+            return self.run(&mut conn, sql, query_id, cancel, deadline).await;
         }
 
         let mut tx = conn
             .begin_with(PG_BEGIN_READ_ONLY)
             .await
             .context("starting a read-only transaction")?;
-        let out = self.run(&mut tx, sql, cancel, deadline).await;
+        let out = self.run(&mut tx, sql, query_id, cancel, deadline).await;
         // nothing was written, so a failure to roll back is not worth
         // replacing the query's own error with; dropping tx queues one too
         let _ = tx.rollback().await;
@@ -199,6 +203,7 @@ impl PgDb {
         &self,
         conn: &mut PgConnection,
         sql: &str,
+        query_id: &str,
         cancel: &CancellationToken,
         deadline: Duration,
     ) -> Result<QueryResult> {
@@ -211,6 +216,8 @@ impl PgDb {
             .fetch_one(&mut *conn)
             .await
             .context("reading backend pid")?;
+        // until this returns, `kill` can stop it from outside
+        let _held = self.in_flight.hold(query_id, pid);
 
         // sqlx 0.9 accepts only &'static str by default to discourage
         // injection; this text is the user's own editor buffer
@@ -274,11 +281,16 @@ impl PgDb {
         Ok(out)
     }
 
-    /// Cancellation happens inside `query_cancellable`, which knows the
-    /// backend pid. Nothing to do from the outside.
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
-    pub async fn kill(&self, _query_id: &str) -> Result<()> {
-        Ok(())
+    /// Cancel the query running under `query_id`, on its backend. One that
+    /// has finished, or never started, has nothing left to stop.
+    pub async fn kill(&self, query_id: &str) -> Result<()> {
+        match self.in_flight.get(query_id) {
+            Some(pid) => self
+                .cancel_backend(pid)
+                .await
+                .map_or(Ok(()), |why| Err(anyhow::anyhow!(why))),
+            None => Ok(()),
+        }
     }
 
     /// On a second connection, because the first one is busy. Returns the

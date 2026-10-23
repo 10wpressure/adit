@@ -79,7 +79,32 @@ pub async fn cancel_check(db: &Db) -> Result<()> {
     )
     .await;
 
-    let all = ok && denied_ok && race_ok && exit_ok && timeout_ok && pg_ok && my_ok;
+    let pg_exit_ok = sql_exit_phase(
+        "postgres",
+        "postgres://adit:adit@127.0.0.1:15432/adit_dev",
+        "SELECT pg_sleep(10) /* adit-exit-check */",
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE query LIKE '%adit-exit-check%' AND pid <> pg_backend_pid()",
+    )
+    .await;
+    let my_exit_ok = sql_exit_phase(
+        "mysql",
+        "mysql://adit:adit@127.0.0.1:13306/adit_dev?ssl-mode=REQUIRED",
+        "SELECT SLEEP(10) /* adit-exit-check */",
+        "SELECT count(*) FROM information_schema.processlist \
+         WHERE info LIKE '%adit-exit-check%' AND id <> CONNECTION_ID()",
+    )
+    .await;
+
+    let all = ok
+        && denied_ok
+        && race_ok
+        && exit_ok
+        && timeout_ok
+        && pg_ok
+        && my_ok
+        && pg_exit_ok
+        && my_exit_ok;
     println!("\n  cancel-check: {}", if all { "PASS" } else { "FAIL" });
     // printing FAIL and exiting 0 is how a regression ships: smoke and CI
     // read the exit code, not the words
@@ -350,6 +375,69 @@ async fn sql_cancel_phase(name: &str, url: &str, slow: &str, count: &str) -> boo
         "  {name:<12} {} (before={before} after={after}, reported={reported}, returned in {elapsed:?})",
         if ok { "PASS" } else { "FAIL" }
     );
+    ok
+}
+
+/// Quitting while a Postgres or `MySQL` query runs, step for step as the
+/// UI does it: the cancel, then the registry closing the pool, then the
+/// runtime dropping whatever tasks are left. The statement must be gone
+/// from the server afterwards, not left running for a client that has
+/// already exited.
+async fn sql_exit_phase(name: &str, url: &str, slow: &str, count: &str) -> bool {
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    let open = || async {
+        if name == "postgres" {
+            Db::postgres(url, Creds::default(), Access::ReadWrite).await
+        } else {
+            Db::mysql(url, Creds::default(), Access::ReadWrite).await
+        }
+    };
+    let (db, admin) = match (open().await, open().await) {
+        (Ok(db), Ok(admin)) => (Arc::new(db), admin),
+        (Err(e), _) | (_, Err(e)) => {
+            println!(
+                "  {:<12} FAIL (could not connect: {})",
+                format!("{name}-exit"),
+                adit::ui::whole(&e)
+            );
+            return false;
+        }
+    };
+
+    let id = format!("adit-exit-check-{}", std::process::id());
+    let cancel = CancellationToken::new();
+    let running = {
+        let (db, slow, id, tok) = (db.clone(), slow.to_owned(), id.clone(), cancel.clone());
+        tokio::spawn(async move {
+            let _ = db
+                .query_cancellable(&slow, &id, &tok, Duration::from_secs(30))
+                .await;
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let before = count_rows(&admin, count).await;
+
+    // exactly what the UI does on quit
+    let said = adit::ui::cancel_in_flight(&db, Some((id, cancel))).await;
+    db.close().await;
+    // and the runtime going away with the process
+    running.abort();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = count_rows(&admin, count).await;
+
+    let ok = before >= 1 && after == 0;
+    println!(
+        "  {:<12} {} (before={before} after={after}{})",
+        format!("{name}-exit"),
+        if ok { "PASS" } else { "FAIL" },
+        said.map_or_else(String::new, |w| format!(", {w}"))
+    );
+    // a statement left running would hold the next phase's count up
+    if after > 0 {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
     ok
 }
 
