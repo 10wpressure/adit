@@ -4,7 +4,7 @@
 //! identifier quoting and TLS handling.
 
 use super::access::{Access, MYSQL_SESSION_READ_ONLY};
-use super::{QueryResult, ROW_CAP, Relation};
+use super::{QueryResult, Relation};
 use anyhow::{Context, Result};
 use sqlx::{
     AssertSqlSafe, Connection, Executor, MySqlConnection, Row, SqlSafeStr, Statement,
@@ -178,15 +178,22 @@ impl MySqlDb {
         // until this returns, `kill` can stop it from outside
         let _held = self.in_flight.hold(query_id, conn_id);
 
-        let run = sqlx::query(AssertSqlSafe(sql.to_owned())).fetch_all(&mut *conn);
-        let rows: Vec<MySqlRow> = tokio::select! {
+        let mut rows = sqlx::query(AssertSqlSafe(sql.to_owned())).fetch(&mut *conn);
+        let read = async {
+            let taken = super::take_rows(&mut rows, cell_to_string, is_null).await?;
+            if taken.more {
+                self.finish_unread(conn_id, &mut rows).await?;
+            }
+            anyhow::Ok(taken)
+        };
+        let taken = tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 let cancel_error = self.kill_conn(conn_id).await;
                 return Ok(QueryResult { cancelled: true, cancel_error, ..Default::default() });
             }
-            r = tokio::time::timeout(deadline, run) => {
-                let Ok(rows) = r else {
+            r = tokio::time::timeout(deadline, read) => {
+                let Ok(taken) = r else {
                     // a timeout leaves the statement running server-side
                     let why = self.kill_conn(conn_id).await;
                     anyhow::bail!(
@@ -195,47 +202,43 @@ impl MySqlDb {
                         why.map_or_else(String::new, |w| format!("; {w}"))
                     )
                 };
-                rows.context("running query")?
+                taken?
             },
         };
+        drop(rows);
 
-        let columns = match rows.first() {
-            Some(first) => super::columns_of(first.columns()),
+        let mut out = taken.out;
+        if !taken.saw_row {
             // no row to read them from, but the statement knows: sqlx
             // cached it when it ran, so preparing it again is a lookup, not
             // a round trip. Should that fail, an empty column list is the
             // old answer, not a reason to fail a query that succeeded.
-            None => (&mut *conn)
+            out.columns = (&mut *conn)
                 .prepare(AssertSqlSafe(sql.to_owned()).into_sql_str())
                 .await
                 .map(|s| super::columns_of(s.columns()))
-                .unwrap_or_default(),
-        };
-        let mut out = QueryResult {
-            columns,
-            ..Default::default()
-        };
-        out.truncated = rows.len() > ROW_CAP;
-        let mut budget = super::Budget::default();
-        for row in rows.iter().take(ROW_CAP) {
-            let mut cells: Vec<String> = (0..out.columns.len())
-                .map(|i| {
-                    cell_to_string(row, i, &out.columns[i].1).unwrap_or_else(|| {
-                        out.mark_unreadable(i);
-                        String::new()
-                    })
-                })
-                .collect();
-            if !budget.accept(&mut cells) {
-                out.truncated = true;
-                break;
-            }
-            let nulls = (0..out.columns.len())
-                .filter(|&i| is_null(row, i))
-                .collect();
-            out.push_row(cells, nulls);
+                .unwrap_or_default();
         }
         Ok(out)
+    }
+
+    /// Rows the result will not keep are still coming. On a read-only
+    /// connection nothing the statement does can be lost, so it is stopped
+    /// and what was already sent is read away. On a writable one it is not:
+    /// `KILL QUERY` part-way through a write to a table without
+    /// transactions leaves half of it done. Read to the end, keeping none
+    /// of it, as `fetch_all` used to and still keep.
+    async fn finish_unread<S>(&self, conn_id: u64, rows: &mut S) -> Result<()>
+    where
+        S: futures::Stream<Item = Result<MySqlRow, sqlx::Error>> + Unpin,
+    {
+        if self.access.is_read_only() {
+            let _ = self.kill_conn(conn_id).await;
+            // the end, or the kill's own error: both mean it stopped
+            let _ = super::drain(rows).await;
+            return Ok(());
+        }
+        super::drain(rows).await.context("running query")
     }
 
     /// Stop the query running under `query_id`, by its connection. One that

@@ -152,6 +152,91 @@ pub(crate) fn columns_of<C: sqlx::Column>(columns: &[C]) -> Vec<(String, String)
         .collect()
 }
 
+/// What [`take_rows`] read off a statement.
+pub(crate) struct Taken {
+    pub out: QueryResult,
+    /// whether any row came: with none, the columns are not known yet
+    pub saw_row: bool,
+    /// rows are still coming that nothing will keep, so the caller stops
+    /// the statement or reads the rest away
+    pub more: bool,
+}
+
+/// Rows off a statement as they arrive, kept until the row cap or the
+/// byte budget says stop.
+///
+/// Read as a stream, not collected first: `fetch_all` held every row of
+/// the result before the caps cut it, so a hundred times the cap took a
+/// hundred times the memory. `cell` turns one value into text, given the
+/// column's declared type; `is_null` says whether it was NULL.
+pub(crate) async fn take_rows<R, S>(
+    rows: &mut S,
+    cell: impl Fn(&R, usize, &str) -> Option<String>,
+    is_null: impl Fn(&R, usize) -> bool,
+) -> Result<Taken>
+where
+    R: sqlx::Row,
+    S: futures::Stream<Item = Result<R, sqlx::Error>> + Unpin,
+{
+    use anyhow::Context;
+    use futures::TryStreamExt;
+
+    let mut out = QueryResult::default();
+    let mut budget = Budget::default();
+    let mut saw_row = false;
+    while let Some(row) = rows.try_next().await.context("running query")? {
+        if !saw_row {
+            out.columns = columns_of(row.columns());
+            saw_row = true;
+        }
+        // a result of exactly the cap is whole; the one after it is not
+        if out.rows.len() == ROW_CAP {
+            out.truncated = true;
+            return Ok(Taken {
+                out,
+                saw_row,
+                more: true,
+            });
+        }
+        let mut cells: Vec<String> = (0..out.columns.len())
+            .map(|i| {
+                cell(&row, i, &out.columns[i].1).unwrap_or_else(|| {
+                    out.mark_unreadable(i);
+                    String::new()
+                })
+            })
+            .collect();
+        if !budget.accept(&mut cells) {
+            out.truncated = true;
+            return Ok(Taken {
+                out,
+                saw_row,
+                more: true,
+            });
+        }
+        let nulls = (0..out.columns.len())
+            .filter(|&i| is_null(&row, i))
+            .collect();
+        out.push_row(cells, nulls);
+    }
+    Ok(Taken {
+        out,
+        saw_row,
+        more: false,
+    })
+}
+
+/// Read the rest of a statement and keep none of it. Its error is the
+/// caller's to judge: after a cancel it is the cancel's.
+pub(crate) async fn drain<R, S>(rows: &mut S) -> Result<(), sqlx::Error>
+where
+    S: futures::Stream<Item = Result<R, sqlx::Error>> + Unpin,
+{
+    use futures::TryStreamExt;
+    while rows.try_next().await?.is_some() {}
+    Ok(())
+}
+
 /// `0x` and the bytes, at most `limit` of them, then the elision mark: hex
 /// is twice the value's size, and building all of it for a cell the
 /// budget is about to cut wastes that twice over.

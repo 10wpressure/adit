@@ -135,6 +135,18 @@ only visible cells from the retained preview. Disk spooling, unlimited result
 collection and automatic OFFSET rewriting are deferred. Do not silently rerun
 SQL for paging or reconnect recovery.
 
+All four engines read rows as they arrive and stop at the first limit; the
+sqlx ones used to collect the whole result first, and a result a hundred
+times the cap took a hundred times the memory (`--stream-check` compares the
+peak memory of a process given twice the cap with one given a hundred times
+it). What happens to the rows left unread depends on the connection. A
+read-only statement is stopped on the server (`pg_cancel_backend`, `KILL
+QUERY`; SQLite is simply not stepped further), so an error it would have hit
+after the cap is never seen and the result reads as truncated, as on
+ClickHouse. A writable one on Postgres or MySQL is read to its end, keeping
+nothing: a write inside `WITH … RETURNING` commits only when the statement
+ends, and abandoning it was measured to lose the whole write.
+
 Each run carries a unique query ID and profile generation. Discard stale query
 and catalog events after reconnect/profile switching. Rows followed by an error
 remain partial/error; they are not a successful result.

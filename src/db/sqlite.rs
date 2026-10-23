@@ -136,8 +136,12 @@ impl SqliteDb {
         // pooled one each would put the description on a connection that
         // never saw the session's temp tables or ATTACHes
         let mut conn = self.pool.acquire().await.context("opening the file")?;
-        let run = sqlx::query(AssertSqlSafe(sql.to_owned())).fetch_all(&mut *conn);
-        let rows: Vec<SqliteRow> = tokio::select! {
+        let mut rows = sqlx::query(AssertSqlSafe(sql.to_owned())).fetch(&mut *conn);
+        // Rows nothing will keep are simply not stepped for, whatever the
+        // access: SQLite makes every change of a statement with RETURNING
+        // on its first step, so there is no write left to finish.
+        let read = super::take_rows(&mut rows, |r, i, _| cell(r, i), is_null);
+        let taken = tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 // There is nothing to kill: SQLite runs in this process and
@@ -154,49 +158,26 @@ impl SqliteDb {
                     ..Default::default()
                 });
             }
-            r = tokio::time::timeout(deadline, run) => {
-                let Ok(rows) = r else {
+            r = tokio::time::timeout(deadline, read) => {
+                let Ok(taken) = r else {
                     anyhow::bail!("timed out after {}s", deadline.as_secs())
                 };
-                rows.context("running query")?
+                taken?
             },
         };
+        drop(rows);
 
-        let columns = match rows.first() {
-            Some(first) => super::columns_of(first.columns()),
+        let mut out = taken.out;
+        if !taken.saw_row {
             // no row to read them from, but the statement knows: sqlx
             // cached it on this connection when it ran, so preparing it
             // again is a lookup. Should that fail, an empty column list is
             // the old answer, not a reason to fail a query that succeeded.
-            None => (&mut *conn)
+            out.columns = (&mut *conn)
                 .prepare(AssertSqlSafe(sql.to_owned()).into_sql_str())
                 .await
                 .map(|s| super::columns_of(s.columns()))
-                .unwrap_or_default(),
-        };
-        let mut out = QueryResult {
-            columns,
-            ..Default::default()
-        };
-        out.truncated = rows.len() > ROW_CAP;
-        let mut budget = super::Budget::default();
-        for row in rows.iter().take(ROW_CAP) {
-            let mut cells: Vec<String> = (0..out.columns.len())
-                .map(|i| {
-                    cell(row, i).unwrap_or_else(|| {
-                        out.mark_unreadable(i);
-                        String::new()
-                    })
-                })
-                .collect();
-            if !budget.accept(&mut cells) {
-                out.truncated = true;
-                break;
-            }
-            let nulls = (0..out.columns.len())
-                .filter(|&i| is_null(row, i))
-                .collect();
-            out.push_row(cells, nulls);
+                .unwrap_or_default();
         }
         Ok(out)
     }
@@ -463,6 +444,41 @@ mod tests {
     fn identifiers_and_literals_survive_a_quote() {
         assert_eq!(quote("we\"ird"), "\"we\"\"ird\"");
         assert_eq!(literal("it's"), "'it''s'");
+    }
+
+    /// Rows as SQLite counts them, `n` of them, a hundred characters each.
+    fn series(n: usize) -> String {
+        format!(
+            "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {n}) \
+             SELECT i, substr(hex(zeroblob(50)), 1, 100) FROM s"
+        )
+    }
+
+    /// Read as rows arrive and stopped at the cap: a result of exactly the
+    /// cap is whole, the one after it is not, and either way the
+    /// connection is ready for the next statement.
+    #[tokio::test]
+    async fn the_row_cap_is_exact_on_a_streamed_result() -> Result<()> {
+        let db =
+            SqliteDb::connect("sqlite::memory:", Duration::from_secs(30), Access::ReadOnly).await?;
+        let run = |sql: String| {
+            let db = &db;
+            async move {
+                db.query_cancellable(&sql, "", &CancellationToken::new(), Duration::from_secs(30))
+                    .await
+            }
+        };
+        let whole = run(series(ROW_CAP)).await?;
+        assert_eq!((whole.rows.len(), whole.truncated), (ROW_CAP, false));
+        assert_eq!(whole.columns.len(), 2);
+
+        let cut = run(series(ROW_CAP + 1)).await?;
+        assert_eq!((cut.rows.len(), cut.truncated), (ROW_CAP, true));
+
+        let none = run("SELECT 1 AS a WHERE 0".into()).await?;
+        assert!(none.rows.is_empty() && !none.truncated);
+        assert_eq!(none.columns.len(), 1, "the columns come from the statement");
+        Ok(())
     }
 
     /// A home directory is a username, and an error message is something

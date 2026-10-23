@@ -13,9 +13,9 @@
 //! thousand and one — with the error sitting in the last row, as data.
 //! Someone would have read those rows and believed them.
 
-use super::dev_config;
+use super::{dev_config, dev_creds};
 use adit::conn::Registry;
-use adit::db::{CELL_CAP, Db, ROW_CAP, TOTAL_BYTES_CAP};
+use adit::db::{Access, CELL_CAP, Db, ROW_CAP, TOTAL_BYTES_CAP};
 use anyhow::{Result, ensure};
 use std::time::Instant;
 
@@ -64,6 +64,29 @@ pub async fn stream_check() -> Result<()> {
             Ok(note) => println!("  {:<12} PASS ({note})", e.profile),
             Err(why) => {
                 println!("  {:<12} FAIL ({why:#})", e.profile);
+                failures += 1;
+            }
+        }
+    }
+
+    for engine in FLOODED {
+        for access in [Access::ReadOnly, Access::ReadWrite] {
+            let name = format!("{engine} {} mem", short(access));
+            match flood_memory(engine, access).await {
+                Ok(note) => println!("  {name:<12} PASS ({note})"),
+                Err(why) => {
+                    println!("  {name:<12} FAIL ({why:#})");
+                    failures += 1;
+                }
+            }
+        }
+    }
+    for engine in ["pg-dev", "sqlite"] {
+        let name = format!("{engine} returning");
+        match returning_writes_all(engine).await {
+            Ok(note) => println!("  {name:<12} PASS ({note})"),
+            Err(why) => {
+                println!("  {name:<12} FAIL ({why:#})");
                 failures += 1;
             }
         }
@@ -137,6 +160,200 @@ async fn flood_rows(reg: &mut Registry) -> Result<String> {
         "stopped at {} rows / {bytes} bytes in {took:?}",
         r.rows.len()
     ))
+}
+
+/// The engines whose rows are read through sqlx, each flooded by
+/// [`flood_memory`]. `ClickHouse` streams by its own client, and
+/// `flood_rows` covers it.
+const FLOODED: [&str; 3] = ["pg-dev", "my-dev", "sqlite"];
+
+/// A result `rows` long of hundred-character rows, on each engine.
+fn flood_sql(engine: &str, rows: usize) -> String {
+    match engine {
+        "pg-dev" => format!("SELECT i, repeat('x', 100) FROM generate_series(1, {rows}) AS i"),
+        // no series generator, and a recursive CTE stops at a thousand
+        // levels unless the session says otherwise: six tens of digits
+        // multiplied out instead
+        "my-dev" => {
+            let digits = "(SELECT 0 d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 \
+                          UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 \
+                          UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9)";
+            format!(
+                "SELECT a.d + 10 * b.d + 100 * c.d + 1000 * e.d + 10000 * f.d + 100000 * g.d, \
+                 REPEAT('x', 100) FROM {digits} a, {digits} b, {digits} c, {digits} e, \
+                 {digits} f, {digits} g LIMIT {rows}"
+            )
+        }
+        _ => format!(
+            "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {rows}) \
+             SELECT i, substr(hex(zeroblob(50)), 1, 100) FROM s"
+        ),
+    }
+}
+
+fn short(access: Access) -> &'static str {
+    if access.is_read_only() { "ro" } else { "rw" }
+}
+
+/// A connection to one of the flooded engines, at `access`. SQLite is a
+/// database in memory: nothing on disk to leave behind.
+async fn open(engine: &str, access: Access) -> Result<Db> {
+    Ok(match engine {
+        "pg-dev" => Db::postgres(super::PG_URL, dev_creds(), access).await?,
+        "my-dev" => Db::mysql(super::MY_URL, dev_creds(), access).await?,
+        _ => Db::sqlite("sqlite::memory:", access).await?,
+    })
+}
+
+/// `adit --flood-one <engine> <rows> <ro|rw>`: run one flood and say what
+/// was kept, in a process of its own, so [`flood_memory`] can read that
+/// process's peak memory and nothing else's.
+pub async fn flood_one(engine: &str, rows: usize, access: &str) -> Result<()> {
+    let access = if access == "rw" {
+        Access::ReadWrite
+    } else {
+        Access::ReadOnly
+    };
+    let db = open(engine, access).await?;
+    let r = db.query(&flood_sql(engine, rows)).await?;
+    // and the connection is still usable: a statement stopped part-way,
+    // or a cancel landing after it had already finished, must not take
+    // the next ones with it
+    for _ in 0..3 {
+        let one = db.query("SELECT 1").await?;
+        ensure!(one.rows.len() == 1, "the connection did not survive");
+    }
+    println!("{} {}", r.rows.len(), r.truncated);
+    Ok(())
+}
+
+/// A write that returns more rows than the result keeps is still the
+/// whole write.
+///
+/// On Postgres a plain `INSERT … RETURNING` has finished before its first
+/// row is sent, but a write in a `WITH` commits only when the statement
+/// ends: stopping it at the cap, as a read-only statement is stopped,
+/// rolled the whole write back while the grid showed rows of it. A
+/// million rows, so the statement is still sending when the cap is
+/// reached. SQLite makes every change of a `RETURNING` statement on its
+/// first step, so there it is evidence rather than a guard. Writes only
+/// to a table it makes and drops, on the dev stack.
+async fn returning_writes_all(engine: &str) -> Result<String> {
+    const ROWS: usize = 100 * ROW_CAP;
+    let db = open(engine, Access::ReadWrite).await?;
+    db.query("DROP TABLE IF EXISTS adit_flood_check").await?;
+    db.query("CREATE TABLE adit_flood_check (i INTEGER)")
+        .await?;
+    let insert = if engine == "pg-dev" {
+        format!(
+            "WITH w AS (INSERT INTO adit_flood_check \
+             SELECT generate_series(1, {ROWS}) RETURNING i) SELECT i FROM w"
+        )
+    } else {
+        format!(
+            "INSERT INTO adit_flood_check \
+             WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {ROWS}) \
+             SELECT i FROM s RETURNING i"
+        )
+    };
+    let r = db.query(&insert).await;
+    let count = db
+        .query("SELECT count(*) FROM adit_flood_check")
+        .await
+        .map(|c| {
+            c.rows
+                .first()
+                .and_then(|r| r.first())
+                .cloned()
+                .unwrap_or_default()
+        });
+    db.query("DROP TABLE adit_flood_check").await?;
+    let r = r?;
+    let count = count?;
+    ensure!(
+        r.truncated && r.rows.len() == ROW_CAP,
+        "{} rows back, truncated: {}",
+        r.rows.len(),
+        r.truncated
+    );
+    ensure!(
+        count == ROWS.to_string(),
+        "{count} of {ROWS} rows written: the cap stopped the write"
+    );
+    Ok(format!(
+        "{ROWS} rows written, {} shown, truncated",
+        r.rows.len()
+    ))
+}
+
+/// The row cap bounds what a result keeps; this checks it bounds memory.
+///
+/// Measured 2026-10-23 on the sqlx engines, it did not: they read the
+/// whole result and cut it afterwards, so a hundred times the cap held a
+/// hundred times the rows in memory before nine-tenths of a percent of
+/// them were kept. Counting kept rows could never show that, so this
+/// compares the peak resident memory of a process given twice the cap
+/// with one given a hundred times it. Read from `/usr/bin/time`, since
+/// the peak of one child is not something std can ask for.
+async fn flood_memory(engine: &str, access: Access) -> Result<String> {
+    const SMALL: usize = 2 * ROW_CAP;
+    const LARGE: usize = 100 * ROW_CAP;
+    // the budget, and room for the allocator not giving pages back
+    const SLACK: u64 = 32 * 1024 * 1024;
+
+    let (small, _) = peak_of(engine, SMALL, access).await?;
+    let started = Instant::now();
+    let (large, kept) = peak_of(engine, LARGE, access).await?;
+    let took = started.elapsed();
+    ensure!(
+        kept == format!("{ROW_CAP} true"),
+        "{LARGE} rows kept as {kept:?}, not {ROW_CAP} and truncated"
+    );
+    ensure!(
+        large <= small + SLACK,
+        "peak memory grew from {} MiB to {} MiB with the size of the result",
+        small >> 20,
+        large >> 20
+    );
+    Ok(format!(
+        "peak {} MiB for {SMALL} rows, {} MiB for {LARGE}; stopped in {took:?}",
+        small >> 20,
+        large >> 20
+    ))
+}
+
+/// Peak resident bytes of `adit --flood-one`, and what it printed.
+async fn peak_of(engine: &str, rows: usize, access: Access) -> Result<(u64, String)> {
+    let exe = std::env::current_exe()?;
+    // BSD time reports bytes with -l; GNU time reports kilobytes with -v
+    let (flag, unit) = if cfg!(target_os = "macos") {
+        ("-l", 1)
+    } else {
+        ("-v", 1024)
+    };
+    let args = [
+        "--flood-one".to_owned(),
+        engine.to_owned(),
+        rows.to_string(),
+        short(access).to_owned(),
+    ];
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("/usr/bin/time")
+            .arg(flag)
+            .arg(&exe)
+            .args(&args)
+            .output()
+    })
+    .await??;
+    let said = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let timed = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.success(), "the flood failed: {said} {timed}");
+    let peak = timed
+        .lines()
+        .find(|l| l.to_lowercase().contains("maximum resident set size"))
+        .and_then(|l| l.split_whitespace().find_map(|w| w.parse::<u64>().ok()))
+        .ok_or_else(|| anyhow::anyhow!("no peak memory in: {timed}"))?;
+    Ok((peak * unit, said))
 }
 
 /// The same flood by weight rather than by count.

@@ -156,6 +156,13 @@ async fn main() -> Result<()> {
     if std::env::args().any(|a| a == "--cross-engine-check") {
         return checks::cross_engine::cross_engine_check().await;
     }
+    if std::env::args().any(|a| a == "--flood-one") {
+        let mut args = std::env::args().skip_while(|a| a != "--flood-one").skip(1);
+        let engine = args.next().unwrap_or_default();
+        let rows = args.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        let access = args.next().unwrap_or_default();
+        return checks::stream::flood_one(&engine, rows, &access).await;
+    }
     if std::env::args().any(|a| a == "--stream-check") {
         return checks::stream::stream_check().await;
     }
