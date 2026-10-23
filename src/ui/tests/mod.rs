@@ -18,6 +18,7 @@ mod performance;
 mod picker;
 mod profiles;
 mod results;
+mod second_database;
 mod selection;
 mod tabs;
 

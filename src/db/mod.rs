@@ -662,6 +662,13 @@ impl Db {
         ))
     }
 
+    /// A Postgres client bound to `database` that has asked the server
+    /// nothing, for tests of which connection adit picks.
+    #[cfg(test)]
+    pub(crate) fn postgres_offline(database: &str) -> Self {
+        Db::Postgres(PgDb::offline(database))
+    }
+
     pub async fn postgres(url: &str, creds: Creds<'_>, access: Access) -> Result<Self> {
         let db = PgDb::connect(url, creds, QUERY_TIMEOUT, access).await?;
         if access.is_read_only() {

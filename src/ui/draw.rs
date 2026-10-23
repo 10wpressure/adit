@@ -888,14 +888,19 @@ fn draw_preview(f: &mut Frame, app: &App, area: Rect) {
         ))],
         // nothing has been asked for yet: the selection has not sat still
         // long enough to be worth a round trip
-        None => vec![Line::from(Span::styled(
-            if app.preview_fetching.as_ref() == Some(&what) {
-                "reading columns…"
+        None => {
+            let conn = super::which_connection(app, &what.connection, &what.database);
+            let said = if app.preview_fetching.as_ref() == Some(&what) {
+                "reading columns…".to_owned()
+            } else if app.dbs.contains_key(&conn) {
+                "…".to_owned()
             } else {
-                "…"
-            },
-            app.theme.hint(),
-        ))],
+                // nothing will be read: which connection would answer is
+                // not open, and the bound one must not stand in for it
+                super::not_open(&what.connection, &conn, &what.database)
+            };
+            vec![Line::from(Span::styled(said, app.theme.hint()))]
+        }
     };
     f.render_widget(Paragraph::new(body).block(block), area);
 }

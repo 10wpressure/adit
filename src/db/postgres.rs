@@ -64,6 +64,24 @@ impl PgDb {
         })
     }
 
+    /// A client bound to `database` that has asked no server anything,
+    /// and whose first query fails at once: nothing listens on port 1.
+    #[cfg(test)]
+    pub(crate) fn offline(database: &str) -> Self {
+        let opts = PgConnectOptions::new()
+            .host("127.0.0.1")
+            .port(1)
+            .database(database);
+        Self {
+            pool: PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(2))
+                .connect_lazy_with(opts),
+            access: Access::ReadOnly,
+            database: database.to_owned(),
+        }
+    }
+
     /// Postgres cannot query across databases, so this is the only one
     /// this connection can reach.
     pub fn database(&self) -> &str {

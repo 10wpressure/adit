@@ -11,7 +11,7 @@ use crate::ui::workspace::RowKind;
 
 /// What the cursor is on, by name: `[profile]` for a connection, the node's
 /// key for a node, `<group>` for a heading.
-fn under_cursor(a: &App) -> String {
+pub(super) fn under_cursor(a: &App) -> String {
     let row = a.workspace.row().expect("a row under the cursor");
     match row.kind {
         RowKind::Group(ref g) => format!("<{g}>"),
@@ -24,7 +24,7 @@ fn under_cursor(a: &App) -> String {
     }
 }
 
-fn on(a: &mut App, what: &str) {
+pub(super) fn on(a: &mut App, what: &str) {
     for at in 0..a.workspace.len() {
         a.workspace.state.select(Some(at));
         if under_cursor(a) == what {
@@ -34,7 +34,7 @@ fn on(a: &mut App, what: &str) {
     panic!("{what} is not in the tree");
 }
 
-fn reply(a: &mut App, profile: &str, work: Work) {
+pub(super) fn reply(a: &mut App, profile: &str, work: Work) {
     let g = a.origin(profile);
     apply_t(a, Msg::Work(g, work));
     a.rebuild_workspace();

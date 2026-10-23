@@ -53,12 +53,10 @@ pub(super) fn preview_due(app: &mut App, generation: u64, what: &Preview, tx: &m
     }
     // the profile itself where it is bound to this database, and the
     // secondary connection's key where it is not — the same choice
-    // `go_to_table` makes, for the same reason
-    let key = if app.dbs.contains_key(&what.connection) {
-        what.connection.clone()
-    } else {
-        crate::conn::conn_key(&what.connection, Some(&what.database))
-    };
+    // `go_to_table` makes, for the same reason. Not open, nothing is read:
+    // the preview says so rather than asking the bound database about a
+    // table of the same name
+    let key = which_connection(app, &what.connection, &what.database);
     let Some(db) = app.dbs.get(&key).cloned() else {
         return;
     };
@@ -285,7 +283,9 @@ pub(super) fn spawn_catalog_view(
 ///
 /// The profile's own connection where it is already bound to that
 /// database or the engine is not bound at all; the secondary one
-/// otherwise.
+/// otherwise. The one rule for every reader of a table — opening it, the
+/// picker's preview, `s` and `S` — so none of them can ask the bound
+/// database about a table of the same name in another.
 pub(super) fn which_connection(app: &App, profile: &str, database: &str) -> String {
     let bound = app
         .dbs
@@ -294,6 +294,15 @@ pub(super) fn which_connection(app: &App, profile: &str, database: &str) -> Stri
     match bound {
         Some(b) if b != database => crate::conn::conn_key(profile, Some(database)),
         _ => profile.to_owned(),
+    }
+}
+
+/// What to say when the connection [`which_connection`] chose is not open.
+pub(super) fn not_open(profile: &str, conn: &str, database: &str) -> String {
+    if conn == profile {
+        format!("{profile} is not open")
+    } else {
+        format!("{database} is not open yet — ⏎ it first")
     }
 }
 

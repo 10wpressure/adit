@@ -46,9 +46,9 @@ use crate::db::{Access, Db, QueryResult};
 use catalog::Catalog;
 use catalog_load::{
     columns_arrived, databases_arrived, drop_cached_under, index_arrived, list_failed,
-    load_catalog_if_needed, preview_due, refresh_stale_tables, save_cache, seed_at_startup,
-    seed_from_cache, spawn_catalog_view, spawn_columns, spawn_databases, spawn_schemas,
-    spawn_tables, which_connection,
+    load_catalog_if_needed, not_open, preview_due, refresh_stale_tables, save_cache,
+    seed_at_startup, seed_from_cache, spawn_catalog_view, spawn_columns, spawn_databases,
+    spawn_schemas, spawn_tables, which_connection,
 };
 use export::{
     copy_to_clipboard, export_clipboard, export_file, selected_row, write_query, yank_target,

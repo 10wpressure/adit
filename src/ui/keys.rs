@@ -573,21 +573,27 @@ fn table_view(app: &mut App, tx: &mpsc::Sender<Msg>, what: crate::ui::Catalogue)
         .and_then(|c| c.nodes.get(idx))
         .cloned();
     let Some(Node::Table {
-        qualifier, name, ..
+        database,
+        qualifier,
+        name,
+        ..
     }) = node
     else {
         app.status = format!("{} is for a table; ⏎ opens a database", what.noun());
         return;
     };
     // that row's connection, not the editor's: reading a table's shape
-    // must not move the query buffer to another database
-    let Some(db) = app.dbs.get(&profile).cloned() else {
-        app.status = format!("{profile} is not open");
+    // must not move the query buffer to another database. And that row's
+    // database's: on Postgres the profile's own connection would describe
+    // a table of the same name in the database it is bound to
+    let conn = which_connection(app, &profile, &database);
+    let Some(db) = app.dbs.get(&conn).cloned() else {
+        app.status = crate::ui::not_open(&profile, &conn, &database);
         return;
     };
     app.busy = true;
     app.status = format!("{} of {qualifier}.{name}", what.noun());
-    let origin = app.origin(&profile);
+    let origin = app.origin(&conn);
     crate::ui::spawn_catalog_view(&db, tx, qualifier, name, origin, what);
 }
 
@@ -933,12 +939,7 @@ pub(crate) fn go_to_table(
     // Postgres cannot reach another database from this connection, so the
     // table's own database decides which connection the editor runs
     // against from here.
-    let primary = app.dbs.get(profile).cloned();
-    let bound = primary.as_ref().and_then(|d| d.connected_database());
-    let want = match bound {
-        Some(b) if b != database => crate::conn::conn_key(profile, Some(database)),
-        _ => profile.to_owned(),
-    };
+    let want = which_connection(app, profile, database);
     let Some(db) = app.dbs.get(&want).cloned() else {
         app.status = format!("{database} is not open yet — ⏎ it first");
         return;
