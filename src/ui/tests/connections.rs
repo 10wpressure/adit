@@ -551,6 +551,132 @@ async fn a_failed_cancel_on_a_switch_leaves_the_switch_busy() {
     assert!(a.busy, "the switch is still on its way");
 }
 
+/// Tightening is never interrupted; loosening production is. The prompt is
+/// the one guard between a keystroke and a writable production session.
+#[tokio::test]
+async fn only_loosening_production_asks_first() {
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+    let reg = Arc::new(Mutex::new(crate::conn::Registry::new(
+        crate::config::Config::default(),
+    )));
+
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.active = "pg-prod".into();
+    a.access = Access::ReadWrite;
+    request_access(&mut a, &reg, &tx, Access::ReadOnly);
+    assert!(a.confirm.is_none(), "tightening should not ask");
+    assert!(a.status.contains("reopening"), "{}", a.status);
+
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.active = "pg-prod".into();
+    a.access = Access::ReadOnly;
+    request_access(&mut a, &reg, &tx, Access::ReadWrite);
+    let q = a
+        .confirm
+        .as_ref()
+        .map(|c| c.question.clone())
+        .unwrap_or_default();
+    assert!(q.contains("PRODUCTION"), "no production warning: {q:?}");
+    assert!(!a.busy, "it started reopening before asking");
+
+    // answering no leaves it alone
+    answer(&mut a, &reg, &tx, false);
+    assert!(a.confirm.is_none());
+    assert_eq!(a.access, Access::ReadOnly);
+    assert!(!a.busy, "declining still reopened it");
+
+    // and a non-production profile is not interrupted at all
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.access = Access::ReadOnly;
+    request_access(&mut a, &reg, &tx, Access::ReadWrite);
+    assert!(a.confirm.is_none(), "a dev profile should not ask");
+    assert!(a.status.contains("reopening"), "{}", a.status);
+}
+
+/// The opposite of a profile switch: a swap keeps the grid. Same profile,
+/// same database, same rows — only the write permission moved, and losing
+/// your place over that is pure annoyance.
+#[tokio::test]
+async fn a_successful_swap_keeps_the_grid() {
+    let result = QueryResult {
+        columns: vec![("c".into(), "String".into())],
+        rows: vec![vec!["v".into()]; 5],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Results, EditorMode::Normal, result);
+    a.access = Access::ReadWrite;
+    a.col_offset = 1;
+    a.row = 3;
+    let g = a.origin(&a.active.clone());
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Reopened(Access::ReadOnly, test_db())),
+    );
+    assert_eq!(a.access, Access::ReadOnly);
+    assert_eq!(a.result.rows.len(), 5, "the grid was thrown away");
+    assert_eq!(a.widths.len(), 1, "the column widths were thrown away");
+    assert_eq!(a.col_offset, 1, "the horizontal position was lost");
+    assert_eq!(a.row, 3, "the selected row was lost");
+}
+
+/// The regression that shipped in the first version of profile switching:
+/// `Connected` set `busy` but never started the fetch, so every profile
+/// after the first showed an empty tree for ever. Asserting the flag is not
+/// enough — the proof is that a request actually goes out.
+#[tokio::test]
+async fn switching_starts_the_new_catalog_load() {
+    let (tx, mut rx) = mpsc::channel::<Msg>(8);
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let g = a.invalidate("pg-dev");
+
+    apply(
+        &mut a,
+        Msg::Work(g, Work::Connected("pg-dev".into(), test_db())),
+        &tx,
+    );
+    assert!(a.busy, "nothing is loading");
+
+    // the spawned fetch runs against an unroutable host and reports back;
+    // receiving anything at all is the evidence it was started
+    let got = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+        .await
+        .expect("no catalog request was ever made")
+        .expect("channel closed");
+    // addressed to the connection that was switched to, not to the one
+    // that was on screen when it was asked for
+    let Msg::Work(at, _) = got else {
+        panic!("unexpected reply to the catalog request")
+    };
+    assert_eq!(at.profile, "pg-dev", "the load was addressed elsewhere");
+}
+
+/// Switching back must not re-query a tree that is already on screen.
+#[tokio::test]
+async fn switching_back_reuses_a_loaded_catalog() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let g = a.origin("ch-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Databases(vec!["ch_only".into()])),
+    );
+    assert!(a.catalogs["ch-dev"].loaded);
+
+    let g = a.invalidate("pg-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Connected("pg-dev".into(), test_db())),
+    );
+    let g = a.invalidate("ch-dev");
+    apply_t(
+        &mut a,
+        Msg::Work(g, Work::Connected("ch-dev".into(), test_db())),
+    );
+
+    assert_eq!(a.active, "ch-dev");
+    assert!(!a.busy, "a loaded catalog was fetched again");
+    assert_eq!(a.catalogs["ch-dev"].nodes.len(), 1);
+}
+
 /// pg-dev and its second database `other`, open in the app and in a
 /// registry the keys share, with the cursor on pg-dev's row.
 async fn two_databases() -> (App, Arc<Mutex<crate::conn::Registry>>) {
