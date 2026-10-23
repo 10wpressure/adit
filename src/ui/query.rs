@@ -10,14 +10,39 @@ use tokio_util::sync::CancellationToken;
 
 /// Cancel and kill anything still running, bounded so shutdown cannot hang.
 /// Disconnecting is not cancelling: the server keeps executing without this.
-pub async fn cancel_in_flight(db: &Db, running: Option<(String, CancellationToken)>) {
-    let Some((id, tok)) = running else { return };
+///
+/// What went wrong is returned rather than printed: while the TUI owns the
+/// screen, stderr lands on top of it and the status line never hears.
+pub async fn cancel_in_flight(
+    db: &Db,
+    running: Option<(String, CancellationToken)>,
+) -> Option<String> {
+    let (id, tok) = running?;
     tok.cancel();
     match tokio::time::timeout(SHUTDOWN_GRACE, db.kill(&id)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => eprintln!("adit: could not cancel {id} on exit: {}", reason(&e)),
-        Err(_) => eprintln!("adit: cancel of {id} unconfirmed after {SHUTDOWN_GRACE:?}"),
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(format!("could not cancel {id}: {}", reason(&e))),
+        Err(_) => Some(format!(
+            "cancel of {id} unconfirmed after {SHUTDOWN_GRACE:?}"
+        )),
     }
+}
+
+/// [`cancel_in_flight`] in the background, for a TUI still on screen: a
+/// cancel that went wrong is said on the status line, addressed to
+/// `origin`.
+pub(super) fn cancel_aside(
+    db: Arc<Db>,
+    running: (String, CancellationToken),
+    tx: &mpsc::Sender<Msg>,
+    origin: Origin,
+) {
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        if let Some(why) = cancel_in_flight(&db, Some(running)).await {
+            let _ = tx.send(Msg::Work(origin, Work::Aside(why))).await;
+        }
+    });
 }
 
 fn describe(r: &QueryResult) -> String {

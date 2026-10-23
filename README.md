@@ -355,8 +355,9 @@ the config design.
 **Connections** — every configured profile is a root, open or not, with
 its state on the row: `ro`/`rw`, `prod`, `idle` for one the idle sweep
 closed, and the reason when one will not open. `⏎` or `o` connects,
-expands a database or loads a table; `x` lets go of a connection and
-asks first only if that would cancel a query it is running. `j`/`k`
+expands a database or loads a table; `x` lets go of a connection, the
+other Postgres databases opened through it included, and asks first
+only if that would cancel a query it is running. `j`/`k`
 move, `/` filters across every connection at once, `s` shows a table's
 columns, types, nullability and keys, `S` shows its indexes, `y` copies
 the name, `r` refetches.

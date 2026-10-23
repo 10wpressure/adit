@@ -61,8 +61,8 @@ use profiles::{
 };
 pub use query::cancel_in_flight;
 use query::{
-    accept_completion, after_typing, open_menu, query_replied, refresh_menu, start_query,
-    step_history,
+    accept_completion, after_typing, cancel_aside, open_menu, query_replied, refresh_menu,
+    start_query, step_history,
 };
 
 /// Everything a spawned task reports back.
@@ -166,6 +166,9 @@ enum Work {
     /// on the server with nothing to cancel it by
     Catalogue(Box<Result<QueryResult, String>>),
     Status(String),
+    /// said in passing: it ends no work, so the spinner is left to what
+    /// is still running — a switch the failed cancel was on its way to
+    Aside(String),
     /// the profile list changed under us
     Profiles(Vec<ProfileRow>),
     Connected(String, Arc<Db>),
@@ -1007,8 +1010,11 @@ pub async fn run(
         crate::timing("first frame", at);
     }
 
-    if let Some(db) = app.db() {
-        cancel_in_flight(&db, app.running.take()).await;
+    // the screen is restored, so stderr is where this belongs now
+    if let Some(db) = app.db()
+        && let Some(why) = cancel_in_flight(&db, app.running.take()).await
+    {
+        eprintln!("adit: on exit, {why}");
     }
     crate::conn::close_all(&reg).await;
     Ok(())
@@ -1096,6 +1102,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             app.busy = app.running.is_some();
             app.status = s;
         }
+        Work::Aside(s) => app.status = s,
         // a switch overtaken by a later one moves nothing: it is open, and
         // the sweep will close it if you never come back to it
         Work::Connected(name, _) | Work::SwitchFailed(name, ..) if app.overtaken(&name) => {}
@@ -1187,7 +1194,7 @@ fn answer(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>, yes
     let Some(c) = app.confirm.take() else { return };
     match (yes, c.action) {
         (true, Pending::Reopen(access)) => reopen(app, reg, tx, access),
-        (true, Pending::Disconnect(profile)) => close_now(app, reg, profile),
+        (true, Pending::Disconnect(profile)) => close_now(app, reg, tx, profile),
         (false, Pending::Disconnect(profile)) => {
             app.status = format!("left {profile} alone");
         }

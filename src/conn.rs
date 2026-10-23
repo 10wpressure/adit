@@ -715,6 +715,19 @@ impl Registry {
         self.open.remove(name).map(|e| e.db)
     }
 
+    /// Take every connection `profile` has, its own and each second
+    /// database's, for the caller to close. Opens of them still in flight
+    /// are cancelled too.
+    pub fn take_profile(&mut self, profile: &str) -> Vec<Arc<Db>> {
+        let ours = |name: &str| split_conn(name).0 == profile;
+        self.pending.retain(|name, _| !ours(name));
+        let names: Vec<String> = self.open.keys().filter(|n| ours(n)).cloned().collect();
+        names
+            .iter()
+            .filter_map(|n| self.open.remove(n).map(|e| e.db))
+            .collect()
+    }
+
     /// Close whatever has been idle too long. Returns the names closed, for
     /// the status line: a connection that vanished silently and reopened
     /// silently is indistinguishable from one that was never closed, and the
@@ -839,6 +852,12 @@ pub async fn close(reg: &Mutex<Registry>, name: &str) -> bool {
     let closed = db.is_some();
     close_each(db.into_iter().collect()).await;
     closed
+}
+
+/// [`Registry::take_profile`] over the shared lock, closing what it took.
+pub async fn close_profile(reg: &Mutex<Registry>, profile: &str) {
+    let closing = reg.lock().await.take_profile(profile);
+    close_each(closing).await;
 }
 
 /// [`Registry::close_idle`] over the shared lock.

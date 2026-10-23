@@ -521,6 +521,139 @@ async fn disconnecting_one_does_not_cancel_another_s_query() {
     assert!(!token.is_cancelled(), "ch-dev's query was cancelled");
 }
 
+/// A cancel that fails while switching away says so, and leaves the
+/// spinner going for the switch still under way.
+#[tokio::test]
+async fn a_failed_cancel_on_a_switch_leaves_the_switch_busy() {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    let reg = Arc::new(Mutex::new(crate::conn::Registry::new(
+        crate::config::Config::default(),
+    )));
+    a.running = Some(("q1".into(), tokio_util::sync::CancellationToken::new()));
+    let (tx, mut rx) = mpsc::channel::<Msg>(8);
+
+    request_switch(&mut a, &reg, &tx, "pg-prod".into());
+    assert!(a.busy);
+
+    // two replies are on their way: the switch's and the cancel's
+    let said = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let msg = rx.recv().await.expect("a message");
+            if let Msg::Work(_, Work::Aside(_)) = msg {
+                return msg;
+            }
+        }
+    })
+    .await
+    .expect("nothing was said about the cancel");
+    apply(&mut a, said, &tx);
+    assert!(a.status.contains("q1"), "{}", a.status);
+    assert!(a.busy, "the switch is still on its way");
+}
+
+/// pg-dev and its second database `other`, open in the app and in a
+/// registry the keys share, with the cursor on pg-dev's row.
+async fn two_databases() -> (App, Arc<Mutex<crate::conn::Registry>>) {
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.profiles.push(ProfileRow {
+        name: "pg-dev".into(),
+        production: false,
+        target: String::new(),
+        group: None,
+    });
+    let reg = Arc::new(Mutex::new(crate::conn::Registry::new(
+        crate::config::Config::default(),
+    )));
+    for name in ["pg-dev", "pg-dev/other"] {
+        let db = test_db();
+        a.dbs.insert(name.into(), db.clone());
+        reg.lock().await.insert(name, db);
+    }
+    a.rebuild_workspace();
+    let at = a
+        .workspace
+        .rows()
+        .iter()
+        .position(|r| r.profile == "pg-dev")
+        .expect("pg-dev is listed");
+    a.workspace.state.select(Some(at));
+    (a, reg)
+}
+
+/// `x` on a profile lets go of all of it. A second Postgres database is a
+/// connection of its own, and closing only the profile's left it open
+/// with nothing in the tree to show it.
+#[tokio::test]
+async fn x_closes_every_database_of_the_profile() {
+    let (mut a, reg) = two_databases().await;
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+
+    keys::handle_key(&mut a, key_for('x'), &reg, &tx);
+
+    assert!(!a.dbs.contains_key("pg-dev"), "{:?}", a.dbs.keys());
+    assert!(!a.dbs.contains_key("pg-dev/other"), "{:?}", a.dbs.keys());
+    assert!(a.dbs.contains_key("ch-dev"), "another profile was closed");
+    // the registry lets go in the background
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let r = reg.lock().await;
+            if !r.is_open("pg-dev") && !r.is_open("pg-dev/other") {
+                break;
+            }
+            drop(r);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "still open in the registry");
+}
+
+/// Only the second database open, the profile's own connection closed or
+/// never made: `x` on the profile still has something to close.
+#[tokio::test]
+async fn x_closes_a_second_database_left_open_on_its_own() {
+    let (mut a, reg) = two_databases().await;
+    a.dbs.remove("pg-dev");
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+
+    keys::handle_key(&mut a, key_for('x'), &reg, &tx);
+
+    assert!(!a.dbs.contains_key("pg-dev/other"), "{}", a.status);
+}
+
+/// A query running on the profile's second database is cancelled on that
+/// connection, and a cancel that cannot be confirmed says so on the status
+/// line. It went to stderr, under the TUI, where nobody could read it.
+#[tokio::test]
+async fn a_failed_cancel_on_x_is_on_the_status_line() {
+    let (mut a, reg) = two_databases().await;
+    // the profile's own connection already closed, so a cancel sent there
+    // rather than where the query runs finds nothing to send it on
+    a.dbs.remove("pg-dev");
+    a.active = "pg-dev/other".into();
+    let token = tokio_util::sync::CancellationToken::new();
+    a.running = Some(("q1".into(), token.clone()));
+    let (tx, mut rx) = mpsc::channel::<Msg>(8);
+
+    keys::handle_key(&mut a, key_for('x'), &reg, &tx);
+    assert!(a.confirm.is_some(), "it should ask before cancelling");
+    keys::handle_key(&mut a, key_for('y'), &reg, &tx);
+    assert!(!a.dbs.contains_key("pg-dev/other"));
+
+    // the offline client cannot reach a server to kill the query on
+    let msg = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+        .await
+        .expect("nothing was said about the cancel")
+        .expect("a message");
+    apply(&mut a, msg, &tx);
+    assert!(token.is_cancelled());
+    assert!(
+        a.status.contains("cancel") && a.status.contains("q1"),
+        "{}",
+        a.status
+    );
+}
+
 /// An idle-closed connection must look different from one never opened:
 /// the first reopens silently on next use and the second has not been
 /// tried.

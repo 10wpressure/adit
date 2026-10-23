@@ -1,7 +1,7 @@
 //! Profile editing, configuration reloads and connection lifecycle.
 
 use super::{
-    App, ClosedBy, Confirm, Msg, Origin, Pending, Work, cancel_in_flight, catalog,
+    App, ClosedBy, Confirm, Msg, Origin, Pending, Work, cancel_aside, cancel_in_flight, catalog,
     drop_cached_under, load_catalog_if_needed, refresh_stale_tables, save_cache, spawn_schemas,
     verbose, whole,
 };
@@ -192,10 +192,15 @@ pub(super) fn swept(app: &mut App, names: &[String], by: ClosedBy) {
 pub(super) fn disconnect(
     app: &mut App,
     reg: &Arc<Mutex<Registry>>,
-    _tx: &mpsc::Sender<Msg>,
+    tx: &mpsc::Sender<Msg>,
     profile: String,
 ) {
-    if !app.dbs.contains_key(&profile) {
+    // a second database open on its own counts: `x` closes that too
+    if !app
+        .dbs
+        .keys()
+        .any(|n| crate::conn::split_conn(n).0 == profile)
+    {
         app.status = format!("{profile} is not open");
         return;
     }
@@ -207,34 +212,61 @@ pub(super) fn disconnect(
         });
         return;
     }
-    close_now(app, reg, profile);
+    close_now(app, reg, tx, profile);
 }
 
 /// The close itself, once there is nothing left to ask about.
-pub(super) fn close_now(app: &mut App, reg: &Arc<Mutex<Registry>>, profile: String) {
+///
+/// Every connection of the profile goes: on Postgres a second database is
+/// a connection of its own, and its rows go with the profile's tree, so
+/// one left open would be open with nothing on screen to say so.
+pub(super) fn close_now(
+    app: &mut App,
+    reg: &Arc<Mutex<Registry>>,
+    tx: &mpsc::Sender<Msg>,
+    profile: String,
+) {
+    let ours = |name: &str| crate::conn::split_conn(name).0 == profile;
     // Taking `running` unconditionally would discard the *active*
     // connection's handle when closing some other connection, orphaning
-    // its query server-side.
-    let running = (profile == app.active_profile())
-        .then(|| app.running.take())
+    // its query server-side. It is cancelled on the connection it runs on,
+    // which may be one of the profile's second databases.
+    let running = ours(&app.active)
+        .then(|| app.running.take().zip(app.db()))
         .flatten();
-    let db = app.dbs.remove(&profile);
+    let names: Vec<String> = app
+        .dbs
+        .keys()
+        .chain(app.pending_schemas.keys())
+        .filter(|n| ours(n) && **n != profile)
+        .cloned()
+        .collect();
+    for name in &names {
+        app.dbs.remove(name);
+        app.pending_schemas.remove(name);
+        app.invalidate(name);
+    }
+    app.dbs.remove(&profile);
 
     app.catalogs.remove(&profile);
     app.workspace.collapse(&profile);
     app.workspace.opened(&profile); // deliberately closed, not swept
-    app.invalidate(&profile);
+    let origin = app.invalidate(&profile);
     app.busy = app.running.is_some();
     app.status = format!("closed {profile} · ⏎ to open it again");
 
-    let reg = reg.clone();
+    let (reg, tx) = (reg.clone(), tx.clone());
     tokio::spawn(async move {
         // disconnecting is not cancelling: a server keeps executing for
         // a client that merely hung up
-        if let (Some(db), Some(running)) = (db, running) {
-            cancel_in_flight(&db, Some(running)).await;
+        let failed = match running {
+            Some((running, db)) => cancel_in_flight(&db, Some(running)).await,
+            None => None,
+        };
+        crate::conn::close_profile(&reg, &profile).await;
+        if let Some(why) = failed {
+            let _ = tx.send(Msg::Work(origin, Work::Aside(why))).await;
         }
-        crate::conn::close(&reg, &profile).await;
     });
 }
 
@@ -270,14 +302,17 @@ pub(super) fn request_switch(
         return;
     }
 
-    if let (Some(running), Some(db)) = (app.running.take(), app.db()) {
-        tokio::spawn(async move { cancel_in_flight(&db, Some(running)).await });
-    }
+    let leaving = (app.running.take(), app.db(), app.active.clone());
 
     // the connection being opened is invalidated before the task starts, so
     // anything still in flight for that name is stale on arrival. Other
     // connections are untouched — that is the point of a per-profile epoch.
     let origin = app.invalidate(&name);
+    if let (Some(running), Some(db), from) = leaving {
+        // addressed after the invalidation, which may have been its own
+        let to = app.origin(&from);
+        cancel_aside(db, running, tx, to);
+    }
     app.busy = true;
     app.status = format!("opening {name}… (may prompt for a password)");
 
@@ -611,12 +646,13 @@ pub(super) fn reopen(
     tx: &mpsc::Sender<Msg>,
     access: Access,
 ) {
-    if let (Some(running), Some(db)) = (app.running.take(), app.db()) {
-        tokio::spawn(async move { cancel_in_flight(&db, Some(running)).await });
-    }
+    let leaving = (app.running.take(), app.db());
     // the same connection at a different access level is a new connection
     let active = app.active.clone();
     let origin = app.invalidate(&active);
+    if let (Some(running), Some(db)) = leaving {
+        cancel_aside(db, running, tx, origin.clone());
+    }
     app.busy = true;
     app.status = format!("reopening {} as {}…", app.active, verbose(access));
 
