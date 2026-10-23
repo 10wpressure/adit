@@ -85,7 +85,7 @@ jobs:
       - name: the same data in all three, for the comparison below
         env:
           XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
-        run: cargo run --bin seed
+        run: cargo run --features dev --bin seed
       - name: one value, read from three engines, must be one value
         env:
           XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg

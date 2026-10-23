@@ -18,6 +18,16 @@ exclude = ["dev/", ".github/", ".scripts/", "docs/ARCHITECTURE.md"]
 # without this, adding a second binary makes `cargo run` ambiguous
 default-run = "adit"
 
+# `seed` fills the dev stack with fake data, dropping and recreating its
+# tables: a developer's tool, never one `cargo install` should put on a
+# PATH beside adit. `cargo run --features dev --bin seed`.
+[features]
+dev = ["dep:fake", "dep:rand"]
+
+[[bin]]
+name = "seed"
+required-features = ["dev"]
+
 [dependencies]
 anyhow = "1"
 arboard = { version = "3.6.1", default-features = false }
@@ -26,10 +36,10 @@ clickhouse = "0.15"
 crossterm = { version = "0.29", features = ["event-stream"] }
 dirs = "7.0.0"
 edtui = { version = "0.11", default-features = false, features = ["arboard", "mouse-support"] }
-fake = "5.1.0"
+fake = { version = "5.1.0", optional = true }
 futures = "0.3"
 nucleo-matcher = "0.3.1"
-rand = "0.10"
+rand = { version = "0.10", optional = true }
 ratatui = "0.30"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"

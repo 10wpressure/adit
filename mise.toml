@@ -37,34 +37,43 @@ run = "docker compose -f dev/compose.yaml logs -f --tail=50"
 description = "Build the binary"
 run = "cargo build"
 
+# Every task that connects reads dev/xdg, as smoke does, never the
+# developer's own ~/.config/adit: `dump` used to open whatever the default
+# profile was, which on a work machine is a work database.
 [tasks.run]
 description = "Run adit (starts databases first)"
 depends = ["up"]
+env = { XDG_CONFIG_HOME = "{{cwd}}/dev/xdg" }
 run = "cargo run --"
 
 [tasks.dump]
 description = "Exercise the data path headlessly (no TTY needed)"
 depends = ["up"]
-run = "cargo run -- --dump"
+env = { XDG_CONFIG_HOME = "{{cwd}}/dev/xdg" }
+run = "cargo run -- -p ch-dev --dump"
 
 [tasks.cancel-check]
 description = "Verify cancellation kills the query server-side"
 depends = ["up"]
+env = { XDG_CONFIG_HOME = "{{cwd}}/dev/xdg" }
 run = "cargo run -- --cancel-check"
 
 [tasks."readonly-check"]
 description = "Verify a read-only profile cannot write (dev fixtures only)"
 depends = ["up"]
+env = { XDG_CONFIG_HOME = "{{cwd}}/dev/xdg" }
 run = "cargo run -- --readonly-check"
 
 [tasks."switch-check"]
 description = "Verify the connection registry: reuse, idle close, reopen"
 depends = ["up"]
+env = { XDG_CONFIG_HOME = "{{cwd}}/dev/xdg" }
 run = "cargo run -- --switch-check"
 
 [tasks.timing]
 description = "Measure startup on a release build (needs a tty, so via script)"
 depends = ["up"]
+env = { XDG_CONFIG_HOME = "{{cwd}}/dev/xdg" }
 run = """
 cargo build --release
 for i in 1 2 3 4 5; do
@@ -77,7 +86,7 @@ done
 [tasks.seed]
 description = "Fill the dev databases with deterministic fake data"
 depends = ["up"]
-run = "cargo run --bin seed"
+run = "cargo run --features dev --bin seed"
 
 [tasks.test]
 description = "Run all tests (integration tests manage their own containers)"
@@ -115,7 +124,7 @@ run = [
   # checkout would print the world-readable warning on every run
   "chmod 600 dev/xdg/adit/config.toml",
   # the cross-engine check reads generated rows, not fixtures
-  "cargo run --bin seed",
+  "cargo run --features dev --bin seed",
   # every engine, because the decimal check only covers the profile it runs
   # against and it is the one assertion that must never quietly drift
   "cargo run --bin adit -- -p ch-dev --dump --expect-precision",

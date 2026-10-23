@@ -556,7 +556,11 @@ The dev stack, and what runs against it.
 **`dev/compose.yaml` is for interactive development.** ClickHouse (HTTP
 18123, native 19000), MySQL 13306, PostgreSQL 15432, seeded from
 `dev/fixtures/`. Host ports are offset into the 1xxxx range so they cannot
-collide with a real local install or a tunnelled production port. MySQL runs
+collide with a real local install or a tunnelled production port, and are
+published on loopback only, since the credentials are throwaway ones. The
+mise tasks that connect read `dev/xdg`, never your own config, and `seed`,
+which drops and recreates the stack's tables, is built only with
+`--features dev`, so `cargo install` leaves it out. MySQL runs
 `require_secure_transport=ON` on purpose, reproducing the production
 condition where TLS is mandatory but the server's auto-generated certificate
 is rejected by Rust and Go TLS stacks.

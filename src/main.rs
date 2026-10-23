@@ -498,7 +498,10 @@ mod tests {
                 let l = l.trim().trim_start_matches('"');
                 l.strip_prefix("cargo run --bin adit -- ")
                     .map(|a| format!("adit {}", normal(a)))
-                    .or_else(|| l.starts_with("cargo run --bin seed").then(|| "seed".into()))
+                    .or_else(|| {
+                        l.starts_with("cargo run --features dev --bin seed")
+                            .then(|| "seed".into())
+                    })
             })
             .collect();
 
@@ -510,7 +513,10 @@ mod tests {
                 let l = l.trim().trim_start_matches("run: ");
                 l.strip_prefix("./target/debug/adit ")
                     .map(|a| format!("adit {}", normal(a)))
-                    .or_else(|| l.starts_with("cargo run --bin seed").then(|| "seed".into()))
+                    .or_else(|| {
+                        l.starts_with("cargo run --features dev --bin seed")
+                            .then(|| "seed".into())
+                    })
             })
             .collect();
 
