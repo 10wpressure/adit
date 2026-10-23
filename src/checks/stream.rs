@@ -81,6 +81,16 @@ pub async fn stream_check() -> Result<()> {
             }
         }
     }
+    for engine in FLOODED {
+        let name = format!("{engine} cap+1");
+        match just_over(engine).await {
+            Ok(note) => println!("  {name:<12} PASS ({note})"),
+            Err(why) => {
+                println!("  {name:<12} FAIL ({why:#})");
+                failures += 1;
+            }
+        }
+    }
     for engine in ["pg-dev", "sqlite"] {
         let name = format!("{engine} returning");
         match returning_writes_all(engine).await {
@@ -320,6 +330,24 @@ async fn flood_memory(engine: &str, access: Access) -> Result<String> {
         small >> 20,
         large >> 20
     ))
+}
+
+/// One row over the cap, read-only, several times. The statement is
+/// stopped when it may already have finished, and a cancel that outlived
+/// it must not kill the next one: `MySQL` would answer that with 1317,
+/// "Query execution was interrupted". `--flood-one` runs three more
+/// statements on the connection and fails if any of them does.
+async fn just_over(engine: &str) -> Result<String> {
+    const TIMES: usize = 5;
+    for _ in 0..TIMES {
+        let (_, kept) = peak_of(engine, ROW_CAP + 1, Access::ReadOnly).await?;
+        ensure!(
+            kept == format!("{ROW_CAP} true"),
+            "{} rows kept as {kept:?}",
+            ROW_CAP + 1
+        );
+    }
+    Ok(format!("{TIMES} runs, the connection answered after each"))
 }
 
 /// Peak resident bytes of `adit --flood-one`, and what it printed.

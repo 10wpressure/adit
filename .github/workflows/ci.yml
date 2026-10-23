@@ -90,6 +90,9 @@ jobs:
         env:
           XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
         run: ./target/debug/adit --cross-engine-check
+      # the stream check reads each flood's peak memory from /usr/bin/time,
+      # which a stock runner does not have
+      - run: sudo apt-get install -y time
       - name: a query that fails after it has started answering
         env:
           XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
