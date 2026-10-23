@@ -117,7 +117,7 @@ fn test_db() -> Arc<Db> {
     Arc::new(Db::clickhouse_offline())
 }
 /// A query's reply, addressed as `spawn_query` addresses it.
-fn query_reply(id: &str, tab: usize, result: Result<QueryResult, String>) -> Work {
+fn query_reply(id: &str, tab: crate::ui::tabs::TabId, result: Result<QueryResult, String>) -> Work {
     Work::Query(Box::new(QueryReply {
         id: id.into(),
         tab,

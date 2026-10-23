@@ -190,8 +190,9 @@ enum Work {
 pub struct QueryReply {
     /// the id `running` holds while this query is in flight
     pub id: String,
-    /// the tab it was run from, on its own connection
-    pub tab: usize,
+    /// the tab it was run from, on its own connection: an id, since tab
+    /// numbers are reused
+    pub tab: tabs::TabId,
     pub result: Result<QueryResult, String>,
     /// it was cancelled and the server did not confirm the kill
     pub still_running: bool,
@@ -665,6 +666,16 @@ impl App {
     }
 
     /// Where the tabs are, for the pane title.
+    /// The live tab's id on the active connection, for a query run from
+    /// it. Made here if this connection has had no tabs yet: its one tab
+    /// needs an id as much as a ninth does.
+    fn current_tab_id(&mut self) -> tabs::TabId {
+        self.tabs
+            .entry(self.active.clone())
+            .or_default()
+            .current_id()
+    }
+
     fn tab_position(&self) -> (usize, usize) {
         self.tabs
             .get(&self.active)

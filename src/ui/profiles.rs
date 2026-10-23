@@ -247,6 +247,14 @@ pub(super) fn close_now(
         app.invalidate(name);
     }
     app.dbs.remove(&profile);
+    // and the rows its tabs were holding: the text stays, for when it is
+    // opened again, but a closed connection's grids are memory spent on
+    // nothing, up to nine capped results each
+    for (conn, tabs) in &mut app.tabs {
+        if ours(conn) {
+            tabs.clear_grids();
+        }
+    }
 
     app.catalogs.remove(&profile);
     app.workspace.collapse(&profile);

@@ -348,7 +348,10 @@ the editor's title with the current one marked, rather than in a tab bar
 of its own: a bar would cost a row of the editor permanently. Each tab keeps its own result, its own scroll position and the connection
 it came from, so a second tab is somewhere to compare two answers rather
 than somewhere to lose one. A query that finishes after you have moved on
-waits in the tab that asked for it.
+waits in the tab that asked for it; if you closed that tab, its rows are
+dropped and the status line says so, never filed into a new tab that
+took its number. `x` on a connection keeps its tabs' text but lets go of
+their results.
 
 Closing a tab that has a query in it asks first, and the query it closes
 joins the history ring — `␣[` brings it back for the rest of the session.

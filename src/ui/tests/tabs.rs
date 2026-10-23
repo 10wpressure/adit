@@ -82,7 +82,7 @@ fn each_tab_keeps_its_own_result() {
 
     // a result of tab two's own
     let origin = a.invalidate(&a.active.clone());
-    let tab = a.tab_position().0;
+    let tab = a.current_tab_id();
     let second = QueryResult {
         columns: vec![("c".into(), "String".into())],
         rows: vec![vec!["from-tab-two".into()]],
@@ -322,8 +322,8 @@ fn a_late_result_waits_in_the_tab_that_asked_for_it() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
     press(&mut a, " t");
     let origin = a.invalidate(&a.active.clone());
-    let tab = a.tab_position().0;
-    assert_eq!(tab, 2);
+    assert_eq!(a.tab_position().0, 2);
+    let tab = a.current_tab_id();
 
     press(&mut a, " 1");
     let r = QueryResult {
@@ -349,10 +349,11 @@ fn a_late_result_waits_in_the_tab_that_asked_for_it() {
     assert!(there.contains("late"), "the result was lost:\n{there}");
 }
 
-/// A tab closed while its query was running has nowhere to put the rows,
-/// and somebody waited for them — so they land here rather than nowhere.
+/// A tab closed while its query was running has nowhere to put the rows.
+/// They are dropped, and the status line says so: shown where you are,
+/// they would be labelled as some other tab's.
 #[test]
-fn a_result_for_a_tab_that_is_gone_lands_where_you_are() {
+fn a_result_for_a_tab_that_is_gone_is_dropped_and_said() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
     let origin = a.invalidate(&a.active.clone());
     let tab = 7; // never opened
@@ -364,8 +365,39 @@ fn a_result_for_a_tab_that_is_gone_lands_where_you_are() {
     };
     apply_t(&mut a, Msg::Work(origin, query_reply("q1", tab, Ok(r))));
     assert!(
-        render(&mut a, 100, 30).contains("orphan"),
-        "the rows were dropped"
+        !render(&mut a, 100, 30).contains("orphan"),
+        "a closed tab's rows were shown here"
+    );
+    assert!(a.status.contains("dropped"), "{}", a.status);
+}
+
+/// Run a query in tab 2, close the tab, open a new one: it is tab 2 again,
+/// and the old query's rows used to be filed into it, "in tab 2", as if
+/// the new tab had asked for them.
+#[test]
+fn a_late_result_does_not_land_in_a_tab_that_took_its_number() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    press(&mut a, " t");
+    let origin = a.invalidate(&a.active.clone());
+    let closed = a.current_tab_id();
+    a.close_tab();
+    press(&mut a, " t");
+    assert_eq!(a.tab_position().0, 2, "the number is reused");
+    press(&mut a, " 1");
+
+    let r = QueryResult {
+        columns: vec![("c".into(), "String".into())],
+        rows: vec![vec!["stale".into()]],
+        ..Default::default()
+    };
+    apply_t(&mut a, Msg::Work(origin, query_reply("q1", closed, Ok(r))));
+    assert!(a.status.contains("dropped"), "{}", a.status);
+
+    press(&mut a, " 2");
+    let there = render(&mut a, 100, 30);
+    assert!(
+        !there.contains("stale"),
+        "the closed tab's result is in the new tab 2:\n{there}"
     );
 }
 
@@ -374,7 +406,7 @@ fn a_result_for_a_tab_that_is_gone_lands_where_you_are() {
 fn a_result_on_its_own_tab_is_not_labelled() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
     let origin = a.invalidate(&a.active.clone());
-    let tab = a.tab_position().0;
+    let tab = a.current_tab_id();
 
     let r = QueryResult {
         columns: vec![("c".into(), "String".into())],

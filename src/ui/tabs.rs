@@ -33,6 +33,13 @@ use std::collections::BTreeMap;
 /// bounded so a stuck key cannot allocate forever.
 pub const MAX: usize = 9;
 
+/// Which tab a query was run from, for its result to find its way back.
+///
+/// Not the tab's number. Numbers are reused — close tab 2 and the next new
+/// tab is 2 again — so a result filed by number went into a tab that had
+/// not asked for it. An id is never given out twice on one connection.
+pub type TabId = u64;
+
 /// Everything a tab holds while you are not looking at it.
 ///
 /// The grid travels with the buffer. It used to be shared, and switching
@@ -51,13 +58,16 @@ pub struct Parked {
 /// seventh cannot be half-done — and `clear_grid` is `Grid::default()`
 /// rather than six assignments that could drift apart.
 ///
-/// **Memory.** Each grid is bounded by `db::TOTAL_BYTES_CAP`, so nine
-/// tabs bound the lot at nine times that. Deliberate: the caps exist so a
-/// wide table cannot take the process out, and that still holds — the
-/// bound is bounded, it just got bigger. Reaching it takes nine separately
-/// enormous queries, and the tab that is costing you memory is one `␣x`
-/// away. `the_worst_case_is_bounded_and_known` pins the arithmetic so the
-/// number in this comment cannot drift.
+/// **Memory.** Each grid is bounded by `db::TOTAL_BYTES_CAP`, so one
+/// connection's nine tabs hold at most 144 MiB. That is per connection,
+/// not in all: tabs are kept for every connection, a second Postgres
+/// database being one of its own, so the ceiling is that times the
+/// connections visited in a session. Deliberate: the caps exist so a wide
+/// table cannot take the process out, and one connection still cannot.
+/// Reaching it takes nine separately enormous queries; the tab costing
+/// you memory is one `␣x` away, and `x` on the tree frees the parked grids
+/// of every connection it closes. `the_worst_case_is_bounded_and_known`
+/// pins the arithmetic so the number in this comment cannot drift.
 #[derive(Default)]
 pub struct Grid {
     pub result: crate::db::QueryResult,
@@ -81,6 +91,10 @@ pub struct Tabs {
     current: usize,
     /// every tab that exists, including the live one
     open: Vec<usize>,
+    /// each open tab's id, by its number
+    ids: BTreeMap<usize, TabId>,
+    /// the id the next new tab gets
+    next_id: TabId,
 }
 
 /// A tab nobody has visited: no text, no grid.
@@ -99,6 +113,8 @@ impl Default for Tabs {
             parked: BTreeMap::new(),
             current: 1,
             open: vec![1],
+            ids: BTreeMap::from([(1, 1)]),
+            next_id: 2,
         }
     }
 }
@@ -122,6 +138,16 @@ impl Tabs {
         self.open.len()
     }
 
+    /// The live tab's id, for a query run from it.
+    pub fn current_id(&self) -> TabId {
+        self.ids.get(&self.current).copied().unwrap_or_default()
+    }
+
+    /// The number a tab is shown as, while it is open.
+    fn number_of(&self, id: TabId) -> Option<usize> {
+        self.ids.iter().find(|(_, i)| **i == id).map(|(n, _)| *n)
+    }
+
     /// Every tab but the live one, which is in `App.editor`.
     pub fn parked(&self) -> impl Iterator<Item = &Parked> {
         self.parked.values()
@@ -136,28 +162,31 @@ impl Tabs {
     /// Put a grid into a tab that is not the current one.
     ///
     /// A late result belongs to the tab that started the query.
-    /// `Err` hands the grid back — the tab was closed while its query
-    /// ran, or it is the one you are looking at. Same shape as the rest of
-    /// this module, for the same reason: a refusal that swallows what it
-    /// was given is how rows somebody waited for get dropped.
-    pub fn put_grid(&mut self, tab: usize, grid: Grid) -> Result<(), Grid> {
-        if !self.open.contains(&tab) || tab == self.current {
-            return Err(grid);
+    /// `Ok` is the number it was filed under, to say so. `Err` hands the
+    /// grid back — the tab was closed while its query ran, or it is the
+    /// one you are looking at. Same shape as the rest of this module, for
+    /// the same reason: a refusal that swallows what it was given is the
+    /// caller's to decide, not this one's.
+    pub fn put_grid(&mut self, tab: TabId, grid: Grid) -> Result<usize, Grid> {
+        match self.number_of(tab) {
+            Some(n) if n != self.current => {
+                self.parked.entry(n).or_insert_with(blank).grid = grid;
+                Ok(n)
+            }
+            _ => Err(grid),
         }
-        self.parked.entry(tab).or_insert_with(blank).grid = grid;
-        Ok(())
     }
 
     /// Put a grid into a tab of a connection that is not on screen, where
     /// every tab is parked — its current one too, which `put_grid` refuses
     /// because on screen that one is live in `App`. `Err` hands it back
     /// when the tab was closed.
-    pub fn put_grid_parked(&mut self, tab: usize, grid: Grid) -> Result<(), Grid> {
-        if !self.open.contains(&tab) {
+    pub fn put_grid_parked(&mut self, tab: TabId, grid: Grid) -> Result<usize, Grid> {
+        let Some(n) = self.number_of(tab) else {
             return Err(grid);
-        }
-        self.parked.entry(tab).or_insert_with(blank).grid = grid;
-        Ok(())
+        };
+        self.parked.entry(n).or_insert_with(blank).grid = grid;
+        Ok(n)
     }
 
     /// Drop every parked grid, keeping the text: for a connection whose
@@ -210,6 +239,10 @@ impl Tabs {
         };
         self.open.push(next);
         self.open.sort_unstable();
+        // a fresh id even for a reused number: a result still on its way
+        // to the tab that had it must not find this one
+        self.ids.insert(next, self.next_id);
+        self.next_id += 1;
         self.parked.insert(self.current, live);
         self.current = next;
         Ok(blank())
@@ -228,6 +261,7 @@ impl Tabs {
         };
         self.open.remove(at);
         self.parked.remove(&self.current);
+        self.ids.remove(&self.current);
         // the one to its left, or the first if it was leftmost
         let next = self.open[at.saturating_sub(1)];
         self.current = next;
@@ -390,10 +424,11 @@ mod tests {
     #[test]
     fn a_grid_can_be_put_into_a_tab_you_are_not_on() {
         let mut t = Tabs::default();
+        let first = t.current_id();
         let _ = t.open_new(buffer("one"));
         // on tab 2; the result is tab 1's
         let grid = with_rows("", 5).grid;
-        assert!(t.put_grid(1, grid).is_ok());
+        assert_eq!(t.put_grid(first, grid).ok(), Some(1));
 
         let back = t.switch_to(1, buffer("two")).ok().expect("back to 1");
         assert_eq!(back.grid.result.rows.len(), 5);
@@ -412,7 +447,7 @@ mod tests {
             Some(2),
             "a grid for a tab that is not open was swallowed"
         );
-        let returned = t.put_grid(2, with_rows("", 4).grid);
+        let returned = t.put_grid(t.current_id(), with_rows("", 4).grid);
         assert_eq!(
             returned.err().map(|g| g.result.rows.len()),
             Some(4),
@@ -420,10 +455,33 @@ mod tests {
         );
     }
 
-    /// Nine tabs each holding a capped result is nine times the budget.
-    /// That is deliberate and bounded — the caps exist so a wide table
-    /// cannot take the process out, and it still cannot — but the number
-    /// is written down in `Grid`'s doc comment, so it is pinned here.
+    /// Close tab 2 and open another: it is shown as 2 again, but it is not
+    /// the tab the old query was run from, and that query's result must
+    /// not be filed into it.
+    #[test]
+    fn a_reused_number_is_a_new_tab() {
+        let mut t = Tabs::default();
+        let _ = t.open_new(buffer("one"));
+        let old = t.current_id();
+        let _ = t.close_current(buffer("two"));
+        let _ = t.open_new(buffer("one"));
+        assert_eq!(t.current(), 2, "the number is reused");
+        assert_ne!(t.current_id(), old, "and so was the id");
+
+        let _ = t.switch_to(1, buffer("new two"));
+        let back = t.put_grid(old, with_rows("", 3).grid);
+        assert_eq!(
+            back.err().map(|g| g.result.rows.len()),
+            Some(3),
+            "a closed tab's result went into the tab that took its number"
+        );
+    }
+
+    /// Nine tabs each holding a capped result is nine times the budget,
+    /// per connection. That is deliberate and bounded — the caps exist so
+    /// a wide table cannot take the process out, and it still cannot — but
+    /// the number is written down in `Grid`'s doc comment, so it is pinned
+    /// here.
     #[test]
     fn the_worst_case_is_bounded_and_known() {
         let worst = crate::db::TOTAL_BYTES_CAP * MAX;

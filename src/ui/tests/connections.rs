@@ -747,6 +747,54 @@ async fn x_closes_a_second_database_left_open_on_its_own() {
     assert!(!a.dbs.contains_key("pg-dev/other"), "{}", a.status);
 }
 
+/// A closed connection's parked results are memory spent on nothing: `x`
+/// frees them, for its second databases too. The text stays, for when it
+/// is opened again.
+#[tokio::test]
+async fn x_frees_the_grids_parked_in_the_profile_s_tabs() {
+    let (mut a, reg) = two_databases().await;
+    for conn in ["pg-dev", "pg-dev/other", "ch-dev"] {
+        let mut t = crate::ui::tabs::Tabs::default();
+        t.park(crate::ui::tabs::Parked {
+            editor: EditorState::new(Lines::from("SELECT kept")),
+            ours: None,
+            grid: crate::ui::tabs::Grid::default(),
+        });
+        let held = crate::ui::tabs::Grid {
+            result: QueryResult {
+                columns: vec![("c".into(), "String".into())],
+                rows: vec![vec!["parked".into()]; 3],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(t.put_grid_parked(t.current_id(), held).is_ok());
+        a.tabs.insert(conn.into(), t);
+    }
+    let rows = |a: &App, conn: &str| -> usize {
+        a.tabs[conn]
+            .parked()
+            .map(|p| p.grid.result.rows.len())
+            .sum()
+    };
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+
+    keys::handle_key(&mut a, key_for('x'), &reg, &tx);
+
+    assert_eq!(rows(&a, "pg-dev"), 0, "pg-dev's grids were kept");
+    assert_eq!(
+        rows(&a, "pg-dev/other"),
+        0,
+        "its second database's were kept"
+    );
+    assert_eq!(rows(&a, "ch-dev"), 3, "another profile's grids went too");
+    let text: String = a.tabs["pg-dev"]
+        .parked()
+        .flat_map(|p| p.editor.lines.flatten(&Some('\n')))
+        .collect();
+    assert_eq!(text, "SELECT kept", "the query text went with the grids");
+}
+
 /// A query running on the profile's second database is cancelled on that
 /// connection, and a cancel that cannot be confirmed says so on the status
 /// line. It went to stderr, under the TUI, where nobody could read it.

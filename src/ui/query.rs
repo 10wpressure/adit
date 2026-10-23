@@ -88,7 +88,7 @@ pub(super) fn spawn_query(
     tx: &mpsc::Sender<Msg>,
     sql: String,
     id: String,
-    tab: usize,
+    tab: tabs::TabId,
     cancel: CancellationToken,
     origin: Origin,
 ) {
@@ -143,7 +143,7 @@ pub(super) fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
     let id = new_query_id();
     let cancel = CancellationToken::new();
     app.running = Some((id.clone(), cancel.clone()));
-    let tab = app.tab_position().0;
+    let tab = app.current_tab_id();
     app.busy = true;
     app.status = "running… (esc cancels)".into();
     spawn_query(&db, tx, sql, id, tab, cancel, app.origin(&app.active));
@@ -227,7 +227,7 @@ impl App {
     ///
     /// A result can arrive after a tab switch. Park it on the original
     /// tab so the rows are there when the user returns.
-    pub(super) fn result_arrived(&mut self, conn: &str, tab: usize, r: QueryResult) {
+    pub(super) fn result_arrived(&mut self, conn: &str, tab: tabs::TabId, r: QueryResult) {
         let note = describe(&r);
         let grid = tabs::Grid {
             widths: draw::column_widths(&r),
@@ -240,7 +240,7 @@ impl App {
 
     /// A query failed. The reason replaces the grid in the tab that asked,
     /// exactly where its rows would have gone.
-    pub(super) fn query_failed(&mut self, conn: &str, tab: usize, why: String) {
+    pub(super) fn query_failed(&mut self, conn: &str, tab: tabs::TabId, why: String) {
         let grid = tabs::Grid {
             from: conn.to_owned(),
             error: Some(why.clone()),
@@ -276,7 +276,12 @@ impl App {
     }
 
     /// Put a finished query's grid in the tab that ran it, and say so.
-    fn deliver(&mut self, conn: &str, tab: usize, grid: tabs::Grid, note: String) {
+    ///
+    /// A tab closed while its query ran gets nothing, and the status line
+    /// says the rows were dropped. Shown wherever you are instead, they
+    /// would be labelled as that tab's — and found by number, they went
+    /// into whichever new tab had since taken the closed one's number.
+    fn deliver(&mut self, conn: &str, tab: tabs::TabId, grid: tabs::Grid, note: String) {
         // Its connection is not the one on screen: every tab of it is
         // parked, the one it ran in among them. Drawn here instead, the
         // rows of the server you had left were labelled as the one you
@@ -290,31 +295,26 @@ impl App {
                     format!("a result from {conn} arrived after you left it, and was not kept");
                 return;
             }
-            let parked = self
-                .tabs
-                .get_mut(conn)
-                .is_some_and(|t| t.put_grid_parked(tab, grid).is_ok());
-            self.status = if parked {
-                format!("{note} · in {conn} tab {tab}")
-            } else {
-                format!("a result from {conn} was dropped: its tab is gone")
+            let filed = match self.tabs.get_mut(conn) {
+                Some(t) => t.put_grid_parked(tab, grid).ok(),
+                None => None,
+            };
+            self.status = match filed {
+                Some(n) => format!("{note} · in {conn} tab {n}"),
+                None => format!("a result from {conn} was dropped: its tab is gone"),
             };
             return;
         }
-        let grid = match self.tabs.get_mut(&self.active) {
-            Some(tabs) => match tabs.put_grid(tab, grid) {
-                Ok(()) => {
-                    self.status = format!("{note} · in tab {tab}");
-                    return;
-                }
-                // it is this tab, or that tab is gone: show it here rather
-                // than dropping rows somebody waited for
-                Err(grid) => grid,
-            },
-            None => grid,
+        let tabs = self.tabs.entry(self.active.clone()).or_default();
+        if tab == tabs.current_id() {
+            self.put_grid(grid);
+            self.status = note;
+            return;
+        }
+        self.status = match tabs.put_grid(tab, grid) {
+            Ok(n) => format!("{note} · in tab {n}"),
+            Err(_) => "a result was dropped: the tab that ran it was closed".into(),
         };
-        self.put_grid(grid);
-        self.status = note;
     }
 
     /// Drop the result grid, for a move that leaves the query behind.
