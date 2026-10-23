@@ -1,7 +1,7 @@
 # adit
 
-A terminal SQL client for ClickHouse, PostgreSQL and MySQL, with vim keys
-and read-only that the server enforces.
+A terminal SQL client for ClickHouse, PostgreSQL, MySQL and SQLite, with vim
+keys and read-only that the server enforces.
 
 > *adit* — a horizontal entrance to a mine. The way into the data.
 
@@ -20,14 +20,15 @@ text. Both leak. In an evaluation of dblab, six or seven of eight
 concurrent inserts got through with `--readonly` on. adit asks the server
 to refuse, and then *verifies the server agreed* before the connection is
 handed over — `readonly=2` on ClickHouse, `START TRANSACTION READ ONLY` on
-PostgreSQL, a read-only session and transaction on MySQL. A profile that
+PostgreSQL, a read-only session and transaction on MySQL, a read-only file
+handle and `query_only` on SQLite. A profile that
 asked for read-only and did not get it fails to open. Read-only is also
 the default, because the wrong default here is a write to the wrong
 database.
 
-**Three engines, one binary, no CLI shelling out.** In-process drivers, so
-there is no `clickhouse-client` or `psql` to install and nothing blocking
-the UI while it runs.
+**Four engines, one binary, no CLI shelling out.** In-process drivers, so
+there is no `clickhouse-client`, `psql` or `sqlite3` to install and nothing
+blocking the UI while it runs.
 
 Then the ordinary things: a query buffer per connection, so switching
 databases does not eat what you were writing; bounded retention, so a
@@ -276,7 +277,9 @@ whether this role can read it. `describe` is the tree's `s` and `S` — the
 same calls — as JSON; `schema.table` works too. `--database` reaches
 another Postgres database through the same verifying constructor the
 tree uses. Same `-g`, `-p`, `-f` and exit codes as `adit query`, and
-always read-only.
+always read-only — except that `tables` and `describe` need `-p` and do
+not fall back to `default_profile`. `describe -f csv` has room for the
+columns only; the indexes are in `-f json`.
 
 ## Keys
 
@@ -286,6 +289,7 @@ they reach any program running inside them.
 | | |
 | --- | --- |
 | `␣ h j k l`, `␣ ←↓↑→`, `␣ ⇥` | move between panes |
+| `␣ p` | open the config in your editor, and reload it when you close it |
 | `␣ r` | toggle read-only / read-write (not under `--read-only`) |
 | `␣ c` | cancel the running query |
 | `␣ [`, `␣ ]` | older and newer in the query history |
@@ -317,7 +321,8 @@ it still sends a paste as keystrokes.
 It asks each connection for its whole table list once, rather than
 searching the part of the tree you happened to expand, so a table in a
 schema you have never opened is still there. Type to rank, `⏎` opens it
-exactly as the tree does. The connection name is part of what you match,
+exactly as the tree does, and `^N`/`^P` or `↓`/`↑` move through the list.
+The connection name is part of what you match,
 so `pg ord` narrows to one engine, and a space means "and".
 
 Whatever is highlighted shows its columns, types and keys beside the
@@ -358,7 +363,7 @@ closed, and the reason when one will not open. `⏎` or `o` connects,
 expands a database or loads a table; `x` lets go of a connection, the
 other Postgres databases opened through it included, and asks first
 only if that would cancel a query it is running. `j`/`k`
-move, `/` filters across every connection at once, `s` shows a table's
+move, `g`/`G` go to the top and the bottom, `/` filters across every connection at once, `s` shows a table's
 columns, types, nullability and keys, `S` shows its indexes, `y` copies
 the name, `r` refetches.
 
@@ -429,9 +434,10 @@ leaves the rest of the file exactly as it was, comments included. There
 is no password box, and not because it is hidden: adit's config holds a
 *reference* to a credential, never the credential, so the form collects a
 command to run or a variable to read. A url with a password in it is
-refused against anything but loopback, for the same reason. `⏎` tests the
-connection before writing; `^S` writes without testing, for when the
-server is simply down.
+refused against anything but loopback, for the same reason. `⇥`/`↓` and
+`⇧⇥`/`↑` (or `^N`/`^P`) move between fields, and `←`/`→` or `␣` cycle a
+row of choices. `⏎` tests the connection before writing; `^S` writes
+without testing, for when the server is simply down.
 
 Opening a table takes you to the query pane, since `⏎` writes a `SELECT`
 and runs it and the next thing you want is to edit it; `[tree]
@@ -451,8 +457,9 @@ application, so `␣` is the leader again rather than another character in
 the query. A cursor after the query in the title says which state it is
 in, `/` resumes typing where you left off, and `esc` clears.
 
-There is no switch verb and no picker: navigating the tree is the
-interface, and connecting is what happens when you open a node.
+There is no switch verb: navigating the tree is the interface, and
+connecting is what happens when you open a node. The one picker, `␣f`,
+finds a table on the connections already open; it opens none of its own.
 
 **`--read-only`** makes a whole run refuse writes, whatever the config
 says — profile, `default_access` and `␣r` all lose to it, and the bar
@@ -464,15 +471,18 @@ writes is a flag that ends up in a shell alias.
 **Query** — modal vim editing via [edtui](https://github.com/preiter93/edtui),
 with SQL highlighted from the palette so it follows your terminal's colours.
 Completion appears as you type — two characters of a word, or straight
-away after `alias.` — and `⇥` or `⏎` accepts it. Tables and columns come
+away after `alias.`, or at once with `^N`/`^P`, which also move through
+it, as `↓`/`↑` do — and `⇥` or `⏎` accepts it. Tables and columns come
 from the connection you are on; `esc` dismisses it without leaving
 insert. After `f` or `t` the next key is the character to find — `fq`,
 `f␣` and `fй` find a `q`, a space and a `й` — and `esc` gives the motion
 up. edtui has no `F` or `T`: the character after one is dropped, and the
 status line says so.
 
-**Results** — `j`/`k` by row, `h`/`l` by column, `y`/`Y` copy a cell or a
-row, `e` copies the whole result as CSV, `w` writes it to a file.
+**Results** — `j`/`k` by row, `h`/`l` by column, `g`/`G` to the first and
+last row, `0` back to the first column, `y`/`Y` copy a cell or a row (after
+a failed query, `y` copies the whole error), `e` copies the whole result as
+CSV, `w` writes it to a file.
 
 Switching to a writable connection on a profile marked `production = true`
 asks first. Nothing else does.
@@ -492,7 +502,7 @@ predictable:
 ## Development
 
 ```sh
-mise run check   # fmt, clippy, 173 unit tests — no Docker needed, under a second
+mise run check   # fmt, clippy, the unit tests — no Docker needed, seconds
 mise run up      # the local ClickHouse/Postgres/MySQL stack
 mise run smoke   # the checks that need real servers
 ```
@@ -509,12 +519,21 @@ print wire-level detail rather than a pass/fail:
 | | |
 | --- | --- |
 | `--readonly-check` | every write path is refused, with a passing control so the check can fail |
-| `--cancel-check` | the statement is gone from the server, counted server-side before and after |
+| `--cancel-check` | the statement is gone from the server, counted server-side before and after, on quit too |
 | `--switch-check` | connections are reused, idle ones closed and reopened, catalogs stay apart |
 | `--structure-check` | one structure view over three catalogs |
-| `--key-probe` | what your terminal reports per keypress — useful in a bug report |
+| `--index-check` | the picker's table index: one query per connection finds what the tree finds |
+| `--query-check` | `adit query` against real servers: whatever an agent writes, the database does not change |
+| `--sqlite-check` | SQLite's two read-only layers, each proved on its own |
+| `--cross-engine-check` | one value, read from three engines, is one value |
+| `--stream-check` | a query that fails after its first rows is an error; a result far past the cap stops there, in rows and in memory |
+| `--dump` | the catalog and a sample query, headless; `--expect-precision` fails without the fixture's exact decimals |
+| `--key-probe` | what your terminal reports per keypress, interactively — useful in a bug report |
 
-CI runs all of them against the same compose stack.
+`mise run smoke` runs all of them but `--key-probe`, which needs you at
+the keyboard. `.github/workflows/ci.yml` runs the same list against the
+same compose stack, and a test fails when the two differ — but there is
+no remote yet, so CI has never run, and smoke is the gate today.
 
 Every check carries a negative control. Two of them were once found to be
 incapable of failing at all, which is the same as not existing.

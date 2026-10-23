@@ -1,9 +1,10 @@
 # adit's configuration. Copy to ~/.config/adit/config.toml.
 #
 # One file, in two halves. The top is the databases: a handful of
-# whole-file keys, then one `[profiles.<name>]` table each. The bottom is
-# the settings, one banner-headed `[section]` per part of the application —
-# `[keys]`, `[tree]`, `[history]`. A new setting goes in the section for
+# whole-file keys, then one `[profiles.<name>]` table each and the
+# `[groups.<name>]` that gather them. The bottom is the settings, one
+# banner-headed `[section]` per part of the application — `[keys]`,
+# `[theme]`, `[tree]`, `[history]`. A new setting goes in the section for
 # the thing it changes, or gets a new banner; a new database goes above.
 #
 # Settings and profiles are not split across two files on purpose. TOML
@@ -37,7 +38,7 @@
 # ---------------------------------------------------------------------------
 
 # Read-only unless a profile says otherwise. The wrong default here is a
-# write to the wrong database; the right one costs one keystroke (^R) to undo.
+# write to the wrong database; the right one costs one keystroke (␣r) to undo.
 default_access = "read-only"
 
 default_profile = "ch-dev"
