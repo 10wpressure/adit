@@ -353,9 +353,28 @@ fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
 /// `0600` from creation rather than afterwards, for the reason
 /// `config::write_example` gives: between `create` and `chmod` the file is
 /// readable by everyone, and this one holds the commands that fetch
-/// credentials.
+/// credentials. A file that already exists keeps its own mode, copied
+/// across before the rename: the new file is a different file, and left
+/// alone it would turn a config locked down to 0400 back into 0600.
+///
+/// A symlink is followed and its target replaced, not the link: a config
+/// kept in a dotfiles repository and linked into place would otherwise
+/// become a plain file, and the repository's copy would silently stop
+/// being the one in use.
 fn write_atomically(path: &Path, text: &str) -> Result<()> {
     use std::io::Write;
+    let resolved = match std::fs::canonicalize(path) {
+        Ok(target) => target,
+        // nothing there yet: it is created where it was asked for
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(e).with_context(|| format!("resolving {}", path.display())),
+    };
+    let path = resolved.as_path();
+    #[cfg(unix)]
+    let keep = std::fs::metadata(path).ok().map(|m| {
+        use std::os::unix::fs::PermissionsExt;
+        m.permissions().mode() & 0o7777
+    });
     let parent = path.parent().unwrap_or(Path::new("."));
     crate::config::create_private_dir(parent)?;
 
@@ -379,6 +398,15 @@ fn write_atomically(path: &Path, text: &str) -> Result<()> {
         .and_then(|()| f.sync_all())
         .with_context(|| format!("writing {}", temp.display()));
     drop(f);
+    #[cfg(unix)]
+    let written = written.and_then(|()| match keep {
+        Some(mode) => {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode))
+                .with_context(|| format!("keeping the mode of {}", path.display()))
+        }
+        None => Ok(()),
+    });
     if let Err(e) = written {
         let _ = std::fs::remove_file(&temp);
         return Err(e);
@@ -636,24 +664,53 @@ user = "me"
         }
     }
 
-    /// An existing file keeps its own permissions through a rename, which
-    /// is the case that matters: adit must not loosen a config somebody
-    /// locked down further.
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).expect("stat").permissions().mode() & 0o777
+    }
+
+    /// The new file is written beside the old and renamed over it, so it
+    /// has the new file's mode unless that is copied across: a config
+    /// somebody locked down to 0400 came back 0600, and the test that was
+    /// meant to catch it only asked for "no looser than 0600".
+    #[cfg(unix)]
     #[test]
-    fn an_existing_stricter_file_is_not_loosened() {
+    fn an_existing_file_keeps_its_exact_mode() {
+        use std::os::unix::fs::PermissionsExt;
         let path = scratch("keep-perms");
         std::fs::write(&path, HAND_WRITTEN).expect("write");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).expect("chmod");
-            upsert(&path, &draft("my-dev"), None).expect("upsert");
-            let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
-            assert!(
-                mode <= 0o600,
-                "a 0400 config came back as {mode:o}, which is looser"
-            );
-        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).expect("chmod");
+
+        upsert(&path, &draft("my-dev"), None).expect("upsert");
+
+        assert_eq!(mode_of(&path), 0o400, "mode was {:o}", mode_of(&path));
+        assert!(written(&path).contains("[profiles.my-dev]"));
+    }
+
+    /// A config kept in a dotfiles repository and linked into place stays
+    /// linked. Renaming over the link replaced it with a plain file, and
+    /// the repository's copy silently stopped being the one adit used.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_config_is_still_a_symlink_after_a_save() {
+        let path = scratch("symlink");
+        let target = path.with_file_name("dotfiles-config.toml");
+        std::fs::write(&target, HAND_WRITTEN).expect("write");
+        std::os::unix::fs::symlink(&target, &path).expect("symlink");
+
+        upsert(&path, &draft("my-dev"), None).expect("upsert");
+
+        let link = std::fs::symlink_metadata(&path).expect("lstat");
+        assert!(
+            link.file_type().is_symlink(),
+            "the link was replaced by a file"
+        );
+        assert!(
+            written(&target).contains("[profiles.my-dev]"),
+            "the target does not hold the new text"
+        );
+        assert!(written(&target).contains("# this host moved in March"));
     }
 
     /// A refused draft must not have touched the file. Validation happens
