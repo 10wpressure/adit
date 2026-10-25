@@ -51,7 +51,7 @@ use catalog_load::{
     spawn_schemas, spawn_tables, which_connection,
 };
 use export::{
-    copy_to_clipboard, export_clipboard, export_file, selected_row, write_query, yank_target,
+    copy_row, copy_to_clipboard, export_clipboard, export_file, write_query, yank_target,
 };
 use keys::Focus;
 use profiles::{

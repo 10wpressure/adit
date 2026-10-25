@@ -15,8 +15,9 @@
 //! - a real `NULL` and the four-character string `NULL` are the same here.
 //!   The result does know which is which (`QueryResult::nulls`), and
 //!   `adit query -f json` says so with a JSON null; CSV has no spelling of
-//!   NULL every reader agrees on, so it keeps `NULL` and `adit query` warns
-//!   on stderr when the output contains one
+//!   NULL every reader agrees on, so it keeps `NULL`, and `null_caveat`
+//!   says so whenever the output contains one: on stderr from
+//!   `adit query -f csv`, and on the status line from `e` and `w`
 //! - a cell cut by the retention cap carries `…[truncated]` and is not the
 //!   value the server sent
 //! - a result stopped by the row cap or by `esc` is a prefix
@@ -68,6 +69,16 @@ fn push_field(out: &mut String, s: &str) {
     } else {
         out.push_str(s);
     }
+}
+
+/// Said beside a CSV holding a real NULL, which reads exactly as the text
+/// `NULL` does. Not one of `caveats`, which JSON carries too, and JSON
+/// spells NULL as null.
+pub fn null_caveat(r: &QueryResult) -> Option<&'static str> {
+    r.nulls
+        .iter()
+        .any(|row| !row.is_empty())
+        .then_some("SQL NULL is written as NULL, the same as the text NULL")
 }
 
 /// What this export is not, in the user's words. Empty when it is the

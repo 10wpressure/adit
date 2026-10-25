@@ -42,6 +42,17 @@ pub fn describe(what: &str, text: &str) -> String {
     )
 }
 
+/// As `describe`, for a row: the cap cuts cells, not rows, so a cut cell
+/// can be anywhere in it, not only at the end.
+pub fn describe_row(text: &str, cut: usize) -> String {
+    let head = format!("copied row · {} bytes", text.len());
+    match cut {
+        0 => head,
+        1 => format!("{head} · 1 cell cut by the size cap, this is not the whole row"),
+        n => format!("{head} · {n} cells cut by the size cap, this is not the whole row"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

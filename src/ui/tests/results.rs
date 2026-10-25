@@ -186,7 +186,47 @@ fn a_copied_row_is_tab_separated() {
     };
     let mut a = app_with(Focus::Results, EditorMode::Normal, r);
     a.row = 0;
-    assert_eq!(selected_row(&a).as_deref(), Some("x,y\tz"));
+    assert_eq!(selected_row(&a), Some(("x,y\tz".into(), 0)));
+}
+
+fn one_row(cells: &[&str]) -> App {
+    let r = QueryResult {
+        columns: cells.iter().map(|_| ("c".into(), "T".into())).collect(),
+        rows: vec![cells.iter().map(|c| (*c).to_owned()).collect()],
+        ..Default::default()
+    };
+    app_with(Focus::Results, EditorMode::Normal, r)
+}
+
+/// The cap cuts cells, not rows: a cut cell in the middle of a row used
+/// to report a clean copy, since only the end of the joined row was
+/// looked at.
+#[test]
+fn a_copied_row_with_a_cut_cell_in_the_middle_says_so() {
+    let cut = format!("long{}", crate::db::ELIDED);
+    let a = one_row(&["a", &cut, "z"]);
+    let (text, n) = selected_row(&a).expect("a row");
+    assert_eq!(n, 1);
+    let said = crate::ui::clip::describe_row(&text, n);
+    assert!(said.contains("1 cell cut by the size cap"), "{said}");
+}
+
+/// A tab inside a value used to split it into two cells on paste, and a
+/// line break into two rows. Quoted, as spreadsheets read a pasted cell.
+#[test]
+fn a_cell_holding_a_tab_or_a_line_break_stays_one_cell() {
+    let a = one_row(&["a\tb", "c\nd", "e"]);
+    let (text, _) = selected_row(&a).expect("a row");
+    assert_eq!(text, "\"a\tb\"\t\"c\nd\"\te");
+}
+
+/// Quoting is only for what would otherwise break: a plain value with a
+/// quote in it pastes as itself.
+#[test]
+fn a_plain_cell_with_quotes_is_copied_as_it_is() {
+    let a = one_row(&["say \"hi\"", "\"x\ty\""]);
+    let (text, _) = selected_row(&a).expect("a row");
+    assert_eq!(text, "say \"hi\"\t\"\"\"x\ty\"\"\"");
 }
 #[test]
 fn copying_an_empty_result_says_so_rather_than_panicking() {
@@ -306,6 +346,27 @@ fn a_truncated_export_says_it_is_truncated() {
     let said = with_caveats(format!("wrote to {path}"), &a.result);
     assert!(said.contains("not the whole result"), "got {said:?}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A real NULL and the text `NULL` are the same in a CSV, so an export
+/// holding one says so, as `adit query -f csv` does.
+#[test]
+fn an_export_with_a_null_says_it_reads_as_text() {
+    let mut r = QueryResult {
+        columns: vec![("v".into(), "TEXT".into())],
+        ..Default::default()
+    };
+    r.push_row(vec!["NULL".into()], vec![0]);
+    let said = with_caveats("wrote".into(), &r);
+    assert!(said.contains("SQL NULL is written as NULL"), "{said}");
+
+    // and the text NULL alone is not one
+    let mut text = QueryResult {
+        columns: vec![("v".into(), "TEXT".into())],
+        ..Default::default()
+    };
+    text.push_row(vec!["NULL".into()], vec![]);
+    assert_eq!(with_caveats("wrote".into(), &text), "wrote");
 }
 
 /// The bug that shipped: every failed statement on Postgres, MySQL and

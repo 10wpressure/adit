@@ -214,7 +214,8 @@ stand-in string: it is `null`, and a caveat names its column and says to
 cast it to text. A ClickHouse `String` may hold bytes that are not UTF-8;
 the value keeps its text with `�` in their place, and a caveat names the
 column and says `hex()` shows them exactly. CSV has no agreed spelling for NULL and keeps writing `NULL`;
-`adit query -f csv` says so on stderr when the output contains one. The output
+`adit query -f csv` says so on stderr when the output contains one, and `e`/`w`
+on the status line. The output
 carries its own caveats — `truncated`, `cancelled` and a `caveats` array
 that is always present — because an agent handed a capped result silently
 will reason over it confidently.
@@ -485,7 +486,9 @@ status line says so.
 **Results** — `j`/`k` by row, `h`/`l` by column, `g`/`G` to the first and
 last row, `0` back to the first column, `y`/`Y` copy a cell or a row (after
 a failed query, `y` copies the whole error), `e` copies the whole result as
-CSV, `w` writes it to a file.
+CSV, `w` writes it to a file. A row is tab separated, with a cell that
+holds a tab or a line break quoted the way spreadsheets read one; a copy or
+export that holds a cell cut by the size cap says so.
 
 Switching to a writable connection on a profile marked `production = true`
 asks first. Nothing else does.

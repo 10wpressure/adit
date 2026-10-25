@@ -509,12 +509,10 @@ async fn outcome(cfg: Config, args: Args) -> Outcome {
                     notes: match args.format {
                         Format::Csv => {
                             let mut n: Vec<String> = adit::ui::csv::caveats(&r);
-                            if r.nulls.iter().any(|row| !row.is_empty()) {
-                                n.push(
-                                    "SQL NULL is written as NULL, the same as the text NULL; \
-                                     use -f json, where it is null, if the difference matters"
-                                        .into(),
-                                );
+                            if let Some(null) = adit::ui::csv::null_caveat(&r) {
+                                n.push(format!(
+                                    "{null}; use -f json, where it is null, if the difference matters"
+                                ));
                             }
                             n
                         }

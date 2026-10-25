@@ -22,7 +22,7 @@ mod second_database;
 mod selection;
 mod tabs;
 
-use super::export::{selected_cell, with_caveats, write_new};
+use super::export::{selected_cell, selected_row, with_caveats, write_new};
 use super::query::spawn_query;
 use super::*;
 use crate::conn::ProfileRow;

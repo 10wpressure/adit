@@ -2,10 +2,10 @@
 //! panes do.
 
 use super::{
-    App, Msg, accept_completion, after_typing, answer, copy_to_clipboard, disconnect,
+    App, Msg, accept_completion, after_typing, answer, copy_row, copy_to_clipboard, disconnect,
     export_clipboard, export_file, offer_config, open_menu, request_access, request_switch,
-    seed_from_cache, selected_row, spawn_databases, spawn_schemas, spawn_tables, start_query,
-    step_history, which_connection, yank_target,
+    seed_from_cache, spawn_databases, spawn_schemas, spawn_tables, start_query, step_history,
+    which_connection, yank_target,
 };
 use crate::conn::Registry;
 use crate::ui::catalog::Node;
@@ -332,10 +332,7 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
                 Some((what, text)) => copy_to_clipboard(app, what, &text),
                 None => app.status = "no cell selected".into(),
             },
-            KeyCode::Char('Y') => match selected_row(app) {
-                Some(row) => copy_to_clipboard(app, "row", &row),
-                None => app.status = "no row selected".into(),
-            },
+            KeyCode::Char('Y') => copy_row(app),
             // e for the clipboard, w for a file, as in vim's :w. Both
             // take the whole result, not the rows currently on screen.
             KeyCode::Char('e') => export_clipboard(app),

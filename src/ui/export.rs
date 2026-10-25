@@ -1,7 +1,8 @@
 //! Copying results and writing explicit CSV or SQL exports.
 
 use super::{App, clip, csv, whole};
-use crate::db::QueryResult;
+use crate::db::{ELIDED, QueryResult};
+use std::borrow::Cow;
 
 /// The exact stored value under the results cursor, not the escaped form
 /// that is drawn. Keeping the two apart is the reason cells are sanitised
@@ -20,9 +21,38 @@ pub(super) fn selected_cell(app: &App) -> Option<&str> {
     row.get(app.col_offset).map(String::as_str)
 }
 
-pub(super) fn selected_row(app: &App) -> Option<String> {
-    // tab separated, so it pastes into a spreadsheet and survives commas
-    Some(app.result.rows.get(app.row)?.join("\t"))
+/// The row under the cursor, tab separated so it pastes into a
+/// spreadsheet and survives commas, and how many of its cells the size cap
+/// cut. A cell holding a tab or a line break is quoted, as spreadsheets
+/// read a pasted one, so it stays one cell rather than becoming two.
+pub(super) fn selected_row(app: &App) -> Option<(String, usize)> {
+    let row = app.result.rows.get(app.row)?;
+    let cut = row.iter().filter(|c| c.ends_with(ELIDED)).count();
+    let cells: Vec<Cow<str>> = row.iter().map(|c| tsv_field(c)).collect();
+    Some((cells.join("\t"), cut))
+}
+
+/// Quoted only when it has to be: a cell that is plain text pastes as
+/// itself, quotes and all.
+fn tsv_field(s: &str) -> Cow<'_, str> {
+    if s.contains(['\t', '\n', '\r']) || s.starts_with('"') {
+        Cow::Owned(format!("\"{}\"", s.replace('"', "\"\"")))
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+/// Copy the row under the cursor, and say how many of its cells are not
+/// whole: one cut cell anywhere in the row makes the copy a prefix of it.
+pub(super) fn copy_row(app: &mut App) {
+    let Some((text, cut)) = selected_row(app) else {
+        app.status = "no row selected".into();
+        return;
+    };
+    app.status = match clip::copy(&text) {
+        Ok(()) => clip::describe_row(&text, cut),
+        Err(e) => format!("could not copy: {}", whole(&e)),
+    };
 }
 
 /// Copy, and say what happened either way. A silent copy is indistinguishable
@@ -100,7 +130,8 @@ pub(super) fn write_new(dir: &std::path::Path, name: &str, text: &str) -> anyhow
 }
 
 pub(super) fn with_caveats(head: String, r: &QueryResult) -> String {
-    let caveats = csv::caveats(r);
+    let mut caveats = csv::caveats(r);
+    caveats.extend(csv::null_caveat(r).map(String::from));
     if caveats.is_empty() {
         head
     } else {
