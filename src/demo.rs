@@ -7,8 +7,10 @@
 //!
 //! The SQL ships rather than a `.db` file. It is smaller, it is readable
 //! in the repository, it is reproducible, and it keeps a binary blob out
-//! of the crate. The file is built in a temp directory on first use and
-//! reused afterwards.
+//! of the crate. The file is built in the cache directory on first use and
+//! reused afterwards, until the SQL it was built from changes: it carries
+//! a hash of that SQL, so an upgrade with a new demo rebuilds it rather
+//! than showing the old one forever.
 //!
 //! This is the one place adit creates a database. It is its own scratch
 //! file, not somebody's data — everywhere else `create_if_missing(false)`
@@ -29,10 +31,14 @@ pub fn path() -> PathBuf {
         .join("adit/demo.db")
 }
 
-/// Build it if it is not there, and hand back a read-only connection.
+/// Build it if it is not there or was built from other SQL, and hand back
+/// a read-only connection.
 pub async fn open() -> Result<(PathBuf, Db)> {
-    let path = path();
-    if !path.exists() {
+    open_at(path()).await
+}
+
+async fn open_at(path: PathBuf) -> Result<(PathBuf, Db)> {
+    if stamp_of(&path).await != Some(stamp()) {
         build(&path).await?;
     }
     let url = path.to_string_lossy().to_string();
@@ -40,6 +46,40 @@ pub async fn open() -> Result<(PathBuf, Db)> {
         .await
         .with_context(|| format!("opening the demo database at {}", path.display()))?;
     Ok((path, db))
+}
+
+/// FNV-1a of the shipped SQL, in the 32 bits `PRAGMA user_version` holds.
+/// Not `DefaultHasher`, whose output may change between Rust releases and
+/// would rebuild the file for nothing; nothing here needs it to be strong.
+fn stamp() -> i32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in DEMO_SQL.bytes() {
+        h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+    }
+    i32::from_ne_bytes(h.to_ne_bytes())
+}
+
+/// What the file at `path` was built from, or `None` when there is no file
+/// or it cannot be read, either of which a rebuild answers.
+async fn stamp_of(path: &std::path::Path) -> Option<i32> {
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::{ConnectOptions, Connection};
+
+    if !path.exists() {
+        return None;
+    }
+    let mut conn = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .connect()
+        .await
+        .ok()?;
+    let v = sqlx::query_scalar::<_, i32>("PRAGMA user_version")
+        .fetch_one(&mut conn)
+        .await
+        .ok();
+    let _ = conn.close().await;
+    v
 }
 
 async fn build(path: &std::path::Path) -> Result<()> {
@@ -64,6 +104,11 @@ async fn build(path: &std::path::Path) -> Result<()> {
     conn.execute(DEMO_SQL)
         .await
         .context("filling the demo database")?;
+    // a pragma takes no bound parameter; the value is ours, not input
+    let pragma = format!("PRAGMA user_version = {}", stamp());
+    conn.execute(sqlx::AssertSqlSafe(pragma))
+        .await
+        .context("stamping the demo database")?;
     conn.close().await.context("closing the demo database")?;
 
     std::fs::rename(&temp, path)
@@ -117,6 +162,49 @@ mod tests {
         // and nothing was left behind by the build
         assert!(!path.with_extension("building").exists());
         assert_eq!(std::fs::metadata(&path).expect("stat").len(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A demo built from older SQL used to be opened as it was for good,
+    /// since only a missing file was rebuilt.
+    #[tokio::test]
+    async fn a_demo_built_from_other_sql_is_rebuilt() {
+        use sqlx::sqlite::SqliteConnectOptions;
+        use sqlx::{ConnectOptions, Connection, Executor};
+
+        let dir = std::env::temp_dir().join(format!("adit-demo-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("demo.db");
+
+        // what an older release left: other tables, another stamp
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .expect("create");
+        conn.execute("CREATE TABLE old_demo (x INTEGER); PRAGMA user_version = 1")
+            .await
+            .expect("fill");
+        conn.close().await.expect("close");
+
+        let (_, db) = open_at(path.clone()).await.expect("open");
+        let r = db.query("SELECT count(*) FROM orders").await.expect("read");
+        assert_eq!(r.rows[0][0], "7", "the old demo was opened as it was");
+        db.close().await;
+        assert_eq!(stamp_of(&path).await, Some(stamp()));
+
+        // and one that is current is left alone
+        let before = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .expect("stat");
+        let (_, db) = open_at(path.clone()).await.expect("reopen");
+        db.close().await;
+        let after = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .expect("stat");
+        assert_eq!(before, after, "a current demo was rebuilt");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
