@@ -45,6 +45,9 @@ fn paste_off(out: &mut impl Write) -> std::io::Result<()> {
 
 pub struct Restore {
     armed: Cell<bool>,
+    /// `give_back`, except in a test, where touching the real terminal
+    /// would write escape codes into whatever runs `cargo test`
+    give_back: fn(),
 }
 
 impl Restore {
@@ -53,6 +56,10 @@ impl Restore {
     /// an alternate screen that is about to disappear; the guard covers the
     /// ordinary and error paths, where no hook fires.
     pub fn install() -> Self {
+        Self::install_with(give_back)
+    }
+
+    fn install_with(give_back: fn()) -> Self {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             give_back();
@@ -60,6 +67,7 @@ impl Restore {
         }));
         Self {
             armed: Cell::new(true),
+            give_back,
         }
     }
 
@@ -71,7 +79,7 @@ impl Restore {
     /// testable without a terminal to look at.
     pub fn now(&self) -> bool {
         if self.armed.replace(false) {
-            give_back();
+            (self.give_back)();
             return true;
         }
         false
@@ -100,7 +108,13 @@ impl Drop for Restore {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static GIVEN_BACK: AtomicUsize = AtomicUsize::new(0);
+
+    fn counted() {
+        GIVEN_BACK.fetch_add(1, Ordering::SeqCst);
+    }
 
     /// On, and off again: a shell left in bracketed paste wraps every
     /// paste in `^[[200~`, which is as broken as a shell left in raw mode.
@@ -115,7 +129,9 @@ mod tests {
     }
 
     /// One test, not two: the panic hook is process-global, so anything that
-    /// swaps it has to put it back before another test looks.
+    /// swaps it has to put it back before another test looks. It counts
+    /// rather than restores: the real thing leaves the alternate screen on
+    /// the terminal running the tests.
     #[test]
     fn the_terminal_is_restored_on_every_path_and_panics_still_report() {
         let original = std::panic::take_hook();
@@ -124,7 +140,7 @@ mod tests {
         let flag = seen.clone();
         std::panic::set_hook(Box::new(move |_| flag.store(true, Ordering::SeqCst)));
 
-        let guard = Restore::install();
+        let guard = Restore::install_with(counted);
         // restoring twice must be harmless: the explicit call and the drop
         // both run on a clean exit
         assert!(guard.now(), "the first restore did nothing");
@@ -139,6 +155,8 @@ mod tests {
         drop(guard);
 
         std::panic::set_hook(original);
+        // twice by `now`, once by the hook, and not again by the drop
+        assert_eq!(GIVEN_BACK.load(Ordering::SeqCst), 3);
         assert!(panicked);
         assert!(
             seen.load(Ordering::SeqCst),
