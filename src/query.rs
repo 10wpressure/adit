@@ -365,9 +365,8 @@ impl Outcome {
 /// Run it against the user's config. Returns the exit code; everything
 /// that is not data has already gone to stderr.
 pub async fn run(args: Args) -> i32 {
-    // No dev fallback here, unlike the TUI: an agent pointed at a machine
-    // with no config must not quietly end up connected to whatever happens
-    // to be on loopback.
+    // No fallback here: an agent pointed at a machine with no config must
+    // not quietly end up connected to whatever happens to be on loopback.
     let out = run_at(&Config::path(), args).await;
     for n in &out.notes {
         eprintln!("adit: {n}");

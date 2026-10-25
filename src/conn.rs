@@ -35,12 +35,13 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_mins(5);
 /// the sweep is cheap and its cost does not scale with how long adit runs.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(30);
 
-/// Which connection a spawned reply belongs to.
+/// Which opening of a connection a spawned reply belongs to.
 ///
-/// Every catalog and query task carries the generation it started under. A
-/// reply that arrives after the user has switched away is dropped instead of
-/// populating the new profile's tree with the old profile's tables — the kind
-/// of bug that shows PostgreSQL's schemas under `ClickHouse` and looks like a
+/// Each connection has its own, moved on when it is closed, reopened or
+/// swapped, and every catalog and query task carries the one it started
+/// under. A reply from an opening that has since gone is dropped instead of
+/// populating the tree with what that connection used to be — the kind of
+/// bug that shows PostgreSQL's schemas under `ClickHouse` and looks like a
 /// rendering glitch rather than the wrong database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Generation(u64);
@@ -54,7 +55,7 @@ impl Generation {
     }
 }
 
-/// What the picker needs to draw a profile. Snapshotted once at startup: the
+/// What the tree needs to draw a profile's row. Snapshotted once at startup: the
 /// event loop must never block on the registry's lock to render a frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileRow {
@@ -150,7 +151,7 @@ pub struct Registry {
     open: HashMap<String, Entry>,
     /// what the config says when a profile does not
     default_access: DefaultAccess,
-    /// what the user last chose with `^R`. Once set it holds for every
+    /// what the user last chose with `␣r`. Once set it holds for every
     /// connection opened afterwards: choosing read-only and then opening
     /// another database should not quietly hand back a writable one.
     session_access: Option<Access>,
@@ -240,7 +241,7 @@ impl Registry {
         self.locked_read_only
     }
 
-    /// For the single-profile dev fallback, where there is no config at all.
+    /// One connection and no config at all: what `--demo` runs on.
     pub fn with_connection(name: &str, db: Arc<Db>) -> Self {
         let mut open = HashMap::new();
         open.insert(
@@ -279,7 +280,7 @@ impl Registry {
 
     pub fn names(&self) -> Vec<String> {
         // profiles that exist only as a live connection still belong in the
-        // picker, or the dev fallback would show an empty list
+        // tree, or `--demo` would show an empty one
         let mut names: Vec<String> = self.profiles.keys().cloned().collect();
         for name in self.open.keys() {
             if !names.contains(name) {
@@ -303,7 +304,7 @@ impl Registry {
     }
 
     /// The group that holds `name` read-only, if one does. Nothing a session
-    /// can do loosens it: not `^R`, not `--allow-writes`.
+    /// can do loosens it: not `␣r`, not `--allow-writes`.
     pub fn read_only_group(&self, name: &str) -> Option<String> {
         let (profile, _) = split_conn(name);
         group_of(&self.profiles, &self.groups, profile)
@@ -315,7 +316,7 @@ impl Registry {
     /// matters: `--read-only` beats everything, then an explicit session
     /// choice, then the profile, then `default_access`. The one thing a session choice may not do is make a
     /// profile marked `production` writable behind the user's back — that
-    /// still takes a deliberate `^R` on the connection itself.
+    /// still takes a deliberate `␣r` on the connection itself.
     pub fn access_for(&self, name: &str) -> Access {
         if self.locked_read_only || self.read_only_group(name).is_some() {
             return Access::ReadOnly;
@@ -1061,7 +1062,7 @@ mod tests {
     }
 
     /// A read-only group is the stronger statement: not the profile's own
-    /// `read_only = false`, not a session `^R`, not anything else loosens it.
+    /// `read_only = false`, not a session `␣r`, not anything else loosens it.
     #[test]
     fn a_read_only_group_cannot_be_loosened() {
         let mut r = grouped();
@@ -1453,7 +1454,7 @@ mod access_tests {
 
     /// Tightening propagates freely; loosening stops at a production profile
     /// that asked to be read-only. Making that writable stays a deliberate
-    /// ^R on the connection, with its confirmation.
+    /// `␣r` on the connection, with its confirmation.
     #[test]
     fn a_session_choice_cannot_quietly_open_production_writable() {
         let mut r = Registry::new(config(

@@ -79,8 +79,8 @@ async fn main() -> Result<()> {
     }
 
     // Before anything opens a connection: `query` builds its own registry,
-    // because the TUI's survivable-failure handling and its no-config dev
-    // fallback are both wrong for a caller that is a program.
+    // because the TUI's survivable-failure handling is wrong for a caller
+    // that is a program.
     if let Some(code) = subcommand(&args).await {
         std::process::exit(code);
     }
@@ -117,7 +117,7 @@ async fn main() -> Result<()> {
         Ok(db) => (Some(db), None),
         // not fatal: the tunnel may be down or a password command may have
         // failed, and exiting to the shell is the least useful response.
-        // Start, say why, and offer the picker.
+        // Start, say why, and leave the tree to open another.
         Err(e) => (None, Some(adit::ui::whole(&e))),
     };
     // connecting is network and possibly a GPG prompt, so it is reported

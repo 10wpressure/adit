@@ -481,7 +481,7 @@ async fn refusal(db: &Db, sql: &str, want: &str) -> Refusal {
     }
 }
 
-/// `^R` in the TUI reopens the profile at the other access level. This is the
+/// `␣r` in the TUI reopens the profile at the other access level. This is the
 /// claim that has to hold: after the swap, writes are refused by the server,
 /// not merely by a relabelled connection. It goes through `Registry`, the
 /// same path the keypress takes.

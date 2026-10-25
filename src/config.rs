@@ -511,7 +511,7 @@ impl Config {
     }
 
     /// Whether `name` should open read-only, config only — a session choice
-    /// made with `^R` is layered on top of this by the registry. A
+    /// made with `␣r` is layered on top of this by the registry. A
     /// read-only group wins over its member.
     pub fn read_only(&self, name: &str) -> bool {
         group_read_only(&self.profiles, &self.groups, name)

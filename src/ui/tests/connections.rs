@@ -211,7 +211,7 @@ fn the_two_panes_do_not_share_a_cursor() {
 }
 /// A profile that will not open used to exit to the shell — the least
 /// useful moment to be thrown out of the app. It now starts, says why, and
-/// offers the picker.
+/// leaves the tree to open another.
 #[test]
 fn a_query_without_a_connection_says_so_rather_than_panicking() {
     let (tx, _rx) = mpsc::channel::<Msg>(8);

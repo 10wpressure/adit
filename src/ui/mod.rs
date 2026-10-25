@@ -1,11 +1,12 @@
 //! Three panes: catalog, editor, results. The render loop never awaits a
 //! query; work is spawned and reports back over a channel.
 //!
-//! Every spawned reply carries the `Generation` it started under. After a
-//! profile switch, replies from the connection the user left are dropped —
-//! without that, a slow catalog fetch would populate the new profile's tree
-//! with the old profile's databases, which looks like a glitch rather than
-//! the wrong server.
+//! Every spawned reply carries an `Origin`: the connection it ran on, and
+//! that connection's `Generation` when it started. A reply from a
+//! connection that has since been closed, reopened or swapped is dropped —
+//! without that, a slow catalog fetch would fill the tree with what the
+//! connection used to be, which looks like a glitch rather than the wrong
+//! server.
 
 mod cache;
 mod catalog;
@@ -65,7 +66,6 @@ use query::{
     start_query, step_history,
 };
 
-/// Everything a spawned task reports back.
 /// Which connection a reply came from, and whether that connection is
 /// still the one by that name.
 ///
@@ -92,6 +92,7 @@ impl Origin {
     }
 }
 
+/// Everything a spawned task reports back.
 enum Msg {
     /// tagged with the connection it ran on
     Work(Origin, Work),
@@ -536,19 +537,12 @@ impl App {
         self.put_live(next);
     }
 
-    /// Move within this connection's tabs. `what` decides which.
-    ///
-    /// The live buffer is handed to `tabs` and comes back either way: a
-    /// refused move returns it untouched, which is why these methods
-    /// return a `Result` rather than an `Option`.
     /// `␣w`. Asks first when there is a query in the tab: closing
     /// discards that buffer, and nothing else in adit destroys text
     /// without a question. Reported as "I pressed ␣t, ␣w, and the query
     /// is gone", which is exactly what it did.
     fn ask_close_tab(&mut self) {
         let (at, of) = self.tab_position();
-        // nothing to ask about when nothing will happen, and nothing to
-        // discard when the buffer is blank
         let sql = self.sql();
         // nothing to ask about when nothing will happen, nothing to
         // discard when the buffer is blank, and nothing lost when `␣w`
@@ -577,6 +571,11 @@ impl App {
         self.tab(TabAction::Close);
     }
 
+    /// Move within this connection's tabs. `what` decides which.
+    ///
+    /// The live buffer is handed to `tabs` and comes back either way: a
+    /// refused move returns it untouched, which is why these methods
+    /// return a `Result` rather than an `Option`.
     fn tab(&mut self, what: TabAction) {
         let live = self.take_live();
         let slot = self.tabs.entry(self.active.clone()).or_default();

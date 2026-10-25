@@ -4,9 +4,6 @@ use super::{App, clip, csv, whole};
 use crate::db::{ELIDED, QueryResult};
 use std::borrow::Cow;
 
-/// The exact stored value under the results cursor, not the escaped form
-/// that is drawn. Keeping the two apart is the reason cells are sanitised
-/// at render time rather than on the way in.
 /// What `y` in the results pane copies: the failure when there is one,
 /// in full, since the pane may have wrapped or cut it; otherwise the cell.
 pub(super) fn yank_target(app: &App) -> Option<(&'static str, String)> {
@@ -16,6 +13,9 @@ pub(super) fn yank_target(app: &App) -> Option<(&'static str, String)> {
     }
 }
 
+/// The exact stored value under the results cursor, not the escaped form
+/// that is drawn. Keeping the two apart is the reason cells are sanitised
+/// at render time rather than on the way in.
 pub(super) fn selected_cell(app: &App) -> Option<&str> {
     let row = app.result.rows.get(app.row)?;
     row.get(app.col_offset).map(String::as_str)
