@@ -226,6 +226,28 @@ fn a_query_without_a_connection_says_so_rather_than_panicking() {
     assert!(a.status.contains("not connected"), "{}", a.status);
     assert!(!a.busy);
 }
+
+/// The way out a hint names has to be one that works. Both used to say
+/// `^P`, which outside Insert has done nothing since the leader keys
+/// replaced it; a connection opens from its row in the tree.
+#[test]
+fn not_connected_hints_name_a_key_that_works() {
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    a.dbs.clear();
+    start_query(&mut a, &tx, "SELECT 1".into());
+    let failed = crate::ui::build_app(
+        "pg-dev",
+        crate::ui::Settings::default(),
+        &[],
+        None,
+        Some("connecting to pg-dev: refused"),
+    );
+    for said in [&a.status, &failed.status] {
+        assert!(!said.contains("^P"), "{said}");
+        assert!(said.contains("⏎") && said.contains("in the tree"), "{said}");
+    }
+}
 /// Connecting afterwards has to leave a usable app, not one still in the
 /// failed state.
 #[tokio::test]

@@ -869,7 +869,7 @@ fn build_app(
         result_epoch: 0,
         drawn: draw::Drawn::default(),
         status: match &opening_failed {
-            Some(e) => format!("{e} · ^P to pick another"),
+            Some(e) => format!("{e} · ⏎ another connection in the tree"),
             None => "loading catalog…".into(),
         },
         focus: Focus::Catalog,

@@ -132,7 +132,7 @@ pub(super) fn spawn_query(
 
 pub(super) fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
     let Some(db) = app.db() else {
-        app.status = "not connected · ^P to pick a profile".into();
+        app.status = "not connected · ⏎ a connection in the tree to open it".into();
         return;
     };
     if let Some((old, tok)) = app.running.take() {
