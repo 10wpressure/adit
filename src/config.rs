@@ -807,6 +807,10 @@ const SECRET_OUTPUT_CAP: usize = 64 * 1024;
 const PIPE_GRACE: Duration = Duration::from_millis(200);
 
 fn run_secret_command_within(cmd: &str, limit: Duration) -> Result<Secret> {
+    run_secret_command_in(&HELPERS, cmd, limit)
+}
+
+fn run_secret_command_in(helpers: &Helpers, cmd: &str, limit: Duration) -> Result<Secret> {
     use std::process::Stdio;
     use std::sync::mpsc;
 
@@ -821,9 +825,9 @@ fn run_secret_command_within(cmd: &str, limit: Duration) -> Result<Secret> {
     // not only the shell.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let mut child = command.spawn().with_context(|| format!("running: {cmd}"))?;
-    #[cfg(unix)]
-    let _running = Running::register(&child);
+    let (mut child, _running) = helpers
+        .spawn(&mut command)
+        .with_context(|| format!("running: {cmd}"))?;
 
     // Read on threads and collected here with a timeout, because a read
     // has no deadline and a descendant that escaped the group can hold a
@@ -968,62 +972,89 @@ fn drain(
     });
 }
 
-/// The process groups of the secret helpers running now.
+/// The secret helpers running now, by process group.
 ///
 /// A helper's group is its own, so the terminal's `^C` or hangup reaches
 /// adit and not the helper. Were adit to die there, a helper hanging on a
 /// prompt nobody answers would run on alone, the deadline that ends it
-/// dying with adit. `end_secret_helpers` is how the way out ends them.
-#[cfg(unix)]
-static RUNNING: std::sync::Mutex<Vec<rustix::process::Pid>> = std::sync::Mutex::new(Vec::new());
+/// dying with adit. `end` is how the way out ends them.
+///
+/// A helper is started and recorded under one lock, and none is started
+/// once `end` has run: otherwise a signal landing between the two, or a
+/// profile that begins opening just after, leaves one nobody will end.
+struct Helpers(std::sync::Mutex<HelperState>);
 
-/// A helper's group in `RUNNING` for as long as this is held.
-#[cfg(unix)]
-struct Running(rustix::process::Pid);
+struct HelperState {
+    running: Vec<u32>,
+    ended: bool,
+}
 
-#[cfg(unix)]
-impl Running {
-    fn register(child: &std::process::Child) -> Self {
-        let pid = rustix::process::Pid::from_child(child);
-        RUNNING
+/// The process's own.
+static HELPERS: Helpers = Helpers::new();
+
+impl Helpers {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(HelperState {
+            running: Vec::new(),
+            ended: false,
+        }))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, HelperState> {
+        self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(pid);
-        Self(pid)
     }
-}
 
-#[cfg(unix)]
-impl Drop for Running {
-    fn drop(&mut self) {
-        RUNNING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|p| *p != self.0);
+    /// Start `command`, recorded until the guard is dropped.
+    fn spawn(
+        &self,
+        command: &mut std::process::Command,
+    ) -> Result<(std::process::Child, Running<'_>)> {
+        let mut state = self.state();
+        ensure!(!state.ended, "adit is exiting");
+        let child = command.spawn()?;
+        let pid = child.id();
+        state.running.push(pid);
+        Ok((child, Running { helpers: self, pid }))
     }
-}
 
-/// End every secret helper still running, and what each started. For the
-/// way out: a signal, or the TUI quitting while a profile was opening.
-pub fn end_secret_helpers() {
-    #[cfg(unix)]
-    end_registered(|_| true);
-}
-
-/// End the registered groups `which` picks. A test picks its own: the
-/// registry is the process's, and tests run side by side.
-#[cfg(unix)]
-fn end_registered(which: impl Fn(rustix::process::Pid) -> bool) {
-    let mut running = RUNNING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    running.retain(|&pid| {
-        if which(pid) {
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-            return false;
+    /// End every helper still running, and what each started, and refuse
+    /// any after.
+    fn end(&self) {
+        let mut state = self.state();
+        state.ended = true;
+        for pid in state.running.drain(..) {
+            #[cfg(unix)]
+            if let Some(pid) = i32::try_from(pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            }
+            #[cfg(not(unix))]
+            let _ = pid;
         }
-        true
-    });
+    }
+}
+
+/// A helper in its `Helpers` for as long as this is held.
+struct Running<'a> {
+    helpers: &'a Helpers,
+    pid: u32,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.helpers.state().running.retain(|p| *p != self.pid);
+    }
+}
+
+/// End every secret helper still running, and what each started, and start
+/// no more. For the way out: a signal, or the TUI quitting while a profile
+/// was opening.
+pub fn end_secret_helpers() {
+    HELPERS.end();
 }
 
 /// End the helper and everything still in its process group. Errors are
@@ -1479,17 +1510,20 @@ gpg: decryption failed: No secret key";
     }
 
     /// What the way out relies on: a helper still running when adit quits
-    /// is ended at once, not left to its deadline, nor held up by it.
+    /// is ended at once, not left to its deadline, nor held up by it. Its
+    /// own `Helpers`, since ending the process's would end, and refuse, the
+    /// helpers of every test running beside it.
     #[cfg(unix)]
     #[test]
     fn ending_the_helpers_ends_one_that_is_running() {
+        static MINE: Helpers = Helpers::new();
         let dir = std::env::temp_dir().join(format!("adit-end-helpers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         let marker = dir.join("started");
         let cmd = format!("echo $$ > {}; sleep 300", marker.display());
         let started = std::time::Instant::now();
-        let helper = std::thread::spawn(move || run_secret_command_within(&cmd, SECRET_TIMEOUT));
+        let helper = std::thread::spawn(move || run_secret_command_in(&MINE, &cmd, SECRET_TIMEOUT));
         while !std::fs::read_to_string(&marker).is_ok_and(|s| s.ends_with('\n')) {
             assert!(
                 started.elapsed() < Duration::from_secs(10),
@@ -1498,18 +1532,33 @@ gpg: decryption failed: No secret key";
             std::thread::sleep(Duration::from_millis(20));
         }
 
-        let mine: i32 = std::fs::read_to_string(&marker)
-            .expect("marker")
-            .trim()
-            .parse()
-            .expect("a pid");
-        end_registered(|pid| pid.as_raw_nonzero().get() == mine);
+        MINE.end();
         let out = helper.join().expect("no panic");
         assert!(out.is_err(), "a killed helper produced a secret");
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "it ran on until something else ended it"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Once the way out has begun, a profile that starts opening gets no
+    /// helper: one started then would be recorded after the sweep and left
+    /// running when adit exits.
+    #[test]
+    fn no_helper_starts_once_they_have_been_ended() {
+        static MINE: Helpers = Helpers::new();
+        MINE.end();
+        let dir = std::env::temp_dir().join(format!("adit-ended-helpers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let marker = dir.join("started");
+        let cmd = format!("echo $$ > {}; sleep 300", marker.display());
+
+        let out = run_secret_command_in(&MINE, &cmd, SECRET_TIMEOUT);
+        assert!(out.is_err(), "a helper ran after the end");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!marker.exists(), "a helper was started after the end");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

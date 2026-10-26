@@ -925,14 +925,16 @@ fn edit_config_in_place(
     Ok(terminal)
 }
 
-/// A hangup or a terminate, taken as a quit.
+/// A hangup, a terminate or an interrupt, taken as a quit.
 ///
-/// Closing the terminal, the pane or the window sends SIGHUP, and its
-/// default ends adit where it stands: no restore, no connections closed,
-/// and since a secret helper runs in a process group of its own, a helper
-/// still waiting on a prompt left running with nobody to end it. Taken
-/// here, they leave the loop the way `^C` does and every way out below
-/// runs. A signal that cannot be watched leaves its default as it was.
+/// Closing the terminal, the pane or the window sends SIGHUP. Ended where
+/// it stood, adit leaves the terminal raw and its connections open, and
+/// a secret helper still waiting on a prompt, in a process group of its
+/// own, running with nobody to end it. Taken here, they leave the loop
+/// the way `^C` does and every way out below runs. An interrupt is a key
+/// in a raw terminal, so SIGINT only comes from outside, as `kill -INT`.
+///
+/// While one is alive, `main`'s watcher leaves these signals to it.
 struct Hangup {
     #[cfg(unix)]
     signals: Vec<tokio::signal::unix::Signal>,
@@ -943,10 +945,15 @@ impl Hangup {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{SignalKind, signal};
-            let signals = [SignalKind::hangup(), SignalKind::terminate()]
-                .into_iter()
-                .filter_map(|k| signal(k).ok())
-                .collect();
+            let signals = [
+                SignalKind::hangup(),
+                SignalKind::terminate(),
+                SignalKind::interrupt(),
+            ]
+            .into_iter()
+            .filter_map(|k| signal(k).ok())
+            .collect();
+            TAKES_SIGNALS.store(true, std::sync::atomic::Ordering::SeqCst);
             Self { signals }
         }
         #[cfg(not(unix))]
@@ -963,6 +970,21 @@ impl Hangup {
         }
         std::future::pending::<()>().await;
     }
+}
+
+impl Drop for Hangup {
+    fn drop(&mut self) {
+        TAKES_SIGNALS.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+static TAKES_SIGNALS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the TUI is up and takes `^C`, terminate and hangup as a quit,
+/// so the screen is put back before adit goes. Until then, and after, a
+/// signal ends adit where it stands.
+pub fn takes_signals() -> bool {
+    TAKES_SIGNALS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Ends any secret helper still running when the TUI does, however it
@@ -1004,6 +1026,9 @@ pub async fn run(
     // installed before init, so a panic between here and the first frame is
     // still cleaned up
     let (restore, _helpers) = (restore::Restore::install(), EndHelpers);
+    // before the terminal is raw: until here a signal ends adit outright,
+    // which is right while there is no screen to put back
+    let mut hangup = Hangup::new();
     let mut terminal = restore::take();
     let (tx, mut rx) = mpsc::channel::<Msg>(32);
 
@@ -1034,7 +1059,6 @@ pub async fn run(
     }
 
     let mut term_events = EventStream::new();
-    let mut hangup = Hangup::new();
     let mut sweep = tokio::time::interval(SWEEP_EVERY);
     let mut first_frame = None;
     loop {

@@ -123,3 +123,154 @@ fn running_in(pgid: i32) -> bool {
             && f.next().is_some_and(|s| !s.starts_with('Z'))
     })
 }
+
+/// Wait up to five seconds for `child` to exit; kill it and fail if it
+/// does not, so a test of an exit cannot hang the suite.
+fn exits(child: &mut std::process::Child, what: &str) -> std::process::ExitStatus {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            return status;
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{what}: adit was still running five seconds after the signal");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `--file -` read stdin on the task that also waited for the signal, so
+/// while the pipe stayed open, `^C` ended nothing.
+#[test]
+fn a_query_waiting_on_stdin_still_ends_on_a_signal() {
+    let dir = std::env::temp_dir().join(format!("adit-stdin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    config_in(&dir, &dir.join("unused"));
+
+    let mut adit = Command::new(env!("CARGO_BIN_EXE_adit"))
+        .args(["query", "-p", "hang", "--file", "-"])
+        .env("XDG_CONFIG_HOME", &dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("adit");
+    // held, never written and never closed
+    let _stdin = adit.stdin.take();
+    // nothing here says adit is waiting yet, and a signal before `main`
+    // has run takes the default; a fresh debug build under a busy test run
+    // can take more than half a second to get there
+    std::thread::sleep(Duration::from_secs(2));
+
+    let pid = Pid::from_raw(i32::try_from(adit.id()).expect("a pid")).expect("not zero");
+    kill_process(pid, Signal::INT).expect("signal adit");
+    let status = exits(&mut adit, "stdin held open");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(status.code(), Some(130), "{status:?}");
+}
+
+/// The signal used to be watched only while the first connection opened,
+/// and tokio keeps a signal once it has taken it: everything after that,
+/// `--dump` and the checks among them, ignored `^C` for the rest of the
+/// run. A server that accepts and never answers holds `--dump` past its
+/// start.
+#[test]
+fn work_after_the_first_connection_still_ends_on_a_signal() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+    let port = listener.local_addr().expect("addr").port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    // the first request is the ping that opening sends, and is answered,
+    // so adit gets past its start; every one after is held unanswered
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for mut conn in listener.incoming().flatten() {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                answer_select_1(&mut conn);
+            } else {
+                held.push(conn);
+            }
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("adit-silent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let conf = dir.join("adit");
+    std::fs::create_dir_all(&conf).expect("config dir");
+    let path = conf.join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[profiles.silent]\n\
+             backend = \"clickhouse\"\n\
+             url = \"http://127.0.0.1:{port}\"\n\
+             user = \"adit\"\n\
+             password_command = \"printf adit\"\n\
+             read_only = false\n"
+        ),
+    )
+    .expect("config");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("mode");
+
+    let mut adit = Command::new(env!("CARGO_BIN_EXE_adit"))
+        .args(["--dump", "-p", "silent"])
+        .env("XDG_CONFIG_HOME", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("adit");
+    wait_for("adit to get past its start", || {
+        accepted.load(Ordering::SeqCst) > 1
+    });
+    std::thread::sleep(Duration::from_millis(300));
+
+    let pid = Pid::from_raw(i32::try_from(adit.id()).expect("a pid")).expect("not zero");
+    kill_process(pid, Signal::INT).expect("signal adit");
+    let status = exits(&mut adit, "--dump on a silent server");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(status.code(), Some(130));
+}
+
+/// Read one HTTP request and answer it as `ClickHouse` answers `SELECT 1`
+/// in the format adit asks for, then close.
+fn answer_select_1(conn: &mut std::net::TcpStream) {
+    use std::io::{Read, Write};
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    // the headers, then as much body as they announce
+    let body_at = loop {
+        let n = conn.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            return;
+        }
+        got.extend_from_slice(&buf[..n]);
+        if let Some(at) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&got[..body_at]).to_ascii_lowercase();
+    let length: usize = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    while got.len() < body_at + length {
+        let n = conn.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&buf[..n]);
+    }
+    let body = "[\"1\"]\n[\"UInt8\"]\n[1]\n";
+    let _ = write!(
+        conn,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}

@@ -426,7 +426,14 @@ fn still_read_only(reg: &Registry, name: &str, profile_says: Option<bool>) -> Op
 }
 
 async fn outcome(cfg: Config, args: Args) -> Outcome {
-    let sql = match args.sql.read() {
+    // on a blocking thread: stdin may stay open for as long as whoever
+    // holds the pipe likes, and a read on this task would hold the runtime
+    // with it — the signal that should end adit included
+    let source = args.sql.clone();
+    let read = tokio::task::spawn_blocking(move || source.read())
+        .await
+        .unwrap_or_else(|e| Err(format!("reading the statement: {e}")));
+    let sql = match read {
         Ok(s) => s,
         Err(e) => return Outcome::failed(USAGE, USAGE_FAILURE, e),
     };

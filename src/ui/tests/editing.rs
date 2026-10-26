@@ -428,19 +428,27 @@ fn ctrl_c_asks_before_losing_typed_sql() {
 
 /// Closing the terminal or the pane sends SIGHUP, and its default ended
 /// adit where it stood, leaving a secret helper waiting on a prompt
-/// running in its own group. Taken as a quit instead, so the way out runs.
-/// Sent to this process only once the handler is in place, which then
-/// keeps it: nothing else in the test binary minds.
+/// running in its own group. Taken as a quit instead, so the way out runs;
+/// SIGINT too, which in a raw terminal only comes from outside. While the
+/// loop takes them, `main`'s watcher leaves them alone, and takes them
+/// back once it is gone. Sent to this process only once the handler is in
+/// place, which then keeps it: nothing else in the test binary minds.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_hangup_or_a_terminate_ends_the_loop_as_a_quit_does() {
+async fn a_hangup_terminate_or_interrupt_ends_the_loop_as_a_quit_does() {
     use rustix::process::{Signal, getpid, kill_process};
-    for signal in [Signal::HUP, Signal::TERM] {
+    for signal in [Signal::HUP, Signal::TERM, Signal::INT] {
         let mut hangup = Hangup::new();
+        assert!(crate::ui::takes_signals(), "the watcher was not told");
         kill_process(getpid(), signal).expect("signal");
         tokio::time::timeout(std::time::Duration::from_secs(5), hangup.next())
             .await
             .unwrap_or_else(|_| panic!("{signal:?} did not end the loop"));
+        drop(hangup);
+        assert!(
+            !crate::ui::takes_signals(),
+            "the watcher was not given them back"
+        );
     }
 }
 

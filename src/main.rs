@@ -45,6 +45,7 @@ or an environment variable — never the credentials themselves.";
 #[tokio::main]
 async fn main() -> Result<()> {
     let started = std::time::Instant::now();
+    watch_signals();
     let args: Vec<String> = std::env::args().collect();
 
     // Before everything: `adit --help` used to try to open the TUI, which
@@ -185,51 +186,54 @@ async fn main() -> Result<()> {
     adit::ui::run(reg, &active, settings, db, opening_failed, started).await
 }
 
-/// `work`, unless a signal comes first: then the secret helpers it started
-/// go too, and `Err` is the exit code that says which signal, as the
-/// shell's would. Without this a `^C` during a helper's prompt ended adit
-/// and left the helper running, in a process group the terminal never
-/// signalled.
+/// The way out on a signal, for the whole run.
 ///
-/// Around a subcommand, and the TUI's first connection, which is opened
-/// before the terminal is raw. Never the TUI itself, which takes hangup and
-/// terminate as a quit (`ui::Hangup`) and has `^C` as a key; once tokio
-/// takes a signal it keeps it for the life of the process, so these stay
-/// taken there, with nobody listening, which changes nothing a raw
-/// terminal would have sent.
+/// A secret helper runs in a process group of its own, so the terminal's
+/// `^C` or hangup reaches adit and not the helper: left to the signal's
+/// default, adit died and the helper waiting on a prompt ran on alone. So
+/// `^C`, terminate and hangup end every helper, then adit, with the exit
+/// code a shell would report (`128` + the signal).
+///
+/// Once for the life of the process, because that is how long tokio keeps
+/// a signal once it has taken one: a watcher scoped to one call left the
+/// rest of the run ignoring `^C`. The TUI, once it is up, takes these
+/// itself as a quit, so the terminal is put back first; until then, and
+/// in every other mode, they end adit here.
 #[cfg(unix)]
-async fn or_signalled<T>(work: impl Future<Output = T>) -> Result<T, i32> {
+fn watch_signals() {
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
         signal(SignalKind::interrupt()),
         signal(SignalKind::terminate()),
         signal(SignalKind::hangup()),
     ) else {
-        return Ok(work.await);
+        return;
     };
-    let signalled = tokio::select! {
-        out = work => return Ok(out),
-        _ = int.recv() => 2,
-        _ = term.recv() => 15,
-        _ = hup.recv() => 1,
-    };
-    adit::config::end_secret_helpers();
-    Err(128 + signalled)
+    tokio::spawn(async move {
+        loop {
+            let signalled = tokio::select! {
+                _ = int.recv() => 2,
+                _ = term.recv() => 15,
+                _ = hup.recv() => 1,
+            };
+            if adit::ui::takes_signals() {
+                continue;
+            }
+            adit::config::end_secret_helpers();
+            std::process::exit(128 + signalled);
+        }
+    });
 }
 
 #[cfg(not(unix))]
-async fn or_signalled<T>(work: impl Future<Output = T>) -> Result<T, i32> {
-    Ok(work.await)
-}
+fn watch_signals() {}
 
 /// `adit query` and the catalog commands, which run without a terminal and
 /// exit with their own code. `None` when the arguments are for the TUI.
 async fn subcommand(args: &[String]) -> Option<i32> {
     if let Some(parsed) = catalog_cli::parse(args) {
         return Some(match parsed {
-            Ok(a) => or_signalled(catalog_cli::run(a))
-                .await
-                .unwrap_or_else(|code| code),
+            Ok(a) => catalog_cli::run(a).await,
             Err(why) => {
                 eprintln!("{why}");
                 query::USAGE
@@ -238,9 +242,7 @@ async fn subcommand(args: &[String]) -> Option<i32> {
     }
     let parsed = query::parse(args)?;
     Some(match parsed {
-        Ok(a) => or_signalled(query::run(a))
-            .await
-            .unwrap_or_else(|code| code),
+        Ok(a) => query::run(a).await,
         Err(why) => {
             eprintln!("{why}");
             query::USAGE
@@ -404,12 +406,8 @@ async fn open(profile: Option<&str>, read_only: bool, groups: &[String]) -> Resu
     };
     let mut reg = registry(cfg);
     // the registry resolves the password and verifies a read-only guard, so a
-    // profile that asked for read-only and did not get it fails here. The
-    // terminal is not raw yet, so `^C` here is a signal, which a helper
-    // waiting on a prompt would otherwise outlive
-    let db = or_signalled(reg.acquire(&name))
-        .await
-        .unwrap_or_else(|code| std::process::exit(code));
+    // profile that asked for read-only and did not get it fails here
+    let db = reg.acquire(&name).await;
     Ok((reg, name, db, settings))
 }
 
