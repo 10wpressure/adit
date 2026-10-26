@@ -178,13 +178,20 @@ impl MySqlDb {
         // until this returns, `kill` can stop it from outside
         let _held = self.in_flight.hold(query_id, conn_id);
 
-        let mut rows = sqlx::query(AssertSqlSafe(sql.to_owned())).fetch(&mut *conn);
         let read = async {
-            let taken = super::take_rows(&mut rows, cell_to_string, is_null).await?;
-            if taken.more {
-                self.finish_unread(conn_id, &mut rows).await?;
+            let prepared = {
+                let mut rows = sqlx::query(AssertSqlSafe(sql.to_owned())).fetch(&mut *conn);
+                self.take(conn_id, &mut rows).await
+            };
+            match prepared {
+                // see `unpreparable`; never on a read-only connection, where
+                // the refusal is part of what keeps it read-only
+                Err(e) if !self.access.is_read_only() && unpreparable(&e) => {
+                    let mut rows = sqlx::raw_sql(AssertSqlSafe(sql.to_owned())).fetch(&mut *conn);
+                    Ok((self.take(conn_id, &mut rows).await?, true))
+                }
+                r => r.map(|t| (t, false)),
             }
-            anyhow::Ok(taken)
         };
         let taken = tokio::select! {
             biased;
@@ -205,10 +212,12 @@ impl MySqlDb {
                 taken?
             },
         };
-        drop(rows);
 
+        let (taken, as_text) = taken;
         let mut out = taken.out;
-        if !taken.saw_row {
+        // a statement the server would not prepare has no columns to find
+        // by preparing it again
+        if !taken.saw_row && !as_text {
             // no row to read them from, but the statement knows: sqlx
             // cached it when it ran, so preparing it again is a lookup, not
             // a round trip. Should that fail, an empty column list is the
@@ -220,6 +229,18 @@ impl MySqlDb {
                 .unwrap_or_default();
         }
         Ok(out)
+    }
+
+    /// The rows `rows` yields, and any it will not keep dealt with.
+    async fn take<S>(&self, conn_id: u64, rows: &mut S) -> Result<super::Taken>
+    where
+        S: futures::Stream<Item = Result<MySqlRow, sqlx::Error>> + Unpin,
+    {
+        let taken = super::take_rows(rows, cell_to_string, is_null).await?;
+        if taken.more {
+            self.finish_unread(conn_id, rows).await?;
+        }
+        Ok(taken)
     }
 
     /// Rows the result will not keep are still coming. On a read-only
@@ -380,6 +401,31 @@ const KIND: &str = "IF(table_type IN ('VIEW', 'SYSTEM VIEW'), 'view', 'table')";
 /// SQLSTATE, not MySQL's own 1054. `--query-check` asserts the server
 /// really sends it, since the index fallback for old servers hangs on it.
 pub const UNKNOWN_COLUMN: &str = "42S22";
+
+/// `ER_UNSUPPORTED_PS`: "This command is not supported in the prepared
+/// statement protocol yet". adit sends every statement prepared, and the
+/// server will not prepare `CREATE` or `DROP` of a procedure, function,
+/// trigger or event, `BEGIN`, `LOCK TABLES` and more; such a statement is
+/// sent again as text, which the server runs.
+const UNSUPPORTED_PS: u16 = 1295;
+
+/// Whether the server refused to prepare `e`'s statement, and only that.
+///
+/// The text protocol runs several statements at once, so it must never be
+/// handed two. It is not: a prepare parses the whole text first, and two
+/// statements fail that with a syntax error (1064), not this. So a 1295
+/// means the server read exactly one statement — a stored program's body,
+/// `;`s and all, included. `--query-check` asserts that.
+fn unpreparable(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<sqlx::Error>(),
+            Some(sqlx::Error::Database(d))
+                if d.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                    .is_some_and(|m| m.number() == UNSUPPORTED_PS)
+        )
+    })
+}
 
 fn is_null(row: &MySqlRow, i: usize) -> bool {
     use sqlx::ValueRef;

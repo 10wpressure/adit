@@ -430,6 +430,36 @@ because `--readonly-check` builds that connection deliberately.
 There is deliberately no SQL keyword filter. It would be a text match
 presented as a permission, and the task this came from rules it out.
 
+### MySQL statements the server will not prepare
+
+sqlx sends every MySQL statement prepared, and MySQL refuses to prepare a
+family of them with 1295 (`ER_UNSUPPORTED_PS`): `CREATE` and `DROP` of a
+procedure, function, trigger or event, `BEGIN`, `START TRANSACTION`, `LOCK
+TABLES`, `HELP`, `XA` and more. Until that was handled, adit could neither
+make nor remove a stored program on MySQL. On a read-write connection such a
+statement is sent again as text (`raw_sql`, COM_QUERY), with the same
+connection id held for `KILL`, so cancel and timeout stop it as they stop any
+other. Three things keep that from widening anything:
+
+- **Only on 1295.** The text protocol runs several statements at once, and the
+  write guard and `--batch` both depend on one statement per send. A prepare
+  parses the whole text before anything else, and two statements fail that
+  with 1064, a syntax error — measured on 8.4 — so a 1295 means the server read
+  exactly one, a stored program's body with its `;`s included.
+- **Never on a read-only connection.** There 1295 stays the answer, because
+  part of what it refuses is `START TRANSACTION READ WRITE`, which as text
+  would open a writable transaction inside the read-only one. The session
+  setting alone still refuses the `CREATE`s; the measurement was made with the
+  guard taken out.
+- **No columns from a second prepare.** A result with no rows takes its
+  columns from preparing the statement again, which for these would only fail
+  again, so it is skipped.
+
+`--query-check` (`routines`) makes, uses and drops all four kinds of stored
+program, and asserts each of the three points above with a control;
+`--cancel-check` cancels a `LOCK TABLES` that waits on another connection's
+lock.
+
 ### What `--readonly-check` asserts
 
 Writes are attempted as the *writable* fixture user with `read_only = true`, so

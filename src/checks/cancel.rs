@@ -78,6 +78,7 @@ pub async fn cancel_check(db: &Db) -> Result<()> {
         "SELECT count(*) FROM information_schema.processlist WHERE info LIKE 'SELECT SLEEP%'",
     )
     .await;
+    let my_text_ok = text_cancel_phase().await;
 
     let pg_exit_ok = sql_exit_phase(
         "postgres",
@@ -103,6 +104,7 @@ pub async fn cancel_check(db: &Db) -> Result<()> {
         && timeout_ok
         && pg_ok
         && my_ok
+        && my_text_ok
         && pg_exit_ok
         && my_exit_ok;
     println!("\n  cancel-check: {}", if all { "PASS" } else { "FAIL" });
@@ -375,6 +377,51 @@ async fn sql_cancel_phase(name: &str, url: &str, slow: &str, count: &str) -> boo
         "  {name:<12} {} (before={before} after={after}, reported={reported}, returned in {elapsed:?})",
         if ok { "PASS" } else { "FAIL" }
     );
+    ok
+}
+
+/// A `MySQL` statement the server will not prepare goes again as text, and
+/// cancelling has to stop that one too. `LOCK TABLES` is one, and waits
+/// for as long as another connection holds the table: a slow statement
+/// with no sleep in it to prepare.
+async fn text_cancel_phase() -> bool {
+    use sqlx::{Connection, Executor};
+    const URL: &str = "mysql://adit:adit@127.0.0.1:13306/adit_dev?ssl-mode=REQUIRED";
+
+    let held = async {
+        let mut holder = sqlx::MySqlConnection::connect(URL).await?;
+        holder
+            .execute(sqlx::raw_sql(
+                "CREATE TABLE IF NOT EXISTS adit_cancel_lock (i int)",
+            ))
+            .await?;
+        holder
+            .execute(sqlx::raw_sql("LOCK TABLES adit_cancel_lock WRITE"))
+            .await?;
+        anyhow::Ok(holder)
+    };
+    let mut holder = match held.await {
+        Ok(h) => h,
+        Err(e) => {
+            println!(
+                "  {:<12} FAIL (could not hold the lock: {e:#})",
+                "mysql text"
+            );
+            return false;
+        }
+    };
+    let ok = sql_cancel_phase(
+        "mysql text",
+        URL,
+        "LOCK TABLES adit_cancel_lock WRITE",
+        "SELECT count(*) FROM information_schema.processlist \
+         WHERE info LIKE 'LOCK TABLES adit_cancel_lock%'",
+    )
+    .await;
+    let _ = holder.execute(sqlx::raw_sql("UNLOCK TABLES")).await;
+    let _ = holder
+        .execute(sqlx::raw_sql("DROP TABLE adit_cancel_lock"))
+        .await;
     ok
 }
 

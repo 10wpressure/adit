@@ -272,6 +272,13 @@ one splits, as the `mysql` client splits it; MariaDB's `/*M! … */` stays a
 comment. Without
 `--batch`, more than one statement is refused rather than half-run.
 
+On MySQL, a statement the server will not prepare — `CREATE` or `DROP` of a
+procedure, function, trigger or event, or `HELP` — is sent again as plain
+text when writes are allowed, as the `mysql` client sends everything. On a
+read-only profile it stays refused, `HELP` included. A server with binary
+logging on (the default) also wants `log_bin_trust_function_creators` or
+SUPER before it lets a function or trigger be made.
+
 The catalog has three commands of its own, so nobody has to read the
 config or write `information_schema` queries, differently for each engine:
 

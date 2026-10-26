@@ -39,6 +39,9 @@ services:
     image: mysql:8.4
     command:
       - --require_secure_transport=ON
+      # binary logging is on by default since 8.0, and without SUPER the
+      # `adit` user could then create no function or trigger at all
+      - --log_bin_trust_function_creators=ON
     ports:
       - "127.0.0.1:13306:3306"
     environment:

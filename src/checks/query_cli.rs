@@ -89,6 +89,14 @@ pub async fn query_check() -> Result<()> {
         }
     }
 
+    match routines().await {
+        Ok(note) => println!("  {:<12} PASS ({note})", "routines"),
+        Err(why) => {
+            println!("  {:<12} FAIL ({why:#})", "routines");
+            failures += 1;
+        }
+    }
+
     match catalog().await {
         Ok(note) => println!("  {:<12} PASS ({note})", "catalog"),
         Err(why) => {
@@ -1158,6 +1166,136 @@ async fn catalog() -> Result<String> {
 /// The control runs the same statements one call at a time and must count
 /// one per call, or the counter proves nothing. A failing statement in the
 /// middle is an entry, and the ones after it still run.
+/// MySQL will not prepare `CREATE` or `DROP` of a stored program, and
+/// adit used to send nothing but prepared statements, so on MySQL it could
+/// make and remove none of them. Each of the four is made, used and
+/// dropped with writes allowed, and refused without — and the statement
+/// that sends one as text is shown to be handed one statement only.
+async fn routines() -> Result<String> {
+    let run = |sql: &str, allow_writes: bool| {
+        query::execute(dev_config(), args("my-dev", sql, allow_writes))
+    };
+    let first = |out: &query::Outcome| -> Result<String> {
+        let v: serde_json::Value = serde_json::from_str(&out.data)?;
+        Ok(v["rows"][0][0].as_str().unwrap_or_default().to_owned())
+    };
+    let drops = [
+        "DROP PROCEDURE IF EXISTS adit_cli_proc",
+        "DROP FUNCTION IF EXISTS adit_cli_func",
+        "DROP TRIGGER IF EXISTS adit_cli_trig",
+        "DROP EVENT IF EXISTS adit_cli_event",
+        "DROP TABLE IF EXISTS adit_cli_routine",
+    ];
+    for d in drops {
+        let _ = run(d, true).await;
+    }
+    let out = run("CREATE TABLE adit_cli_routine (a int)", true).await;
+    ensure!(
+        out.code == query::OK,
+        "could not make the table (exit {})",
+        out.code
+    );
+
+    let made = [
+        (
+            "procedure",
+            "CREATE PROCEDURE adit_cli_proc() SELECT 'called'",
+        ),
+        (
+            "function",
+            "CREATE FUNCTION adit_cli_func() RETURNS int DETERMINISTIC RETURN 7",
+        ),
+        (
+            "trigger",
+            "CREATE TRIGGER adit_cli_trig BEFORE INSERT ON adit_cli_routine \
+             FOR EACH ROW SET NEW.a = 7",
+        ),
+        (
+            "event",
+            "CREATE EVENT adit_cli_event ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 DAY DO SELECT 1",
+        ),
+    ];
+    for (what, sql) in made {
+        let out = run(sql, false).await;
+        ensure!(
+            out.code == query::QUERY_FAILED,
+            "a read-only CREATE {what} exited {}",
+            out.code
+        );
+        let out = run(sql, true).await;
+        ensure!(
+            out.code == query::OK,
+            "CREATE {what} with writes allowed exited {}: {}",
+            out.code,
+            out.data
+        );
+    }
+
+    let called = first(&run("CALL adit_cli_proc()", false).await)?;
+    ensure!(called == "called", "the procedure returned {called:?}");
+    let got = first(&run("SELECT adit_cli_func()", false).await)?;
+    ensure!(got == "7", "the function returned {got:?}");
+    let _ = run("INSERT INTO adit_cli_routine VALUES (1)", true).await;
+    let got = first(&run("SELECT a FROM adit_cli_routine", false).await)?;
+    ensure!(got == "7", "the trigger did not fire: a is {got:?}");
+
+    // MySQL also will not prepare `START TRANSACTION`: as text, it would
+    // open a read-write transaction inside the read-only one
+    let out = run("START TRANSACTION READ WRITE", false).await;
+    ensure!(
+        out.code == query::QUERY_FAILED,
+        "a read-only START TRANSACTION READ WRITE exited {}",
+        out.code
+    );
+
+    one_statement_as_text().await?;
+
+    for d in &drops[..4] {
+        let out = run(d, false).await;
+        ensure!(
+            out.code == query::QUERY_FAILED,
+            "a read-only `{d}` exited {}",
+            out.code
+        );
+    }
+    for d in drops {
+        let out = run(d, true).await;
+        ensure!(
+            out.code == query::OK,
+            "`{d}` exited {}: {}",
+            out.code,
+            out.data
+        );
+    }
+    Ok("procedure, function, trigger, event made, used and dropped · refused read-only".into())
+}
+
+/// Two statements are a syntax error to a prepare, never "cannot be
+/// prepared", so they are not sent again as text — where the server would
+/// run both. Past the CLI's own one-statement rule, straight to the
+/// connection, and the table `routines` made must still be there after.
+async fn one_statement_as_text() -> Result<()> {
+    let db = adit::db::Db::mysql(MY_URL, super::dev_creds(), adit::db::Access::ReadWrite).await?;
+    let both = db.query("DROP TABLE adit_cli_routine; SELECT 1").await;
+    let left = db
+        .query(
+            "SELECT count(*) FROM information_schema.tables \
+             WHERE table_schema = DATABASE() AND table_name = 'adit_cli_routine'",
+        )
+        .await?;
+    db.close().await;
+    ensure!(both.is_err(), "two statements in one were run");
+    ensure!(
+        left.rows
+            .first()
+            .and_then(|r| r.first())
+            .map(String::as_str)
+            == Some("1"),
+        "two statements in one were sent as text, and the first dropped the table"
+    );
+    Ok(())
+}
+
 async fn batch() -> Result<String> {
     let counter = std::env::temp_dir().join(format!("adit-batch-count-{}", std::process::id()));
     let _ = std::fs::remove_file(&counter);
