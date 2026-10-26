@@ -76,7 +76,11 @@ database = "events"
 `password` — comes as a literal, a `_command` whose stdout is the value, or
 a `_env` naming a variable. The password has no literal spelling on
 purpose. Commands run at connect time, not at load, so nothing prompts for
-a GPG key until you actually open that profile.
+a GPG key until you actually open that profile. A command gets no terminal:
+its stdin is closed and it cannot prompt on the terminal itself, so a
+passphrase has to come through an agent, such as gpg-agent's pinentry or
+the keychain. It is ended after 60 seconds, or when adit exits or is
+interrupted, whichever comes first.
 
 **Groups** put connections under headings in the tree:
 

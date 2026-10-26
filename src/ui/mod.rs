@@ -892,6 +892,19 @@ fn text_of(ed: &EditorState) -> String {
     ed.lines.flatten(&Some('\n')).into_iter().collect()
 }
 
+/// Ends any secret helper still running when the TUI does, however it
+/// does: a profile still opening as you quit, or an error on the way out.
+/// The runtime waits for blocking work before it lets the process go, so
+/// a helper left hanging would hold up the quit until its deadline as well
+/// as outlive it.
+struct EndHelpers;
+
+impl Drop for EndHelpers {
+    fn drop(&mut self) {
+        crate::config::end_secret_helpers();
+    }
+}
+
 pub async fn run(
     reg: Registry,
     active: &str,
@@ -917,7 +930,7 @@ pub async fn run(
     let reg = Arc::new(Mutex::new(reg));
     // installed before init, so a panic between here and the first frame is
     // still cleaned up
-    let restore = restore::Restore::install();
+    let (restore, _helpers) = (restore::Restore::install(), EndHelpers);
     let mut terminal = restore::take();
     let (tx, mut rx) = mpsc::channel::<Msg>(32);
 

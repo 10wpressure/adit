@@ -185,13 +185,46 @@ async fn main() -> Result<()> {
     adit::ui::run(reg, &active, settings, db, opening_failed, started).await
 }
 
+/// A subcommand, unless a signal comes first: then the secret helpers it
+/// started go too, and the exit code says which signal, as the shell's
+/// would. Without this a `^C` during a helper's prompt ended adit and left
+/// the helper running, in a process group the terminal never signalled.
+///
+/// Only around a subcommand, never the TUI: once tokio takes a signal it
+/// keeps it for the life of the process, and the TUI's hangup and
+/// terminate are left as they always were.
+#[cfg(unix)]
+async fn or_signalled(work: impl Future<Output = i32>) -> i32 {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
+    ) else {
+        return work.await;
+    };
+    let signalled = tokio::select! {
+        code = work => return code,
+        _ = int.recv() => 2,
+        _ = term.recv() => 15,
+        _ = hup.recv() => 1,
+    };
+    adit::config::end_secret_helpers();
+    128 + signalled
+}
+
+#[cfg(not(unix))]
+async fn or_signalled(work: impl Future<Output = i32>) -> i32 {
+    work.await
+}
+
 /// Value of `--name value`, if present.
 /// `adit query` and the catalog commands, which run without a terminal and
 /// exit with their own code. `None` when the arguments are for the TUI.
 async fn subcommand(args: &[String]) -> Option<i32> {
     if let Some(parsed) = catalog_cli::parse(args) {
         return Some(match parsed {
-            Ok(a) => catalog_cli::run(a).await,
+            Ok(a) => or_signalled(catalog_cli::run(a)).await,
             Err(why) => {
                 eprintln!("{why}");
                 query::USAGE
@@ -200,7 +233,7 @@ async fn subcommand(args: &[String]) -> Option<i32> {
     }
     let parsed = query::parse(args)?;
     Some(match parsed {
-        Ok(a) => query::run(a).await,
+        Ok(a) => or_signalled(query::run(a)).await,
         Err(why) => {
             eprintln!("{why}");
             query::USAGE

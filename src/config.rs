@@ -822,6 +822,8 @@ fn run_secret_command_within(cmd: &str, limit: Duration) -> Result<Secret> {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = command.spawn().with_context(|| format!("running: {cmd}"))?;
+    #[cfg(unix)]
+    let _running = Running::register(&child);
 
     // Read on threads and collected here with a timeout, because a read
     // has no deadline and a descendant that escaped the group can hold a
@@ -963,6 +965,64 @@ fn drain(
             }
         }
         let _ = tx.send((is_stdout, None));
+    });
+}
+
+/// The process groups of the secret helpers running now.
+///
+/// A helper's group is its own, so the terminal's `^C` or hangup reaches
+/// adit and not the helper. Were adit to die there, a helper hanging on a
+/// prompt nobody answers would run on alone, the deadline that ends it
+/// dying with adit. `end_secret_helpers` is how the way out ends them.
+#[cfg(unix)]
+static RUNNING: std::sync::Mutex<Vec<rustix::process::Pid>> = std::sync::Mutex::new(Vec::new());
+
+/// A helper's group in `RUNNING` for as long as this is held.
+#[cfg(unix)]
+struct Running(rustix::process::Pid);
+
+#[cfg(unix)]
+impl Running {
+    fn register(child: &std::process::Child) -> Self {
+        let pid = rustix::process::Pid::from_child(child);
+        RUNNING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(pid);
+        Self(pid)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|p| *p != self.0);
+    }
+}
+
+/// End every secret helper still running, and what each started. For the
+/// way out: a signal, or the TUI quitting while a profile was opening.
+pub fn end_secret_helpers() {
+    #[cfg(unix)]
+    end_registered(|_| true);
+}
+
+/// End the registered groups `which` picks. A test picks its own: the
+/// registry is the process's, and tests run side by side.
+#[cfg(unix)]
+fn end_registered(which: impl Fn(rustix::process::Pid) -> bool) {
+    let mut running = RUNNING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    running.retain(|&pid| {
+        if which(pid) {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            return false;
+        }
+        true
     });
 }
 
@@ -1416,6 +1476,41 @@ gpg: decryption failed: No secret key";
         assert_eq!(r.expect("the shell succeeded").expose(), "hunter2");
         assert!(took < Duration::from_secs(2), "it waited {took:?}");
         assert_eq!(pids.len(), 1, "the child's pid was recorded");
+    }
+
+    /// What the way out relies on: a helper still running when adit quits
+    /// is ended at once, not left to its deadline, nor held up by it.
+    #[cfg(unix)]
+    #[test]
+    fn ending_the_helpers_ends_one_that_is_running() {
+        let dir = std::env::temp_dir().join(format!("adit-end-helpers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let marker = dir.join("started");
+        let cmd = format!("echo $$ > {}; sleep 300", marker.display());
+        let started = std::time::Instant::now();
+        let helper = std::thread::spawn(move || run_secret_command_within(&cmd, SECRET_TIMEOUT));
+        while !std::fs::read_to_string(&marker).is_ok_and(|s| s.ends_with('\n')) {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "it never started"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let mine: i32 = std::fs::read_to_string(&marker)
+            .expect("marker")
+            .trim()
+            .parse()
+            .expect("a pid");
+        end_registered(|pid| pid.as_raw_nonzero().get() == mine);
+        let out = helper.join().expect("no panic");
+        assert!(out.is_err(), "a killed helper produced a secret");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "it ran on until something else ended it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Killing the shell at the deadline is not enough: its children keep
