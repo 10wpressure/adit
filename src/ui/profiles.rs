@@ -514,15 +514,17 @@ pub(super) fn edit_config_file() -> Result<()> {
 
 /// A connection opened.
 ///
-/// `name` may be `profile` or `profile/database`. Everything keyed by
-/// profile — the tree, the parked buffers, the expanded state — takes
-/// the profile half; only `active` and `dbs` hold the whole thing.
+/// `name` may be `profile` or `profile/database`. What belongs to the
+/// profile — the tree, the expanded state — takes the profile half; what
+/// belongs to the connection — `active`, `dbs`, the parked buffers —
+/// holds the whole thing, so a second database's tabs are put away and
+/// taken back under the same key.
 pub(super) fn connected(app: &mut App, name: &str, db: &Arc<Db>, tx: &mpsc::Sender<Msg>) {
     app.busy = false;
     app.running = None;
     let (profile, database) = crate::conn::split_conn(name);
     let (profile, database) = (profile.to_owned(), database.map(str::to_owned));
-    app.swap_buffer(&profile);
+    app.swap_buffer(name);
     app.failed.remove(&profile);
     // a retry that worked takes its mark away, on the row and in the map
     // the status line was written from

@@ -942,7 +942,7 @@ pub(crate) fn go_to_table(
         return;
     };
     if want != app.active {
-        app.swap_buffer(profile);
+        app.swap_buffer(&want);
         app.active = want;
     }
     let quoted = db.quote(&[qualifier, name]);

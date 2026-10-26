@@ -141,3 +141,31 @@ async fn structure_of_a_table_in_another_database_asks_that_database() {
     assert_eq!(a.result_from, "pg-dev/other");
     assert!(a.result_error.is_some(), "{}", a.status);
 }
+
+/// Opening a table in another database moves the editor to that
+/// database's connection, and has to put the profile's own buffer away
+/// first. It used to carry it along, so back on pg-dev its text was gone.
+#[tokio::test]
+async fn opening_a_table_in_another_database_keeps_the_profile_s_text() {
+    let mut a = bound();
+    a.active = "pg-dev".into();
+    a.dbs.insert(
+        "pg-dev/other".into(),
+        Arc::new(Db::postgres_offline("other")),
+    );
+    a.editor = EditorState::new(Lines::from("SELECT mine"));
+    let (tx, _rx) = mpsc::channel::<Msg>(8);
+
+    keys::go_to_table(&mut a, &tx, "pg-dev", "other", "public", "widgets");
+    assert_eq!(a.active, "pg-dev/other");
+    assert!(a.sql().contains("widgets"), "{}", a.sql());
+
+    let db = a.dbs["pg-dev"].clone();
+    let g = a.invalidate("pg-dev");
+    apply(
+        &mut a,
+        Msg::Work(g, Work::Connected("pg-dev".into(), db)),
+        &tx,
+    );
+    assert_eq!(a.sql(), "SELECT mine");
+}

@@ -1600,17 +1600,65 @@ async fn a_superseded_query_the_server_kept_running_is_said() {
     }
 }
 
-/// A second database's tabs are parked under its own key and taken back
-/// under its profile's, so a late result parked for it would never be
-/// seen. Until that is one key, it is said rather than promised.
+fn connect(a: &mut App, name: &str) {
+    let g = a.invalidate(name);
+    apply_t(a, Msg::Work(g, Work::Connected(name.into(), test_db())));
+}
+
+fn answer_here(a: &mut App, id: &str, text: &str) {
+    let tab = a.current_tab_id();
+    let here = a.origin(&a.active.clone());
+    apply_t(a, Msg::Work(here, query_reply(id, tab, Ok(rows_of(text)))));
+}
+
+/// A second database's buffer was parked under `pg-dev/other` and taken
+/// back under `pg-dev`, so leaving it and coming back showed the
+/// profile's text and grid, and what you had there was never seen again.
 #[tokio::test]
-async fn a_late_result_for_a_second_database_is_not_promised() {
+async fn a_second_database_keeps_its_text_and_rows_across_a_switch() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
-    let left = a.origin("pg-prod/other");
+    connect(&mut a, "pg-dev");
+    a.editor = EditorState::new(Lines::from("SELECT on_pg_dev"));
+    answer_here(&mut a, "q1", "pg-dev rows");
+
+    connect(&mut a, "pg-dev/other");
+    // the profile's rows are another database's, and leave the screen
+    assert!(a.result.rows.is_empty(), "{:?}", a.result.rows);
+    a.editor = EditorState::new(Lines::from("SELECT on_other"));
+    answer_here(&mut a, "q2", "other rows");
+
+    connect(&mut a, "ch-dev");
+    connect(&mut a, "pg-dev/other");
+    assert_eq!(a.sql(), "SELECT on_other");
+    assert_eq!(a.result.rows, vec![vec!["other rows".to_string()]]);
+
+    connect(&mut a, "pg-dev");
+    assert_eq!(a.sql(), "SELECT on_pg_dev");
+    assert_eq!(a.result.rows, vec![vec!["pg-dev rows".to_string()]]);
+}
+
+/// A result for a second database you have left waits in its tab, as
+/// any other connection's does. It used to be dropped, since it would
+/// have been parked under a key nothing took back.
+#[tokio::test]
+async fn a_late_result_for_a_second_database_waits_in_its_tab() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    connect(&mut a, "pg-dev/other");
+    let tab = a.current_tab_id();
+    let there = a.origin("pg-dev/other");
+    connect(&mut a, "pg-dev");
+
     apply_t(
         &mut a,
-        Msg::Work(left, query_reply("q1", 1, Ok(rows_of("elsewhere")))),
+        Msg::Work(there, query_reply("q1", tab, Ok(rows_of("late")))),
     );
-    assert!(a.result.rows.is_empty(), "{:?}", a.result.rows);
-    assert!(a.status.contains("not kept"), "{}", a.status);
+    assert!(
+        a.result.rows.is_empty(),
+        "drawn on pg-dev: {:?}",
+        a.result.rows
+    );
+    assert!(a.status.contains("in pg-dev/other tab 1"), "{}", a.status);
+
+    connect(&mut a, "pg-dev/other");
+    assert_eq!(a.result.rows, vec![vec!["late".to_string()]]);
 }

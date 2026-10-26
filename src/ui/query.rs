@@ -287,14 +287,6 @@ impl App {
         // rows of the server you had left were labelled as the one you
         // were on.
         if conn != self.active {
-            // A second database's tabs are parked under its own key but
-            // taken back under its profile's, so rows parked for it would
-            // never be seen again: said, rather than promised.
-            if crate::conn::split_conn(conn).1.is_some() {
-                self.status =
-                    format!("a result from {conn} arrived after you left it, and was not kept");
-                return;
-            }
             let filed = match self.tabs.get_mut(conn) {
                 Some(t) => t.put_grid_parked(tab, grid).ok(),
                 None => None,

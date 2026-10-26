@@ -337,8 +337,11 @@ first. `read_only` in config is that profile's default, not a lock.
 
 Switching starts a server-side cancel of the in-flight query, through the
 same `cancel_in_flight` used on quit, without waiting for it to finish.
-Each connection keeps its own buffers and tabs: a switch parks the ones you
-were in with the connection you left, and a connection never visited before
+Each connection keeps its own buffers and tabs, a second database
+(`profile/database`) as much as a profile: a switch parks the ones you
+were in with the connection you left, and takes them back under the same
+key. A result that finishes after you left waits in the tab that ran it.
+A connection never visited before
 starts with the text that was on screen, since running the same query
 against another server is something people do on purpose.
 
