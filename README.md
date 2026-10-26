@@ -265,7 +265,11 @@ comments and Postgres `$$` bodies, by each engine's own rules — and, as
 stored program with `BEGIN`, `IF`, `CASE` or a loop in it cannot be split
 from its text (mysql itself needs `DELIMITER`), so followed by anything it
 is refused whole, before anything runs — even a `RETURN CASE …` or
-`RETURN IF(…)` that would have split cleanly, rather than guess. Without
+`RETURN IF(…)` that would have split cleanly, rather than guess. On MySQL
+a `/*! … */` comment is code, as the server runs it — mysqldump writes
+`/*!40101 SET NAMES utf8 */` and its triggers that way — and a `;` inside
+one splits, as the `mysql` client splits it; MariaDB's `/*M! … */` stays a
+comment. Without
 `--batch`, more than one statement is refused rather than half-run.
 
 The catalog has three commands of its own, so nobody has to read the

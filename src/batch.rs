@@ -22,7 +22,11 @@
 //! - `-- …` comments everywhere, though on MySQL only before whitespace:
 //!   there `2--1` is two minus minus one
 //! - `# …` comments on MySQL, and on `ClickHouse` before a space or `!`
-//! - `/* … */` comments everywhere, nesting on Postgres and `ClickHouse`
+//! - `/* … */` comments everywhere, nesting on Postgres and `ClickHouse`;
+//!   on MySQL a `/*! … */` or `/*!NNNNN … */` one is code, which the server
+//!   runs, and is lexed as code, so a `;` inside it splits as the `mysql`
+//!   client splits it. MariaDB's `/*M! … */` stays a comment, as MySQL
+//!   reads it: on a MariaDB server, a statement in one is not sent
 //! - `$tag$ … $tag$` bodies on Postgres
 //!
 //!
@@ -95,6 +99,8 @@ fn pieces(sql: &str, backend: Backend) -> Vec<Piece> {
     // whether this segment has anything but whitespace and comments, so a
     // trailing `;` or a comment on its own is not sent as a statement
     let mut code = false;
+    // inside a MySQL `/*! … */`, whose `*/` closes it and is not an operator
+    let mut versioned = false;
     let piece = |from: usize, to: usize, keys: &mut Keywords| Piece {
         sql: c[from..to].iter().collect::<String>().trim().to_string(),
         stored_program: keys.take_stored_program(),
@@ -111,6 +117,19 @@ fn pieces(sql: &str, backend: Backend) -> Vec<Piece> {
             '#' if mysql => i = line_end(&c, i),
             '#' if backend == Backend::ClickHouse && matches!(c.get(i + 1), Some(' ' | '!')) => {
                 i = line_end(&c, i);
+            }
+            '/' if mysql && c.get(i + 1) == Some(&'*') && c.get(i + 2) == Some(&'!') => {
+                // the version, if any, is digits straight after the `!`
+                i += 3;
+                while c.get(i).is_some_and(char::is_ascii_digit) {
+                    i += 1;
+                }
+                versioned = true;
+                code = true;
+            }
+            '*' if versioned && c.get(i + 1) == Some(&'/') => {
+                i += 2;
+                versioned = false;
             }
             '/' if c.get(i + 1) == Some(&'*') => i = comment_end(&c, i, nesting),
             '[' if brackets => {
@@ -632,6 +651,66 @@ mod tests {
             pg("SELECT $$a;b$$; SELECT 2"),
             ["SELECT $$a;b$$", "SELECT 2"]
         );
+    }
+
+    fn my(s: &str) -> Vec<String> {
+        split(s, Backend::MySql)
+    }
+
+    /// MySQL runs what is in a `/*! … */` or `/*!NNNNN … */` comment, and
+    /// mysqldump writes them on every other line. A piece that was only one
+    /// used to count as a comment and was dropped, with `failed: 0`.
+    #[test]
+    fn a_mysql_versioned_comment_is_code() {
+        assert_eq!(
+            my("/*!40101 SELECT 1 */; SELECT 2"),
+            ["/*!40101 SELECT 1 */", "SELECT 2"]
+        );
+        assert_eq!(my("/*! SELECT 1 */"), ["/*! SELECT 1 */"]);
+        // an ordinary one is still nothing to send
+        assert_eq!(my("/* a note */; SELECT 2"), ["SELECT 2"]);
+        // and elsewhere `/*!` is just a comment
+        assert_eq!(pg("/*! not code */; SELECT 2"), ["SELECT 2"]);
+    }
+
+    /// What is inside one is lexed as code, so a `;` there splits, as the
+    /// `mysql` client splits it, and a `*/` inside a string does not end it.
+    #[test]
+    fn inside_a_versioned_comment_is_lexed_as_code() {
+        assert_eq!(
+            my("/*!40101 SELECT 'a'; SELECT 'b' */; SELECT 'c'"),
+            ["/*!40101 SELECT 'a'", "SELECT 'b' */", "SELECT 'c'"]
+        );
+        assert_eq!(
+            my("/*!40101 SELECT '*/;' */; SELECT 2"),
+            ["/*!40101 SELECT '*/;' */", "SELECT 2"]
+        );
+        // what follows the comment on the same piece is code as before
+        assert_eq!(
+            my("SELECT 1 /*!, 2 */; SELECT 3"),
+            ["SELECT 1 /*!, 2 */", "SELECT 3"]
+        );
+    }
+
+    /// MariaDB's `/*M! … */` is a comment to MySQL, and `mariadb-dump`
+    /// opens with one that MySQL must not be sent as a statement.
+    #[test]
+    fn a_mariadb_comment_stays_a_comment() {
+        assert_eq!(
+            my("/*M!999999\\- enable the sandbox mode */\nSELECT 1"),
+            ["/*M!999999\\- enable the sandbox mode */\nSELECT 1"]
+        );
+        assert_eq!(my("/*M!100100 SELECT 1 */; SELECT 2"), ["SELECT 2"]);
+    }
+
+    /// mysqldump writes a trigger in versioned comments. Hidden in them, it
+    /// was dropped whole; seen, it is a stored program like any other, and
+    /// refused when more follows rather than split inside its body.
+    #[test]
+    fn a_dumped_trigger_is_a_stored_program() {
+        let dumped = "/*!50003 CREATE*/ /*!50017 DEFINER=`adit`@`%`*/ /*!50003 TRIGGER t \
+                      BEFORE INSERT ON x FOR EACH ROW BEGIN SET NEW.a = 1; END */; SELECT 2";
+        assert!(unsplittable(dumped, Backend::MySql).is_some());
     }
 
     fn lite(s: &str) -> Vec<String> {
