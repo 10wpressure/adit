@@ -426,6 +426,24 @@ fn ctrl_c_asks_before_losing_typed_sql() {
     }
 }
 
+/// Closing the terminal or the pane sends SIGHUP, and its default ended
+/// adit where it stood, leaving a secret helper waiting on a prompt
+/// running in its own group. Taken as a quit instead, so the way out runs.
+/// Sent to this process only once the handler is in place, which then
+/// keeps it: nothing else in the test binary minds.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hangup_or_a_terminate_ends_the_loop_as_a_quit_does() {
+    use rustix::process::{Signal, getpid, kill_process};
+    for signal in [Signal::HUP, Signal::TERM] {
+        let mut hangup = Hangup::new();
+        kill_process(getpid(), signal).expect("signal");
+        tokio::time::timeout(std::time::Duration::from_secs(5), hangup.next())
+            .await
+            .unwrap_or_else(|_| panic!("{signal:?} did not end the loop"));
+    }
+}
+
 /// `^C` twice gets out of anything: the second answers the first.
 #[test]
 fn ctrl_c_twice_quits() {

@@ -892,6 +892,79 @@ fn text_of(ed: &EditorState) -> String {
     ed.lines.flatten(&Some('\n')).into_iter().collect()
 }
 
+/// The terminal goes back to the shell for as long as `$EDITOR` has the
+/// config, comes back afterwards, and the config is reloaded.
+fn edit_config_in_place(
+    app: &mut App,
+    restore: &restore::Restore,
+    // held to the end, as it was before this was a function: the old
+    // terminal goes once the new one has been taken
+    _spent: ratatui::DefaultTerminal,
+    reg: &Arc<Mutex<Registry>>,
+    tx: &mpsc::Sender<Msg>,
+) -> Result<ratatui::DefaultTerminal> {
+    restore.now();
+    let outcome = edit_config_file();
+    let mut terminal = restore::take();
+    // the guard was spent by the `now` above, and `take` has just taken
+    // the terminal again
+    restore.rearm();
+    terminal.clear()?;
+    match outcome {
+        Ok(()) => {
+            app.status = "reloading the config…".into();
+            reload_profiles(
+                reg,
+                tx,
+                app.origin(&app.active),
+                crate::config::Config::path(),
+            );
+        }
+        Err(e) => app.status = whole(&e),
+    }
+    Ok(terminal)
+}
+
+/// A hangup or a terminate, taken as a quit.
+///
+/// Closing the terminal, the pane or the window sends SIGHUP, and its
+/// default ends adit where it stands: no restore, no connections closed,
+/// and since a secret helper runs in a process group of its own, a helper
+/// still waiting on a prompt left running with nobody to end it. Taken
+/// here, they leave the loop the way `^C` does and every way out below
+/// runs. A signal that cannot be watched leaves its default as it was.
+struct Hangup {
+    #[cfg(unix)]
+    signals: Vec<tokio::signal::unix::Signal>,
+}
+
+impl Hangup {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let signals = [SignalKind::hangup(), SignalKind::terminate()]
+                .into_iter()
+                .filter_map(|k| signal(k).ok())
+                .collect();
+            Self { signals }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+
+    /// Resolves when one arrives; never, when none can.
+    async fn next(&mut self) {
+        #[cfg(unix)]
+        if !self.signals.is_empty() {
+            let waits = self.signals.iter_mut().map(|s| Box::pin(s.recv()));
+            futures::future::select_all(waits).await;
+            return;
+        }
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Ends any secret helper still running when the TUI does, however it
 /// does: a profile still opening as you quit, or an error on the way out.
 /// The runtime waits for blocking work before it lets the process go, so
@@ -961,31 +1034,12 @@ pub async fn run(
     }
 
     let mut term_events = EventStream::new();
+    let mut hangup = Hangup::new();
     let mut sweep = tokio::time::interval(SWEEP_EVERY);
     let mut first_frame = None;
     loop {
         if std::mem::take(&mut app.edit_config) {
-            // the terminal goes back to the shell for as long as the
-            // editor has it, and comes back afterwards
-            restore.now();
-            let outcome = edit_config_file();
-            terminal = restore::take();
-            // the guard was spent by the `now` above, and `take` has just
-            // taken the terminal again
-            restore.rearm();
-            terminal.clear()?;
-            match outcome {
-                Ok(()) => {
-                    app.status = "reloading the config…".into();
-                    reload_profiles(
-                        &reg,
-                        &tx,
-                        app.origin(&app.active),
-                        crate::config::Config::path(),
-                    );
-                }
-                Err(e) => app.status = whole(&e),
-            }
+            terminal = edit_config_in_place(&mut app, &restore, terminal, &reg, &tx)?;
         }
         terminal.draw(|f| draw::draw(f, &mut app))?;
         // the frame the user actually waits for; the catalog fills in later
@@ -1023,12 +1077,14 @@ pub async fn run(
                 None => break,           // terminal closed
             },
             _ = sweep.tick() => sweep_idle(&reg, &tx),
+            () = hangup.next() => break,
         }
     }
 
     // explicit, so the messages below are not written to a screen that is
     // about to be torn down; the guard covers the paths that never get here
     restore.now();
+    crate::config::end_secret_helpers(); // before anything below can wait
     if let Some(at) = first_frame {
         crate::timing("first frame", at);
     }

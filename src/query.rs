@@ -49,7 +49,7 @@ resolving the password once: JSON only, one entry per statement, and a
 failure does not stop the rest. Without it, more than one is refused.
 
 Exit codes: 0 ok · 1 the query failed · 2 could not connect, or the config
-would not load · 3 usage
+would not load · 3 usage · 128 + the signal when interrupted (130 for ^C)
 
 A failure prints its code and message on stderr, and with -f json also
 {\"error\": {\"code\", \"message\", \"detail\", \"hint\"}} on stdout: the

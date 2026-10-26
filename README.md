@@ -227,7 +227,9 @@ will reason over it confidently.
 stdout is data and nothing else. Exit codes are `0` ok, `1` the query
 failed, `2` could not connect or the config would not load, `3` usage —
 so a caller can tell a bad query from a bad tunnel without parsing a
-message. A failure says what the server said, code first — `[42501]
+message. Interrupted, adit ends any secret command it started and exits
+`128` plus the signal, as a shell would report it: `130` for `^C`, `143`
+for SIGTERM, `129` for a hangup. A failure says what the server said, code first — `[42501]
 permission denied for table t`, with Postgres's `detail:` and `hint:`
 lines when it sends them — and with `-f json` it is also data: one
 `{"error": {"code", "message", "detail", "hint"}}` object on stdout, so a

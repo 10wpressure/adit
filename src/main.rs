@@ -185,46 +185,51 @@ async fn main() -> Result<()> {
     adit::ui::run(reg, &active, settings, db, opening_failed, started).await
 }
 
-/// A subcommand, unless a signal comes first: then the secret helpers it
-/// started go too, and the exit code says which signal, as the shell's
-/// would. Without this a `^C` during a helper's prompt ended adit and left
-/// the helper running, in a process group the terminal never signalled.
+/// `work`, unless a signal comes first: then the secret helpers it started
+/// go too, and `Err` is the exit code that says which signal, as the
+/// shell's would. Without this a `^C` during a helper's prompt ended adit
+/// and left the helper running, in a process group the terminal never
+/// signalled.
 ///
-/// Only around a subcommand, never the TUI: once tokio takes a signal it
-/// keeps it for the life of the process, and the TUI's hangup and
-/// terminate are left as they always were.
+/// Around a subcommand, and the TUI's first connection, which is opened
+/// before the terminal is raw. Never the TUI itself, which takes hangup and
+/// terminate as a quit (`ui::Hangup`) and has `^C` as a key; once tokio
+/// takes a signal it keeps it for the life of the process, so these stay
+/// taken there, with nobody listening, which changes nothing a raw
+/// terminal would have sent.
 #[cfg(unix)]
-async fn or_signalled(work: impl Future<Output = i32>) -> i32 {
+async fn or_signalled<T>(work: impl Future<Output = T>) -> Result<T, i32> {
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
         signal(SignalKind::interrupt()),
         signal(SignalKind::terminate()),
         signal(SignalKind::hangup()),
     ) else {
-        return work.await;
+        return Ok(work.await);
     };
     let signalled = tokio::select! {
-        code = work => return code,
+        out = work => return Ok(out),
         _ = int.recv() => 2,
         _ = term.recv() => 15,
         _ = hup.recv() => 1,
     };
     adit::config::end_secret_helpers();
-    128 + signalled
+    Err(128 + signalled)
 }
 
 #[cfg(not(unix))]
-async fn or_signalled(work: impl Future<Output = i32>) -> i32 {
-    work.await
+async fn or_signalled<T>(work: impl Future<Output = T>) -> Result<T, i32> {
+    Ok(work.await)
 }
 
-/// Value of `--name value`, if present.
 /// `adit query` and the catalog commands, which run without a terminal and
 /// exit with their own code. `None` when the arguments are for the TUI.
 async fn subcommand(args: &[String]) -> Option<i32> {
     if let Some(parsed) = catalog_cli::parse(args) {
         return Some(match parsed {
-            Ok(a) => or_signalled(catalog_cli::run(a)).await,
+            Ok(a) => or_signalled(catalog_cli::run(a))
+                .await
+                .unwrap_or_else(|code| code),
             Err(why) => {
                 eprintln!("{why}");
                 query::USAGE
@@ -233,7 +238,9 @@ async fn subcommand(args: &[String]) -> Option<i32> {
     }
     let parsed = query::parse(args)?;
     Some(match parsed {
-        Ok(a) => or_signalled(query::run(a)).await,
+        Ok(a) => or_signalled(query::run(a))
+            .await
+            .unwrap_or_else(|code| code),
         Err(why) => {
             eprintln!("{why}");
             query::USAGE
@@ -249,6 +256,7 @@ fn flags(args: &[String], names: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// Value of `--name value`, if present.
 fn flag(args: &[String], name: &str) -> Option<String> {
     let i = args.iter().position(|a| a == name)?;
     args.get(i + 1).cloned()
@@ -396,8 +404,12 @@ async fn open(profile: Option<&str>, read_only: bool, groups: &[String]) -> Resu
     };
     let mut reg = registry(cfg);
     // the registry resolves the password and verifies a read-only guard, so a
-    // profile that asked for read-only and did not get it fails here
-    let db = reg.acquire(&name).await;
+    // profile that asked for read-only and did not get it fails here. The
+    // terminal is not raw yet, so `^C` here is a signal, which a helper
+    // waiting on a prompt would otherwise outlive
+    let db = or_signalled(reg.acquire(&name))
+        .await
+        .unwrap_or_else(|code| std::process::exit(code));
     Ok((reg, name, db, settings))
 }
 

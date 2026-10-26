@@ -1,4 +1,5 @@
-//! An interrupted `adit query` takes its secret helper with it.
+//! An interrupted adit takes its secret helper with it: `adit query`, and
+//! the TUI while it opens its first connection, before the terminal is raw.
 //!
 //! The helper runs in a process group of its own, so the deadline can end
 //! everything it started; the terminal's `^C` reaches adit's group and not
@@ -45,11 +46,16 @@ fn config_in(dir: &Path, marker: &Path) {
 }
 
 #[test]
-fn an_interrupted_query_ends_its_secret_helper() {
-    for signal in [Signal::INT, Signal::TERM, Signal::HUP] {
+fn an_interrupted_adit_ends_its_secret_helper() {
+    let runs: [&[&str]; 2] = [&["query", "-p", "hang", "SELECT 1"], &["-p", "hang"]];
+    for (args, signal) in runs
+        .into_iter()
+        .flat_map(|a| [Signal::INT, Signal::TERM, Signal::HUP].map(|s| (a, s)))
+    {
         let dir = std::env::temp_dir().join(format!(
-            "adit-interrupt-{}-{}",
+            "adit-interrupt-{}-{}-{}",
             std::process::id(),
+            args.len(),
             signal.as_raw()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -57,7 +63,7 @@ fn an_interrupted_query_ends_its_secret_helper() {
         config_in(&dir, &marker);
 
         let mut adit = Command::new(env!("CARGO_BIN_EXE_adit"))
-            .args(["query", "-p", "hang", "SELECT 1"])
+            .args(args)
             .env("XDG_CONFIG_HOME", &dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -79,7 +85,11 @@ fn an_interrupted_query_ends_its_secret_helper() {
         kill_process(adit_pid, signal).expect("signal adit");
         let status = adit.wait().expect("adit exits");
         // and says which signal, as a shell would
-        assert_eq!(status.code(), Some(128 + signal.as_raw()), "{signal:?}");
+        assert_eq!(
+            status.code(),
+            Some(128 + signal.as_raw()),
+            "{args:?} {signal:?}"
+        );
 
         // gone, or what is left is the zombie of a shell nobody reaped yet:
         // either way nothing in the group is still running
@@ -95,7 +105,7 @@ fn an_interrupted_query_ends_its_secret_helper() {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             !alive,
-            "{signal:?}: adit exited ({status}) and left its helper's group {pgid} running"
+            "{args:?} {signal:?}: adit exited ({status}) and left its helper's group {pgid} running"
         );
     }
 }
