@@ -202,20 +202,26 @@ async fn main() -> Result<()> {
 #[cfg(unix)]
 fn watch_signals() {
     use tokio::signal::unix::{SignalKind, signal};
-    let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
-        signal(SignalKind::interrupt()),
-        signal(SignalKind::terminate()),
-        signal(SignalKind::hangup()),
-    ) else {
+    // each one that can be watched, not all or none: one taken and then
+    // dropped because another failed would be swallowed for the whole run
+    let mut signals: Vec<_> = [
+        (SignalKind::interrupt(), 2),
+        (SignalKind::terminate(), 15),
+        (SignalKind::hangup(), 1),
+    ]
+    .into_iter()
+    .filter_map(|(kind, n)| signal(kind).ok().map(|s| (s, n)))
+    .collect();
+    if signals.is_empty() {
         return;
-    };
+    }
     tokio::spawn(async move {
         loop {
-            let signalled = tokio::select! {
-                _ = int.recv() => 2,
-                _ = term.recv() => 15,
-                _ = hup.recv() => 1,
-            };
+            let waits = signals
+                .iter_mut()
+                .map(|(s, n)| Box::pin(async move { s.recv().await.map(|()| *n) }));
+            let (got, ..) = futures::future::select_all(waits).await;
+            let Some(signalled) = got else { return };
             if adit::ui::takes_signals() {
                 continue;
             }
