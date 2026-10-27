@@ -17,6 +17,11 @@ pub struct ClickHouseDb {
 /// matters when nothing client-side is left running, such as after a crash.
 const MAX_EXECUTION_TIME: &str = "60";
 
+/// How long esc waits for the server to confirm a kill. A kill normally
+/// lands in a few milliseconds; past this, the cancel says it could not
+/// confirm one rather than holding the screen until the query's deadline.
+const KILL_GRACE: Duration = Duration::from_secs(2);
+
 /// An explicit config field beats what the connection string carried; an
 /// empty one means "whatever the DSN said".
 fn pick<'a>(configured: &'a str, from_dsn: Option<&'a str>) -> &'a str {
@@ -147,9 +152,9 @@ impl ClickHouseDb {
                     // kill from inside their own cancel arm; ClickHouse
                     // did not, so pressing esc stopped the rows arriving
                     // and left the query running — measured 1 before,
-                    // 1 after.
+                    // 1 after. The kill itself waits until the response
+                    // is closed; see below.
                     out.cancelled = true;
-                    out.cancel_error = self.confirm_kill(query_id).await;
                     break;
                 }
                 c = cursor.next() => c.context("reading result stream")?,
@@ -208,6 +213,17 @@ impl ClickHouseDb {
             }
         }
 
+        if out.cancelled {
+            // Closed before the kill, not after. Left open and unread, it
+            // fills the socket, the server blocks writing to it, and a
+            // query blocked in a write never sees `KILL … SYNC`, which
+            // waits for it: esc then hung to the deadline. Measured: the
+            // first chunk read, the kill started, and nothing for 30s.
+            drop(cursor);
+            out.cancel_error = self.confirm_kill(query_id).await;
+            return Ok(out);
+        }
+
         // A query that fails after it has started sending writes the
         // exception into the stream as one more row. Without this, five
         // thousand good rows and a failure read as a successful result
@@ -236,10 +252,16 @@ impl ClickHouseDb {
             return Some("no query id, so the server cannot be told which".into());
         }
         // boxed because `kill` issues its own query through this same
-        // path, which is a recursive async fn without it
-        match Box::pin(self.kill(query_id)).await {
-            Ok(()) => None,
-            Err(e) => Some(format!("{e:#}")),
+        // path, which is a recursive async fn without it. Bounded by
+        // itself rather than by the query's deadline: a kill the server
+        // will not confirm is reported, not waited out with esc pressed.
+        match tokio::time::timeout(KILL_GRACE, Box::pin(self.kill(query_id))).await {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(format!("{e:#}")),
+            Err(_) => Some(format!(
+                "the server did not confirm the kill within {}s; the query may still be running",
+                KILL_GRACE.as_secs()
+            )),
         }
     }
 

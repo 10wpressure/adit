@@ -176,6 +176,17 @@ runs again, its own cancel cannot get a connection, and a Postgres statement
 was measured still running after adit exited. The check's exit phases cover
 all three engines.
 
+ClickHouse kills by query id with `KILL QUERY … SYNC`, which waits for the
+query to stop. A query that has filled the socket of a response nobody reads
+is blocked in a write and never stops, so the kill waited until the query's
+own 30s deadline, and esc held the screen. Measured: the first chunk read,
+the kill started, then nothing. The response is now closed before the kill,
+which fails the server's write and ends the query, and the kill is also
+bounded by itself (2s). Past that, the cancel reports that the kill was not
+confirmed, rather than reporting a clean cancel. `race-finish` aims 40 cancels
+a millisecond apart, so that some land mid-stream, and fails any cancel the
+server did not confirm.
+
 ## Keys
 
 One grouping mechanism: **space is the leader**, normal-mode only as in vim.

@@ -128,6 +128,13 @@ pub async fn cancel_check(db: &Db) -> Result<()> {
 /// delivered, and a completed one must not claim to have been
 /// cancelled. Run repeatedly, because a race that only sometimes
 /// happens is still a race.
+/// How many cancels `race_phase` aims at a running query, each a
+/// millisecond later than the one before, from 2ms: wide enough that some
+/// land while rows still stream, which is where a cancel once hung to the
+/// deadline (`ClickHouseDb::run`). Twelve, spread more thinly, landed one
+/// in a run at best, and caught that hang a third of the time.
+const RACES: u64 = 40;
+
 async fn race_phase(admin: &Db) -> Result<bool> {
     use tokio_util::sync::CancellationToken;
 
@@ -158,22 +165,31 @@ async fn race_phase(admin: &Db) -> Result<bool> {
     // and a cancel aimed at the moment a short query finishes
     let mut coherent = true;
     let mut cancelled = 0;
-    for i in 0..12 {
+    for i in 0..RACES {
         let id = format!("adit-race-{}-{i}", std::process::id());
         let cancel = CancellationToken::new();
         let fire = cancel.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(18 + i * 3)).await;
+            tokio::time::sleep(Duration::from_millis(2 + i)).await;
             fire.cancel();
         });
-        let r = admin
+        let r = match admin
             .query_cancellable(
                 "SELECT number FROM numbers(200000)",
                 &id,
                 &cancel,
-                Duration::from_secs(30),
+                Duration::from_secs(10),
             )
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            // a hang is this phase failing, not the end of the check: the
+            // phases after it still have something to say
+            Err(e) => {
+                println!("  race-finish:   FAIL (query {i}: {e:#})");
+                return Ok(false);
+            }
+        };
         if r.cancelled {
             cancelled += 1;
         }
@@ -181,9 +197,15 @@ async fn race_phase(admin: &Db) -> Result<bool> {
         if r.cancelled && r.cancel_error.is_none() && !r.truncated && r.rows.len() > ROW_CAP {
             coherent = false;
         }
+        // and a cancel the server never confirmed is the hang above, cut
+        // short by the kill's own bound rather than fixed
+        if let Some(why) = r.cancel_error.filter(|_| r.cancelled) {
+            println!("  race-finish:   FAIL (query {i}: {why})");
+            return Ok(false);
+        }
     }
     println!(
-        "  race-finish:   {} ({cancelled} of 12 landed mid-query, all results coherent)",
+        "  race-finish:   {} ({cancelled} of {RACES} landed mid-query, all results coherent)",
         if coherent { "PASS" } else { "FAIL" }
     );
 
