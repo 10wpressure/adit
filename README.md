@@ -238,7 +238,8 @@ failures write the same object with codes of adit's own: `adit:usage`
 (exit `3`: an unknown group, `-p` outside `-g`, two statements without
 `--batch`), `adit:config` (exit `2`: a config that would not load, or
 that adit refuses), `adit:not-found` (exit `1`: `describe` of a table that
-is not there). Only a command line adit cannot parse is stderr alone —
+is not there), `adit:not-run` (exit `1`: a `--batch` statement after one
+that timed out or lost the connection). Only a command line adit cannot parse is stderr alone —
 until it is read there is no `-f` to honour. One more code is
 adit's own: `adit:gpg-blocked`, exit `2`, when the password command's GPG
 could not reach `~/.gnupg` or its agent — which is what an agent's
@@ -261,8 +262,8 @@ in the shape a single result has (or its `error` object), each with its
 `1` if any failed. The statements share one connection, so a transaction
 written into the batch holds, and one left open at the end is rolled back.
 A statement that times out or loses the connection takes the connection
-with it: those after it are not run, each with the code `adit:not-run`. Statements end at a `;` outside strings, quoted names,
-comments and Postgres `$$` bodies, by each engine's own rules — and, as
+with it: those after it are not run, each with the code `adit:not-run`.
+Statements end at a `;` outside strings, quoted names, comments and Postgres `$$` bodies, by each engine's own rules — and, as
 `sqlite3` and psql count them, not inside a SQLite `CREATE TRIGGER … BEGIN
 … END`, a Postgres `BEGIN ATOMIC` body, or Postgres parentheses — nor,
 on MySQL, inside a stored program's body, which no client counts (mysql
@@ -272,7 +273,8 @@ THEN` as the very first thing in a body, the program is refused before
 anything runs, and wrapping the body in `BEGIN … END` settles it. On MySQL
 a `/*! … */` comment is code, as the server runs it — mysqldump writes
 `/*!40101 SET NAMES utf8 */` and its triggers that way — and a `;` inside
-one splits, as the `mysql` client splits it; MariaDB's `/*M! … */` stays a
+one splits, as the `mysql` client splits it, unless it is in a stored
+program's body, as in a dumped trigger; MariaDB's `/*M! … */` stays a
 comment. Without
 `--batch`, more than one statement is refused rather than half-run.
 

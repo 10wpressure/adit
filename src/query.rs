@@ -46,7 +46,8 @@ Read-only unless --allow-writes is given, whatever the profile says.
 -g limits the run to profiles in that group; -p outside it is refused.
 --batch runs several statements (from --file, usually) on one connection,
 resolving the password once: JSON only, one entry per statement, and a
-failure does not stop the rest. Without it, more than one is refused.
+failure does not stop the rest. A transaction in it holds. Without it,
+more than one is refused.
 
 Exit codes: 0 ok · 1 the query failed · 2 could not connect, or the config
 would not load · 3 usage · 128 + the signal when interrupted (130 for ^C)
@@ -55,6 +56,8 @@ A failure prints its code and message on stderr, and with -f json also
 {\"error\": {\"code\", \"message\", \"detail\", \"hint\"}} on stdout: the
 server's SQLSTATE or number, or one of adit's own — adit:usage (exit 3),
 adit:config (exit 2), adit:not-found (exit 1, describe of a missing table),
+adit:not-run (exit 1, a --batch statement after one that timed out or lost
+its connection, which was then closed),
 adit:gpg-blocked (exit 2: GPG could not reach ~/.gnupg or its agent, as in
 a sandbox; the key is fine, rerun outside it). Only a command line adit
 cannot parse is stderr alone: until it is read there is no -f to honour.";

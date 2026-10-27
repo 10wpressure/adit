@@ -649,7 +649,8 @@ connection is read-only for the same reasons in both.
   `{"error": {"code", "message", "detail", "hint"}}` object on stdout (under
   `--batch`, each failed statement's entry is that object):
   the server's SQLSTATE or number, or one of adit's own codes —
-  `adit:usage`, `adit:config`, `adit:not-found`, `adit:gpg-blocked`. Only a
+  `adit:usage`, `adit:config`, `adit:not-found`, `adit:gpg-blocked`,
+  `adit:not-run`. Only a
   command line that cannot be parsed is stderr alone, since until it is
   read there is no `-f` to honour.
 - **Exit codes** are `0` ok, `1` the query failed, `2` could not connect or
