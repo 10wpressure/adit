@@ -46,11 +46,25 @@
 //!   `END` closes (`CASE` too, once inside one), and a `;` ends the
 //!   statement only outside all of them. A plain `BEGIN; …; END;`
 //!   transaction is three statements still.
-//! - MySQL's stored programs are not split at all: the `mysql` client
-//!   needs `DELIMITER` for one, because nothing in the text says which
-//!   `END` is the last. Rather than guess, a `CREATE PROCEDURE`,
-//!   `FUNCTION`, `TRIGGER` or `EVENT` with a compound statement in it and
-//!   more after it is refused whole; see `unsplittable`.
+//! - MySQL, which no client counts: the `mysql` client needs `DELIMITER`
+//!   for a stored program. In a `CREATE PROCEDURE`, `FUNCTION`, `TRIGGER`
+//!   or `EVENT`, or an `ALTER EVENT`, each compound statement — `BEGIN`,
+//!   `CASE`, `IF`, `LOOP`, `WHILE`, `REPEAT` — opens what its own `END`
+//!   closes, and a `;` ends the statement only outside all of them. The
+//!   text does not always say which a word is, so:
+//!   - an `END` followed by `IF`, `CASE` & co. closes that; a bare one
+//!     closes a block when it starts a statement, a `CASE` expression when
+//!     one is open, and is otherwise a name (`SELECT 1 AS end` runs in a
+//!     body); `BEGIN` after `AS`, a comma and the like is a name too
+//!   - `IF(` is the function unless it starts a statement, `IF EXISTS`
+//!     after `TABLE` & co. is no `IF`, and `REPEAT(` is the function
+//!   - a `THEN` or `ELSE` belongs to an open `IF` or `CASE`, `ELSEIF` to
+//!     an `IF`, `UNTIL` to a `REPEAT`
+//!
+//!   A count that goes wrong — something closed that was not open, a
+//!   `THEN` that belongs to nothing — may have split inside the body, so
+//!   a program miscounted and followed by more is refused whole; see
+//!   `unsplittable`. Measured against the server by `--query-check`.
 
 use adit::config::Backend;
 
@@ -61,21 +75,24 @@ pub fn split(sql: &str, backend: Backend) -> Vec<String> {
 }
 
 /// Why `sql` cannot be split safely, before any of it runs: a MySQL stored
-/// program with a compound statement in it, followed by more. That more
-/// may be its own body, cut off at an inner `;`.
+/// program whose body adit miscounted, followed by more. That more may be
+/// its own body, cut off at an inner `;`, and sent alone it runs now.
 ///
-/// Fail-closed on purpose. A `CREATE FUNCTION … RETURN CASE … END`
-/// followed by another statement is refused too, though it would have
-/// split cleanly; the price of telling them apart is guessing `END`s.
+/// Fail-closed on purpose: the count goes wrong where the text cannot say
+/// what a word is, as in `IF (a) THEN` at the very start of a body, which
+/// reads as the function `IF(…)` — and refused, nothing runs. A count that
+/// goes wrong the other way, a level opened that never closes, splits
+/// nowhere: the rest of the text is one statement, which the server
+/// refuses whole.
 pub fn unsplittable(sql: &str, backend: Backend) -> Option<String> {
     let pieces = pieces(sql, backend);
     let (_, before_last) = pieces.split_last()?;
-    before_last.iter().find(|p| p.stored_program).map(|p| {
+    before_last.iter().find(|p| p.miscounted).map(|p| {
         let head: String = p.sql.chars().take(60).collect();
         format!(
-            "`{head}…` is a MySQL stored program with a compound statement in it, and adit \
-             cannot tell where its body ends (mysql itself needs DELIMITER for one), so none \
-             of this was run"
+            "`{head}…` is a MySQL stored program whose body adit cannot match up (an END or \
+             THEN where none belongs, as adit reads it), so it cannot tell where the body \
+             ends, and none of this was run. Wrapped in BEGIN … END, its end can be found"
         )
     })
 }
@@ -83,7 +100,7 @@ pub fn unsplittable(sql: &str, backend: Backend) -> Option<String> {
 struct Piece {
     sql: String,
     /// see `unsplittable`
-    stored_program: bool,
+    miscounted: bool,
 }
 
 fn pieces(sql: &str, backend: Backend) -> Vec<Piece> {
@@ -103,7 +120,7 @@ fn pieces(sql: &str, backend: Backend) -> Vec<Piece> {
     let mut versioned = false;
     let piece = |from: usize, to: usize, keys: &mut Keywords| Piece {
         sql: c[from..to].iter().collect::<String>().trim().to_string(),
-        stored_program: keys.take_stored_program(),
+        miscounted: keys.take_miscounted(),
     };
     while i < c.len() {
         match c[i] {
@@ -246,7 +263,7 @@ impl Keywords {
             Keywords::Sqlite(s) => *s = s.step(Tok::Other),
             Keywords::Postgres(p) if ch == '(' => p.parens += 1,
             Keywords::Postgres(p) if ch == ')' => p.parens = p.parens.saturating_sub(1),
-            Keywords::MySql(m) => m.other(),
+            Keywords::MySql(m) => m.other(ch),
             Keywords::Postgres(_) | Keywords::None => {}
         }
     }
@@ -266,15 +283,18 @@ impl Keywords {
                 }
                 ends
             }
-            Keywords::MySql(_) | Keywords::None => true,
+            // the piece that ends here takes the state, and with it any
+            // miscount, through `take_miscounted`
+            Keywords::MySql(m) => m.semicolon(),
+            Keywords::None => true,
         }
     }
 
-    /// Whether the statement just ended was a MySQL stored program with a
-    /// compound statement in it, starting the next one afresh.
-    fn take_stored_program(&mut self) -> bool {
+    /// Whether the statement just ended was a MySQL stored program whose
+    /// body adit miscounted, starting the next one afresh.
+    fn take_miscounted(&mut self) -> bool {
         match self {
-            Keywords::MySql(m) => matches!(std::mem::take(m), My::Program { compound: true, .. }),
+            Keywords::MySql(m) => matches!(std::mem::take(m), My::Program(b) if b.miscounted),
             _ => false,
         }
     }
@@ -364,10 +384,9 @@ impl Pg {
     }
 }
 
-/// Enough of a MySQL statement to know it is a stored program with a
-/// compound statement in it. Counting where that ends is the guess this
-/// declines to make.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// A MySQL statement, far enough to know whether it is a stored program,
+/// and inside one, how deep a `;` is. See the module doc.
+#[derive(Debug, Default)]
 enum My {
     /// no word yet
     #[default]
@@ -375,27 +394,237 @@ enum My {
     /// after `CREATE`, before the word saying what it creates; `DEFINER`
     /// and its user come in here
     Create,
+    /// after `ALTER`, likewise: only `ALTER EVENT` carries a body
+    Alter,
     /// anything else
     Other,
-    Program {
-        /// the word just before was `PROCEDURE` & co., so an `IF` here is
-        /// `IF NOT EXISTS`
-        just_kind: bool,
-        compound: bool,
-    },
+    Program(Body),
+}
+
+/// What a compound statement in a stored program was opened with, which
+/// is what may close it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opened {
+    Begin,
+    /// `CASE` starting a statement, closed by `END CASE`
+    CaseStatement,
+    /// `CASE` inside an expression, closed by a bare `END`
+    CaseExpression,
+    If,
+    Loop,
+    While,
+    Repeat,
+}
+
+/// The word after `END` that says what it closes, when it says.
+fn closes(w: &str) -> Option<Opened> {
+    Some(match w {
+        "if" => Opened::If,
+        "loop" => Opened::Loop,
+        "while" => Opened::While,
+        "repeat" => Opened::Repeat,
+        "case" => Opened::CaseStatement,
+        _ => return None,
+    })
+}
+
+/// A word that, before `IF`, makes it `IF [NOT] EXISTS`: `DROP TABLE IF
+/// EXISTS` is a statement a body may hold, and opens nothing.
+fn names_an_object(w: &str) -> bool {
+    matches!(
+        w,
+        "table"
+            | "view"
+            | "procedure"
+            | "function"
+            | "trigger"
+            | "event"
+            | "database"
+            | "schema"
+            | "index"
+            | "user"
+            | "role"
+            | "server"
+            | "tablespace"
+            | "column"
+            | "partition"
+            | "sequence"
+    )
+}
+
+/// A word whose meaning waits on the token after it.
+#[derive(Debug, Clone, Copy)]
+enum Pending {
+    /// `END`, and whether it started a statement
+    End { at_start: bool },
+    /// `IF`: a statement, `IF(…)` the function, or `IF [NOT] EXISTS`
+    If { at_start: bool, exists: bool },
+    /// `REPEAT`: a loop, or `REPEAT(…)` the function
+    Repeat,
+}
+
+/// Inside a stored program: what is open, and whether the count has gone
+/// wrong. A miscount is never guessed past: see `unsplittable`.
+#[derive(Debug, Default)]
+struct Body {
+    open: Vec<Opened>,
+    /// the count went wrong: something closed what was not open, or a
+    /// `THEN` belonged to nothing. The `;` it then split at may be inside
+    /// the body.
+    miscounted: bool,
+    /// the next token begins a statement, which tells a `CASE` statement
+    /// from a `CASE` expression, and a closing `END` from a name
+    start: bool,
+    /// the word before, if the token before was one
+    prev: Option<String>,
+    /// the token before, if it was neither a word nor a `;`
+    prev_char: Option<char>,
+    pending: Option<Pending>,
+}
+
+impl Body {
+    fn top(&self) -> Option<Opened> {
+        self.open.last().copied()
+    }
+
+    /// Close `what`, which must be what is open last. A `CASE` read as an
+    /// expression, at the start of a body, is a statement after all if
+    /// `END CASE` closes it.
+    fn close(&mut self, what: Opened) {
+        match (self.open.pop(), what) {
+            (Some(open), _) if open == what => {}
+            (Some(Opened::CaseExpression), Opened::CaseStatement) => {}
+            _ => self.miscounted = true,
+        }
+    }
+
+    /// Settle a word that waited on this token. `true` if the token was
+    /// spent doing it: `IF` in `END IF`.
+    fn settle(&mut self, word: Option<&str>, ch: Option<char>) -> bool {
+        match self.pending.take() {
+            None => false,
+            Some(Pending::End { at_start }) => {
+                if let Some(what) = word.and_then(closes) {
+                    self.close(what);
+                    self.start = false;
+                    self.prev = None;
+                    self.prev_char = None;
+                    return true;
+                }
+                // `END` alone, or `END label`. Starting a statement it
+                // closes a block; inside one it closes a CASE expression,
+                // or it is a name: `SELECT 1 AS end` runs in a body
+                if at_start {
+                    self.close(Opened::Begin);
+                } else if self.top() == Some(Opened::CaseExpression) {
+                    self.open.pop();
+                }
+                false
+            }
+            Some(Pending::If { at_start, exists }) => {
+                if !exists && (at_start || ch != Some('(')) {
+                    self.open.push(Opened::If);
+                }
+                false
+            }
+            Some(Pending::Repeat) => {
+                if ch != Some('(') {
+                    self.open.push(Opened::Repeat);
+                }
+                false
+            }
+        }
+    }
+
+    /// Whether the token before is one a name follows, and a block does
+    /// not. Not every such place: one missed opens a level that never
+    /// closes, and the rest of the text goes to the server as one
+    /// statement, which it refuses.
+    fn names_go_here(&self) -> bool {
+        matches!(self.prev_char, Some(',' | '.' | '(' | '='))
+            || self.prev.as_deref().is_some_and(|w| {
+                matches!(
+                    w,
+                    "as" | "select" | "from" | "by" | "where" | "and" | "or" | "set"
+                )
+            })
+    }
+
+    fn word(&mut self, w: &str) {
+        if self.settle(Some(w), None) {
+            return;
+        }
+        let at_start = std::mem::take(&mut self.start);
+        match w {
+            "end" => self.pending = Some(Pending::End { at_start }),
+            "if" => {
+                let exists = self.prev.as_deref().is_some_and(names_an_object);
+                self.pending = Some(Pending::If { at_start, exists });
+            }
+            "repeat" => self.pending = Some(Pending::Repeat),
+            // a name where a name goes: `SELECT 2 AS begin` runs in a body
+            "begin" if !at_start && self.names_go_here() => {}
+            "begin" => {
+                self.open.push(Opened::Begin);
+                self.start = true;
+            }
+            "case" => self.open.push(if at_start {
+                Opened::CaseStatement
+            } else {
+                Opened::CaseExpression
+            }),
+            "loop" => {
+                self.open.push(Opened::Loop);
+                self.start = true;
+            }
+            "while" => self.open.push(Opened::While),
+            "do" => self.start = true,
+            // what follows a statement's THEN or ELSE is a statement; an
+            // expression's, an expression, where `IF(…)` is the function
+            "then" | "else" => match self.top() {
+                Some(Opened::If | Opened::CaseStatement) => self.start = true,
+                Some(Opened::CaseExpression) => {}
+                _ => self.miscounted = true,
+            },
+            "elseif" if self.top() != Some(Opened::If) => self.miscounted = true,
+            "until" if self.top() != Some(Opened::Repeat) => self.miscounted = true,
+            _ => {}
+        }
+        self.prev = Some(w.to_owned());
+        self.prev_char = None;
+    }
+
+    fn other(&mut self, ch: char) {
+        self.settle(None, Some(ch));
+        self.prev = None;
+        self.prev_char = Some(ch);
+        // a label, `l: LOOP`, starts what follows; `:=` does not
+        self.start = ch == ':';
+    }
+
+    fn semicolon(&mut self) -> bool {
+        self.settle(None, Some(';'));
+        self.prev = None;
+        self.prev_char = None;
+        self.start = true;
+        self.open.is_empty()
+    }
 }
 
 impl My {
     fn word(&mut self, w: &str) {
-        *self = match *self {
+        if let My::Program(b) = self {
+            b.word(w);
+            return;
+        }
+        *self = match std::mem::take(self) {
             My::Start if w == "create" => My::Create,
+            My::Start if w == "alter" => My::Alter,
             My::Create if matches!(w, "procedure" | "function" | "trigger" | "event") => {
-                My::Program {
-                    just_kind: true,
-                    compound: false,
-                }
+                My::Program(Body::default())
             }
-            My::Create
+            My::Alter if w == "event" => My::Program(Body::default()),
+            My::Create | My::Alter
                 if matches!(
                     w,
                     "table"
@@ -411,27 +640,34 @@ impl My {
                         | "fulltext"
                         | "temporary"
                         | "resource"
+                        | "procedure"
+                        | "function"
+                        | "user"
+                        | "instance"
+                        | "undo"
                 ) =>
             {
                 My::Other
             }
-            My::Create => My::Create,
-            My::Program {
-                just_kind,
-                compound,
-            } => My::Program {
-                just_kind: false,
-                compound: compound
-                    || (!(just_kind && w == "if")
-                        && matches!(w, "begin" | "if" | "case" | "loop" | "while" | "repeat")),
-            },
-            My::Start | My::Other => My::Other,
+            s @ (My::Create | My::Alter) => s,
+            My::Start | My::Other | My::Program(_) => My::Other,
         };
+        // the kind's own word: `IF NOT EXISTS` straight after it is no IF
+        if let My::Program(b) = self {
+            b.prev = Some(w.to_owned());
+        }
     }
 
-    fn other(&mut self) {
-        if let My::Program { just_kind, .. } = self {
-            *just_kind = false;
+    fn other(&mut self, ch: char) {
+        if let My::Program(b) = self {
+            b.other(ch);
+        }
+    }
+
+    fn semicolon(&mut self) -> bool {
+        match self {
+            My::Program(b) => b.semicolon(),
+            _ => true,
         }
     }
 }
@@ -705,12 +941,13 @@ mod tests {
 
     /// mysqldump writes a trigger in versioned comments. Hidden in them, it
     /// was dropped whole; seen, it is a stored program like any other, and
-    /// refused when more follows rather than split inside its body.
+    /// split after its body, not inside it.
     #[test]
     fn a_dumped_trigger_is_a_stored_program() {
         let dumped = "/*!50003 CREATE*/ /*!50017 DEFINER=`adit`@`%`*/ /*!50003 TRIGGER t \
                       BEFORE INSERT ON x FOR EACH ROW BEGIN SET NEW.a = 1; END */; SELECT 2";
-        assert!(unsplittable(dumped, Backend::MySql).is_some());
+        assert_eq!(my(dumped).len(), 2, "{:?}", my(dumped));
+        assert_eq!(unsplittable(dumped, Backend::MySql), None);
     }
 
     fn lite(s: &str) -> Vec<String> {
@@ -822,33 +1059,121 @@ mod tests {
         assert_eq!(pg(r"SELECT e'a\';b'; SELECT 2").len(), 2);
     }
 
-    /// MySQL is not split inside a stored program, and nothing is run when
-    /// the text cannot say where one ends.
+    /// `program; SELECT 'after'` on MySQL: the program whole and then the
+    /// rest, or refused. Never a third piece, which would be a statement
+    /// of the body run on its own.
+    fn whole(program: &str) -> bool {
+        let sql = format!("{program}; SELECT 'after'");
+        let split = my(&sql);
+        assert!(
+            split.len() == 2 || unsplittable(&sql, Backend::MySql).is_some(),
+            "split inside the body and not refused: {split:?}"
+        );
+        split == [program, "SELECT 'after'"]
+    }
+
+    fn refused(program: &str) -> bool {
+        unsplittable(&format!("{program}; SELECT 'after'"), Backend::MySql).is_some()
+    }
+
+    /// A stored program's body is one statement, however many `;` it holds,
+    /// so the server gets the whole of it. Split at its first `;`, the rest
+    /// of a trigger's body ran on its own, now.
     #[test]
-    fn a_mysql_stored_program_followed_by_more_is_refused() {
-        let my = |s| unsplittable(s, Backend::MySql);
-        for sql in [
+    fn a_mysql_stored_program_is_one_statement() {
+        for program in [
             "CREATE PROCEDURE p() BEGIN SELECT 1; DELETE FROM t; END",
             "CREATE DEFINER=`root`@`%` PROCEDURE p() BEGIN SELECT 1; END",
             "create trigger t before insert on a for each row begin set new.x = 1; end",
             "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO BEGIN DELETE FROM t; END",
-            "CREATE PROCEDURE p() l: LOOP SELECT 1; END LOOP",
-            "CREATE FUNCTION f() RETURNS int RETURN CASE WHEN 1 THEN 2 END; SELECT 1",
+            "ALTER EVENT e DO BEGIN DELETE FROM t; DELETE FROM u; END",
+            "ALTER DEFINER=`root`@`%` EVENT e DO BEGIN SELECT 1; SELECT 2; END",
+            "CREATE PROCEDURE p() BEGIN END",
+            // nested, labelled, and every compound statement there is
+            "CREATE PROCEDURE p() outer_: BEGIN \
+               DECLARE i INT DEFAULT 0; \
+               DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN SET i = -1; END; \
+               inner_: BEGIN SELECT 1; END inner_; \
+               IF i = 0 THEN SELECT 1; ELSEIF i = 1 THEN SELECT 2; ELSE SELECT 3; END IF; \
+               IF (i > 0) THEN SELECT 4; END IF; \
+               CASE i WHEN 0 THEN SELECT 5; ELSE BEGIN END; END CASE; \
+               CASE WHEN i THEN IF (i) THEN SELECT 6; END IF; END CASE; \
+               SET i = CASE WHEN i = 0 THEN 1 ELSE 2 END; \
+               l: LOOP SET i = i + 1; IF i > 3 THEN LEAVE l; END IF; END LOOP l; \
+               WHILE i < 5 DO SET i = i + 1; END WHILE; \
+               REPEAT SET i = i + 1; UNTIL i > 7 END REPEAT; \
+               SELECT REPEAT('x', 2), IF(i > 1, 'a', 'b'); \
+               DROP TABLE IF EXISTS tmp; CREATE TABLE IF NOT EXISTS tmp (a int); \
+               SET @x := 1; \
+             END outer_",
+            // `end` and `begin` are names MySQL lets a body use
+            "CREATE PROCEDURE p() BEGIN SELECT 1 AS end, 2 AS begin; SELECT 3; END",
+            "CREATE PROCEDURE p() BEGIN SELECT start, end FROM shifts; DELETE FROM t; END",
+            // a body that is one compound statement and no BEGIN
+            "CREATE TRIGGER t BEFORE INSERT ON a FOR EACH ROW \
+             IF NEW.x > 1 THEN SET NEW.x = 1; ELSE SET NEW.x = 0; END IF",
+            "CREATE PROCEDURE p() l: LOOP SELECT 1; LEAVE l; END LOOP",
+            "CREATE PROCEDURE p() WHILE 0 DO SELECT 1; END WHILE",
+            "CREATE PROCEDURE p() CASE 1 WHEN 1 THEN SELECT 1; ELSE DELETE FROM t; END CASE",
+            // no compound statement in them at all
+            "CREATE FUNCTION f() RETURNS int RETURN CASE WHEN 1 THEN 2 END",
+            "CREATE FUNCTION f() RETURNS int RETURN IF(1, 2, 3)",
+            "CREATE FUNCTION f() RETURNS text RETURN REPEAT('x', 3)",
+            "CREATE TRIGGER IF NOT EXISTS t BEFORE INSERT ON a FOR EACH ROW SET NEW.x = 1",
+            "CREATE PROCEDURE p() SELECT 'begin'",
+            "CREATE PROCEDURE p() SELECT 1 /* begin */",
         ] {
-            assert!(my(sql).is_some(), "{sql}");
+            assert!(whole(program), "{program}");
+            assert!(!refused(program), "{program}");
         }
+    }
+
+    /// Where the text cannot say what a word is, the count goes wrong, and
+    /// a program that went wrong is refused rather than split: nothing runs.
+    /// Each of these, counted as adit reads it, would split inside the body.
+    #[test]
+    fn a_mysql_body_adit_cannot_match_is_refused() {
+        for program in [
+            // `IF (` at the very start of a body reads as the function
+            "CREATE PROCEDURE p() IF (1) THEN SELECT 1; DELETE FROM t; END IF",
+            "CREATE TRIGGER t BEFORE INSERT ON a FOR EACH ROW \
+             IF (NEW.x > 1) THEN SET NEW.x = 1; DELETE FROM t; END IF",
+        ] {
+            assert!(refused(program), "{program}");
+            assert!(!whole(program), "{program}");
+        }
+        // last too: miscounted, it splits inside itself
+        let last = "SELECT 1; CREATE PROCEDURE p() IF (1) THEN SELECT 1; END IF";
+        assert!(unsplittable(last, Backend::MySql).is_some());
+        // wrapped, it is one
+        assert!(whole(
+            "CREATE PROCEDURE p() BEGIN IF (1) THEN SELECT 1; END IF; END"
+        ));
+    }
+
+    /// Only stored programs: elsewhere a `BEGIN` is a transaction, an `END`
+    /// a name, and a `;` the end.
+    #[test]
+    fn mysql_outside_a_program_splits_at_every_semicolon() {
         for sql in [
             "SELECT 1; SELECT 2",
-            "CREATE TRIGGER IF NOT EXISTS t BEFORE INSERT ON a \
-             FOR EACH ROW SET NEW.x = 1; SELECT 1",
-            "CREATE TABLE event (begin int); SELECT 1",
-            "CREATE PROCEDURE p() SELECT 'begin'; SELECT 2",
-            "CREATE PROCEDURE p() SELECT 1 /* begin */; SELECT 2",
-            // last, so nothing after it can be its body
-            "SELECT 1; CREATE FUNCTION f() RETURNS int RETURN IF(1, 2, 3)",
+            "BEGIN; INSERT INTO t VALUES (1); COMMIT",
+            "CREATE TABLE event (begin int, end int); SELECT 1",
+            "ALTER TABLE event ADD COLUMN begin int; SELECT 1",
+            "SELECT CASE WHEN 1 THEN 2 END; SELECT IF(1, 2, 3)",
         ] {
-            assert_eq!(my(sql), None, "{sql}");
+            assert_eq!(
+                my(sql).len(),
+                2 + usize::from(sql.starts_with("BEGIN")),
+                "{sql}"
+            );
+            assert_eq!(unsplittable(sql, Backend::MySql), None, "{sql}");
         }
+        // and a program before them does not carry over
+        assert_eq!(
+            my("CREATE PROCEDURE p() BEGIN SELECT 1; END; BEGIN; COMMIT").len(),
+            3
+        );
         let routine = "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END";
         assert_eq!(unsplittable(routine, Backend::Postgres), None);
         assert_eq!(unsplittable(routine, Backend::Sqlite), None);

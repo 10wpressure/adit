@@ -999,10 +999,11 @@ mod tests {
     }
 
     /// A MySQL stored program cut at an inner `;` would run its body as
-    /// statements of its own, so none of it runs: refused before adit even
-    /// connects, which the unreachable port proves.
+    /// statements of its own, so one whose body adit cannot match runs not
+    /// at all: refused before adit even connects, which the unreachable
+    /// port proves. One it can match gets as far as connecting.
     #[tokio::test]
-    async fn a_mysql_stored_program_is_refused_before_connecting() {
+    async fn a_mysql_program_adit_cannot_match_is_refused_before_connecting() {
         let mut cfg = Config::default();
         cfg.profiles.insert(
             "my".into(),
@@ -1012,17 +1013,23 @@ mod tests {
                 ..adit::config::Profile::default()
             },
         );
-        let routine = "CREATE PROCEDURE p() BEGIN SELECT 1; DELETE FROM t; END";
+        let unmatched = "CREATE PROCEDURE p() IF (1) THEN SELECT 1; DELETE FROM t; END IF";
         for args in [
-            &["-p", "my", "--allow-writes", routine][..],
-            &["-p", "my", "--allow-writes", "--batch", routine][..],
+            &["-p", "my", "--allow-writes", unmatched][..],
+            &["-p", "my", "--allow-writes", "--batch", unmatched][..],
         ] {
             let out = execute(cfg.clone(), ok(args)).await;
             assert_eq!(out.code, USAGE, "{args:?}: {}", out.data);
-            assert!(out.data.contains("DELIMITER"), "{}", out.data);
+            assert!(out.data.contains("BEGIN … END"), "{}", out.data);
         }
-        let plain = execute(cfg, ok(&["-p", "my", "SELECT 1"])).await;
-        assert_eq!(plain.code, CANNOT_CONNECT, "the control: {}", plain.data);
+        let routine = "CREATE PROCEDURE p() BEGIN SELECT 1; DELETE FROM t; END";
+        for args in [
+            &["-p", "my", "--allow-writes", routine][..],
+            &["-p", "my", "SELECT 1"][..],
+        ] {
+            let out = execute(cfg.clone(), ok(args)).await;
+            assert_eq!(out.code, CANNOT_CONNECT, "{args:?}: {}", out.data);
+        }
     }
 
     /// `adit:config` object on stdout under `-f json`. It used to print to

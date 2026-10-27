@@ -72,6 +72,7 @@ pub async fn query_check() -> Result<()> {
     report("batch", batch().await, &mut failures);
     report("one conn", one_connection().await, &mut failures);
     report("routines", routines().await, &mut failures);
+    report("bodies", bodies().await, &mut failures);
     report("catalog", catalog().await, &mut failures);
     report("index parts", index_parts().await, &mut failures);
     report("empty", empty().await, &mut failures);
@@ -1090,6 +1091,129 @@ async fn catalog() -> Result<String> {
 /// The control runs the same statements one call at a time and must count
 /// one per call, or the counter proves nothing. A failing statement in the
 /// middle is an entry, and the ones after it still run.
+/// MySQL stored programs whose bodies hold `;`, split by their bodies and
+/// judged by the server: every one is made in one batch, and what each
+/// returns comes out right only if its whole body arrived. Split inside a
+/// body, a statement of it runs on its own and the batch counts a failure.
+async fn bodies() -> Result<String> {
+    const PROC: &str = "CREATE PROCEDURE adit_cli_body() outer_: BEGIN \
+        DECLARE i INT DEFAULT 0; \
+        DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN SET i = -1; END; \
+        inner_: BEGIN SET i = i + 0; END inner_; \
+        IF i = 0 THEN SET i = 1; ELSEIF i = 1 THEN SET i = 9; ELSE SET i = 9; END IF; \
+        IF (i > 0) THEN SET i = i + 1; END IF; \
+        CASE i WHEN 2 THEN SET i = i + 1; ELSE BEGIN END; END CASE; \
+        CASE WHEN i THEN IF (i) THEN SET i = i + 1; END IF; END CASE; \
+        SET i = CASE WHEN i = 4 THEN i + 1 ELSE 0 END; \
+        l: LOOP SET i = i + 1; IF i > 6 THEN LEAVE l; END IF; END LOOP l; \
+        WHILE i < 8 DO SET i = i + 1; END WHILE; \
+        REPEAT SET i = i + 1; UNTIL i > 9 END REPEAT; \
+        SELECT i, REPEAT('x', 2) AS r, IF(i > 1, 'a', 'b') AS f, 1 AS end; \
+        END outer_";
+    let drops = [
+        "DROP PROCEDURE IF EXISTS adit_cli_body",
+        "DROP FUNCTION IF EXISTS adit_cli_case",
+        "DROP FUNCTION IF EXISTS adit_cli_if",
+        "DROP EVENT IF EXISTS adit_cli_body_event",
+        "DROP TABLE IF EXISTS adit_cli_body_t",
+    ];
+    let batch = |sql: String| {
+        query::execute(
+            dev_config(),
+            Args {
+                batch: true,
+                ..args("my-dev", &sql, true)
+            },
+        )
+    };
+    let _ = batch(drops.join(";\n")).await;
+
+    let sql = [
+        "CREATE TABLE adit_cli_body_t (a int)",
+        PROC,
+        // a body that is one IF, with no BEGIN
+        "CREATE TRIGGER adit_cli_body_ins BEFORE INSERT ON adit_cli_body_t FOR EACH ROW \
+         IF NEW.a > 1 THEN SET NEW.a = 1; ELSE SET NEW.a = 0; END IF",
+        // as mysqldump writes one
+        "/*!50003 CREATE*/ /*!50017 DEFINER=CURRENT_USER*/ /*!50003 TRIGGER adit_cli_body_upd \
+         BEFORE UPDATE ON adit_cli_body_t FOR EACH ROW BEGIN SET NEW.a = 9; \
+         SET NEW.a = NEW.a + 1; END */",
+        "CREATE EVENT adit_cli_body_event ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 DAY \
+         DO BEGIN SELECT 1; SELECT 2; END",
+        "ALTER EVENT adit_cli_body_event DO BEGIN SELECT 3; SELECT 4; END",
+        // refused whole until bodies were counted
+        "CREATE FUNCTION adit_cli_case() RETURNS int DETERMINISTIC RETURN CASE WHEN 1 THEN 2 END",
+        "CREATE FUNCTION adit_cli_if() RETURNS int DETERMINISTIC RETURN IF(1, 2, 3)",
+        // and a transaction is still statements of its own
+        "BEGIN",
+        "INSERT INTO adit_cli_body_t VALUES (5), (0)",
+        "COMMIT",
+        "CALL adit_cli_body()",
+        "SELECT adit_cli_case() + adit_cli_if()",
+        "SELECT GROUP_CONCAT(a ORDER BY a) FROM adit_cli_body_t",
+        "UPDATE adit_cli_body_t SET a = 1",
+        "SELECT GROUP_CONCAT(a ORDER BY a) FROM adit_cli_body_t",
+    ];
+    let out = batch(sql.join(";\n")).await;
+    let _ = batch(drops.join(";\n")).await;
+    let v: serde_json::Value = serde_json::from_str(&out.data)?;
+    let n = v["statements"].as_array().map_or(0, Vec::len);
+    ensure!(
+        n == sql.len() && v["failed"] == 0,
+        "{n} statements for {} given, {} failed: {}",
+        sql.len(),
+        v["failed"],
+        out.data
+    );
+    let cell = |i: usize| {
+        v["statements"][i]["rows"][0][0]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    ensure!(
+        cell(11) == "10",
+        "the procedure returned {:?}, not 10",
+        cell(11)
+    );
+    ensure!(
+        cell(12) == "4",
+        "the two functions returned {:?}, not 2 + 2",
+        cell(12)
+    );
+    ensure!(cell(13) == "0,1", "the insert trigger left {:?}", cell(13));
+    ensure!(
+        cell(15) == "10,10",
+        "the dumped update trigger left {:?}",
+        cell(15)
+    );
+
+    body_alone(drops[0]).await?;
+    Ok(format!(
+        "{n} statements: every compound statement, a bare-IF and a dumped trigger, an \
+         event and its ALTER, both functions once refused, a transaction"
+    ))
+}
+
+/// A procedure with `;` in its body, as the one statement of a call.
+async fn body_alone(drop: &str) -> Result<()> {
+    let proc = "CREATE PROCEDURE adit_cli_body() BEGIN SELECT 1; SELECT 2; END";
+    let made = query::execute(dev_config(), args("my-dev", proc, true)).await;
+    let dropped = query::execute(dev_config(), args("my-dev", drop, true)).await;
+    ensure!(
+        made.code == query::OK,
+        "a procedure alone exited {}: {}",
+        made.code,
+        made.data
+    );
+    ensure!(
+        dropped.code == query::OK,
+        "could not drop it (exit {})",
+        dropped.code
+    );
+    Ok(())
+}
+
 /// `--batch` says one connection, and a transaction written into one
 /// holds. It did not: each statement checked a connection out of the pool,
 /// and the next usually got the other one, so `BEGIN; INSERT …; ROLLBACK`

@@ -668,8 +668,12 @@ connection is read-only for the same reasons in both.
   `adit:not-run` rather than moved to a fresh connection, which would run the
   rest of a transaction outside it. It splits
   as the engines' own clients do (`batch.rs`), so a trigger's or a
-  function's body is never run as statements of its own; a MySQL stored
-  program, which no client can split without `DELIMITER`, is refused.
+  function's body is never run as statements of its own. MySQL's stored
+  programs no client splits (the `mysql` client needs `DELIMITER`), so
+  adit matches each compound statement with its `END` (`batch.rs` says
+  how), and refuses a program it cannot match rather than split one
+  inside its body; `--query-check` (`bodies`) has the server run one of
+  every kind.
 - Values are strings, SQL NULL is JSON `null`, and a value adit cannot read
   is `null` with a caveat naming its column — never a stand-in that reads
   as data.

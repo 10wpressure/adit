@@ -264,11 +264,12 @@ A statement that times out or loses the connection takes the connection
 with it: those after it are not run, each with the code `adit:not-run`. Statements end at a `;` outside strings, quoted names,
 comments and Postgres `$$` bodies, by each engine's own rules — and, as
 `sqlite3` and psql count them, not inside a SQLite `CREATE TRIGGER … BEGIN
-… END`, a Postgres `BEGIN ATOMIC` body, or Postgres parentheses. A MySQL
-stored program with `BEGIN`, `IF`, `CASE` or a loop in it cannot be split
-from its text (mysql itself needs `DELIMITER`), so followed by anything it
-is refused whole, before anything runs — even a `RETURN CASE …` or
-`RETURN IF(…)` that would have split cleanly, rather than guess. On MySQL
+… END`, a Postgres `BEGIN ATOMIC` body, or Postgres parentheses — nor,
+on MySQL, inside a stored program's body, which no client counts (mysql
+itself needs `DELIMITER`): adit matches each `BEGIN`, `CASE`, `IF` and
+loop with its `END`. Where the text leaves it unclear, as with `IF (…)
+THEN` as the very first thing in a body, the program is refused before
+anything runs, and wrapping the body in `BEGIN … END` settles it. On MySQL
 a `/*! … */` comment is code, as the server runs it — mysqldump writes
 `/*!40101 SET NAMES utf8 */` and its triggers that way — and a `;` inside
 one splits, as the `mysql` client splits it; MariaDB's `/*M! … */` stays a
