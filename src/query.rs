@@ -243,10 +243,15 @@ pub fn result_json(r: &QueryResult) -> serde_json::Value {
 /// and a failure is an entry, not the end — correcting a statement is the
 /// normal case, and the ones after it may not depend on it.
 async fn run_batch(db: &adit::db::Db, statements: &[String]) -> Outcome {
+    // one connection for all of them, so a transaction in the batch holds
+    let mut session = match db.session().await {
+        Ok(s) => s,
+        Err(e) => return Outcome::server(CANNOT_CONNECT, &e, Format::Json),
+    };
     let mut entries = Vec::with_capacity(statements.len());
     let mut notes = Vec::new();
     for (i, sql) in statements.iter().enumerate() {
-        let mut entry = match db.query(sql).await {
+        let mut entry = match session.query(sql).await {
             Ok(r) => result_json(&r),
             Err(e) => {
                 let err = adit::db::ServerError::from_error(&e);
@@ -861,6 +866,24 @@ mod tests {
             },
         );
         (cfg, dir)
+    }
+
+    /// A batch is one connection, so a transaction in it holds. A temp
+    /// table is the connection's own: on any other it is not there. Each
+    /// statement used to check out a connection of its own, and SQLite's
+    /// pool holds four.
+    #[tokio::test]
+    async fn a_sqlite_batch_runs_on_one_connection() {
+        let (cfg, dir) = lite("one-conn", Some(false));
+        let sql = "CREATE TEMP TABLE t (a int); INSERT INTO t VALUES (1); \
+                   BEGIN; INSERT INTO t VALUES (2); ROLLBACK; SELECT count(*) FROM t";
+        let mut a = ok(&["-p", "lite", "--allow-writes", sql]);
+        a.batch = true;
+        let out = execute(cfg, a).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let v: serde_json::Value = serde_json::from_str(&out.data).expect("json");
+        assert_eq!(v["failed"], 0, "{}", out.data);
+        assert_eq!(v["statements"][5]["rows"][0][0], "1", "{}", out.data);
     }
 
     fn error_code(out: &Outcome) -> Option<String> {

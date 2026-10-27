@@ -645,7 +645,17 @@ connection is read-only for the same reasons in both.
   the config would not load, `3` usage — a bad query and a bad tunnel are
   told apart without parsing a message.
 - **`--batch`** runs several statements on one connection, resolving the
-  password once; a failing statement does not stop the rest. It splits
+  password once; a failing statement does not stop the rest. The one
+  connection is checked out of the pool for the whole batch (`Db::session`):
+  it used to be checked out per statement, and sqlx hands a connection back
+  only after pinging it on a task of its own, so the next statement usually
+  got the other one — measured, pids alternating — and `BEGIN; INSERT …;
+  ROLLBACK` kept the insert. A transaction left open at the end is rolled
+  back by the server when the connection closes. A failure the server did
+  not answer itself, such as a timeout, leaves the connection in an unknown
+  state: it is closed, and the statements after it are reported
+  `adit:not-run` rather than moved to a fresh connection, which would run the
+  rest of a transaction outside it. It splits
   as the engines' own clients do (`batch.rs`), so a trigger's or a
   function's body is never run as statements of its own; a MySQL stored
   program, which no client can split without `DELIMITER`, is refused.

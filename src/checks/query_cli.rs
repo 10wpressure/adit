@@ -63,115 +63,39 @@ pub async fn query_check() -> Result<()> {
     println!("query-check");
     let mut failures = 0;
 
-    match no_secret_escapes().await {
-        Ok(note) => println!("  {:<12} PASS ({note})", "secrets"),
-        Err(why) => {
-            println!("  {:<12} FAIL ({why:#})", "secrets");
-            failures += 1;
-        }
-    }
+    report("secrets", no_secret_escapes().await, &mut failures);
 
     for e in &ENGINES {
-        match one(e).await {
-            Ok(note) => println!("  {:<12} PASS ({note})", e.profile),
-            Err(why) => {
-                println!("  {:<12} FAIL ({why:#})", e.profile);
-                failures += 1;
-            }
-        }
+        report(e.profile, one(e).await, &mut failures);
     }
 
-    match batch().await {
-        Ok(note) => println!("  {:<12} PASS ({note})", "batch"),
-        Err(why) => {
-            println!("  {:<12} FAIL ({why:#})", "batch");
-            failures += 1;
-        }
-    }
-
-    match routines().await {
-        Ok(note) => println!("  {:<12} PASS ({note})", "routines"),
-        Err(why) => {
-            println!("  {:<12} FAIL ({why:#})", "routines");
-            failures += 1;
-        }
-    }
-
-    match catalog().await {
-        Ok(note) => println!("  {:<12} PASS ({note})", "catalog"),
-        Err(why) => {
-            println!("  {:<12} FAIL ({why:#})", "catalog");
-            failures += 1;
-        }
-    }
-
-    match index_parts().await {
-        Ok(note) => println!("  {:<12} PASS ({note})", "index parts"),
-        Err(why) => {
-            println!("  {:<12} FAIL ({why:#})", "index parts");
-            failures += 1;
-        }
-    }
-
-    match empty().await {
-        Ok(note) => println!("  {:<12} PASS ({note})", "empty"),
-        Err(why) => {
-            println!("  {:<12} FAIL ({why:#})", "empty");
-            failures += 1;
-        }
-    }
-
-    match nulls().await {
-        Ok(note) => println!("  {:<12} PASS ({note})", "null"),
-        Err(why) => {
-            println!("  {:<12} FAIL ({why:#})", "null");
-            failures += 1;
-        }
-    }
-
-    match scope().await {
-        Ok(note) => println!("  {:<12} PASS ({note})", "-g"),
-        Err(why) => {
-            println!("  {:<12} FAIL ({why:#})", "-g");
-            failures += 1;
-        }
-    }
-
-    match read_only_group().await {
-        Ok(note) => println!("  {:<12} PASS ({note})", "group"),
-        Err(why) => {
-            println!("  {:<12} FAIL ({why:#})", "group");
-            failures += 1;
-        }
-    }
-
-    match super::types::types().await {
-        Ok(note) => println!("  {:<12} PASS ({note})", "types"),
-        Err(why) => {
-            println!("  {:<12} FAIL ({why:#})", "types");
-            failures += 1;
-        }
-    }
-
-    match connect_failures().await {
-        Ok(note) => println!("  {:<12} PASS ({note})", "connect"),
-        Err(why) => {
-            println!("  {:<12} FAIL ({why:#})", "connect");
-            failures += 1;
-        }
-    }
-
-    match codes().await {
-        Ok(note) => println!("  {:<12} PASS ({note})", "exit codes"),
-        Err(why) => {
-            println!("  {:<12} FAIL ({why:#})", "exit codes");
-            failures += 1;
-        }
-    }
+    report("batch", batch().await, &mut failures);
+    report("one conn", one_connection().await, &mut failures);
+    report("routines", routines().await, &mut failures);
+    report("catalog", catalog().await, &mut failures);
+    report("index parts", index_parts().await, &mut failures);
+    report("empty", empty().await, &mut failures);
+    report("null", nulls().await, &mut failures);
+    report("-g", scope().await, &mut failures);
+    report("group", read_only_group().await, &mut failures);
+    report("types", super::types::types().await, &mut failures);
+    report("connect", connect_failures().await, &mut failures);
+    report("exit codes", codes().await, &mut failures);
 
     ensure!(failures == 0, "{failures} check(s) failed");
     println!("\n  query-check: PASS");
     Ok(())
+}
+
+/// One line for one check, counted if it failed.
+fn report(name: &str, r: Result<String>, failures: &mut usize) {
+    match r {
+        Ok(note) => println!("  {name:<12} PASS ({note})"),
+        Err(why) => {
+            println!("  {name:<12} FAIL ({why:#})");
+            *failures += 1;
+        }
+    }
 }
 
 async fn one(e: &Engine) -> Result<String> {
@@ -1166,6 +1090,102 @@ async fn catalog() -> Result<String> {
 /// The control runs the same statements one call at a time and must count
 /// one per call, or the counter proves nothing. A failing statement in the
 /// middle is an entry, and the ones after it still run.
+/// `--batch` says one connection, and a transaction written into one
+/// holds. It did not: each statement checked a connection out of the pool,
+/// and the next usually got the other one, so `BEGIN; INSERT …; ROLLBACK`
+/// kept the insert, on Postgres and MySQL alike.
+async fn one_connection() -> Result<String> {
+    let batch = |profile: &'static str, sql: &str| {
+        query::execute(
+            dev_config(),
+            Args {
+                batch: true,
+                ..args(profile, sql, true)
+            },
+        )
+    };
+    let cells = |out: &query::Outcome| -> Result<Vec<String>> {
+        let v: serde_json::Value = serde_json::from_str(&out.data)?;
+        Ok(v["statements"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|s| s["rows"][0][0].as_str().unwrap_or_default().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default())
+    };
+    for (profile, id) in [
+        ("pg-dev", "pg_backend_pid()"),
+        ("my-dev", "CONNECTION_ID()"),
+    ] {
+        let ids = cells(&batch(profile, &vec![format!("SELECT {id}"); 4].join("; ")).await)?;
+        ensure!(
+            ids.len() == 4 && ids.iter().all(|i| !i.is_empty() && *i == ids[0]),
+            "{profile}: four statements of one batch ran on connections {ids:?}"
+        );
+
+        let _ = batch(profile, "DROP TABLE IF EXISTS adit_cli_tx").await;
+        let got = cells(
+            &batch(
+                profile,
+                "CREATE TABLE adit_cli_tx (a int); BEGIN; INSERT INTO adit_cli_tx VALUES (1); \
+                 ROLLBACK; SELECT count(*) FROM adit_cli_tx; \
+                 BEGIN; INSERT INTO adit_cli_tx VALUES (2)",
+            )
+            .await,
+        )?;
+        ensure!(
+            got.get(4).map(String::as_str) == Some("0"),
+            "{profile}: a ROLLBACK in a batch left {:?} rows",
+            got.get(4)
+        );
+        // the batch ended inside a transaction, and its connection closed
+        let left = cells(&batch(profile, "SELECT count(*) FROM adit_cli_tx").await)?;
+        let _ = batch(profile, "DROP TABLE adit_cli_tx").await;
+        ensure!(
+            left.first().map(String::as_str) == Some("0"),
+            "{profile}: a transaction left open at the end of a batch kept {left:?} rows"
+        );
+    }
+
+    // A timeout leaves the connection in a state nobody knows, so what
+    // follows is not run; a server's own error leaves it usable
+    let db =
+        adit::db::Db::postgres(PG_URL, super::dev_creds(), adit::db::Access::ReadWrite).await?;
+    let mut s = db
+        .session()
+        .await?
+        .with_deadline(std::time::Duration::from_secs(1));
+    let refused = s.query("SELECT * FROM adit_no_such_table").await;
+    let after_refusal = s.query("SELECT 1").await;
+    let slow = s.query("SELECT pg_sleep(3)").await;
+    let after_timeout = s.query("SELECT 1").await;
+    drop(s);
+    db.close().await;
+    ensure!(refused.is_err(), "a missing table was found");
+    ensure!(
+        after_refusal.is_ok(),
+        "the statement after a server's own error did not run: {:?}",
+        after_refusal.err()
+    );
+    ensure!(slow.is_err(), "a 3s statement beat a 1s deadline");
+    let code = after_timeout
+        .as_ref()
+        .err()
+        .and_then(|e| adit::db::ServerError::from_error(e).code);
+    ensure!(
+        code.as_deref() == Some(adit::db::NotRun::CODE),
+        "the statement after a timeout gave {code:?}, not {}",
+        adit::db::NotRun::CODE
+    );
+    Ok(
+        "pg and mysql: one connection per batch, ROLLBACK holds, an open transaction is \
+        rolled back; after a timeout the rest is not run"
+            .into(),
+    )
+}
+
 /// MySQL will not prepare `CREATE` or `DROP` of a stored program, and
 /// adit used to send nothing but prepared statements, so on MySQL it could
 /// make and remove none of them. Each of the four is made, used and

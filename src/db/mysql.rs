@@ -7,8 +7,8 @@ use super::access::{Access, MYSQL_SESSION_READ_ONLY};
 use super::{QueryResult, Relation};
 use anyhow::{Context, Result};
 use sqlx::{
-    AssertSqlSafe, Connection, Executor, MySqlConnection, Row, SqlSafeStr, Statement,
-    mysql::MySqlConnectOptions, mysql::MySqlPoolOptions, mysql::MySqlRow,
+    AssertSqlSafe, Connection, Executor, MySql, MySqlConnection, Row, SqlSafeStr, Statement,
+    mysql::MySqlConnectOptions, mysql::MySqlPoolOptions, mysql::MySqlRow, pool::PoolConnection,
 };
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -122,7 +122,15 @@ impl MySqlDb {
         cancel: &CancellationToken,
         deadline: Duration,
     ) -> Result<QueryResult> {
-        let mut conn = tokio::time::timeout(deadline, self.pool.acquire())
+        let mut conn = self.acquire(deadline).await?;
+        self.query_on(&mut conn, sql, query_id, cancel, deadline)
+            .await
+    }
+
+    /// A connection of the pool's own, for statements that must all run on
+    /// one; see `Db::session`.
+    pub async fn acquire(&self, deadline: Duration) -> Result<PoolConnection<MySql>> {
+        tokio::time::timeout(deadline, self.pool.acquire())
             .await
             .map_err(|_| {
                 anyhow::anyhow!(
@@ -130,8 +138,18 @@ impl MySqlDb {
                     deadline.as_secs()
                 )
             })?
-            .context("acquiring a connection")?;
+            .context("acquiring a connection")
+    }
 
+    /// `sql` on `conn`, under this connection's access.
+    pub async fn query_on(
+        &self,
+        conn: &mut MySqlConnection,
+        sql: &str,
+        query_id: &str,
+        cancel: &CancellationToken,
+        deadline: Duration,
+    ) -> Result<QueryResult> {
         if cancel.is_cancelled() {
             return Ok(QueryResult {
                 cancelled: true,
@@ -140,7 +158,7 @@ impl MySqlDb {
         }
 
         if !self.access.is_read_only() {
-            return self.run(&mut conn, sql, query_id, cancel, deadline).await;
+            return self.run(conn, sql, query_id, cancel, deadline).await;
         }
 
         // re-sent for every statement rather than once per connection: the

@@ -7,8 +7,8 @@ use super::access::{Access, PG_BEGIN_READ_ONLY};
 use super::{QueryResult, Relation, Schema};
 use anyhow::{Context, Result};
 use sqlx::{
-    AssertSqlSafe, Connection, Executor, PgConnection, Row, SqlSafeStr, Statement,
-    postgres::PgConnectOptions, postgres::PgPoolOptions, postgres::PgRow,
+    AssertSqlSafe, Connection, Executor, PgConnection, Postgres, Row, SqlSafeStr, Statement,
+    pool::PoolConnection, postgres::PgConnectOptions, postgres::PgPoolOptions, postgres::PgRow,
 };
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -167,7 +167,15 @@ impl PgDb {
     ) -> Result<QueryResult> {
         // executing on &Pool would require the sql to be 'static; a checked
         // out connection does not
-        let mut conn = tokio::time::timeout(deadline, self.pool.acquire())
+        let mut conn = self.acquire(deadline).await?;
+        self.query_on(&mut conn, sql, query_id, cancel, deadline)
+            .await
+    }
+
+    /// A connection of the pool's own, for statements that must all run on
+    /// one; see `Db::session`.
+    pub async fn acquire(&self, deadline: Duration) -> Result<PoolConnection<Postgres>> {
+        tokio::time::timeout(deadline, self.pool.acquire())
             .await
             .map_err(|_| {
                 anyhow::anyhow!(
@@ -175,8 +183,18 @@ impl PgDb {
                     deadline.as_secs()
                 )
             })?
-            .context("acquiring a connection")?;
+            .context("acquiring a connection")
+    }
 
+    /// `sql` on `conn`, under this connection's access.
+    pub async fn query_on(
+        &self,
+        conn: &mut PgConnection,
+        sql: &str,
+        query_id: &str,
+        cancel: &CancellationToken,
+        deadline: Duration,
+    ) -> Result<QueryResult> {
         if cancel.is_cancelled() {
             return Ok(QueryResult {
                 cancelled: true,
@@ -185,7 +203,7 @@ impl PgDb {
         }
 
         if !self.access.is_read_only() {
-            return self.run(&mut conn, sql, query_id, cancel, deadline).await;
+            return self.run(conn, sql, query_id, cancel, deadline).await;
         }
 
         let mut tx = conn

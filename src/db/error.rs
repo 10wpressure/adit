@@ -15,6 +15,39 @@ use std::fmt;
 
 use sqlx::error::DatabaseError;
 
+/// A statement of a [`super::Session`] that was never sent, because one
+/// before it left the connection in a state nobody knows. `adit query`
+/// reports it as `adit:not-run`, so a caller can tell a statement that
+/// failed from one that never ran.
+#[derive(Debug)]
+pub struct NotRun {
+    pub why: String,
+}
+
+impl NotRun {
+    pub const CODE: &'static str = "adit:not-run";
+}
+
+impl fmt::Display for NotRun {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "not run: {}", self.why)
+    }
+}
+
+impl std::error::Error for NotRun {}
+
+/// Whether the server answered `e` itself — an error it sent, after which
+/// the connection is as usable as after any statement. Anything else, a
+/// timeout or a broken socket, is not.
+pub fn server_answered(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<sqlx::Error>(),
+            Some(sqlx::Error::Database(_))
+        )
+    })
+}
+
 /// A failure as the server reported it, or the error chain when no server
 /// was involved: a timeout, a refused connection, a bad config.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -58,6 +91,13 @@ impl ServerError {
             }
             // flattened to keep a secret out, with the server's error kept
             // beside it; without one, the text is the chain, as below
+            if let Some(n) = cause.downcast_ref::<NotRun>() {
+                return Self {
+                    code: Some(NotRun::CODE.to_owned()),
+                    message: n.to_string(),
+                    ..Self::default()
+                };
+            }
             if let Some(Scrubbed {
                 server: Some(found),
                 ..

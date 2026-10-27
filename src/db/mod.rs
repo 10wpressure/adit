@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use access::Access;
 pub use clickhouse::ClickHouseDb;
-pub use error::ServerError;
+pub use error::{NotRun, ServerError};
 pub use mysql::MySqlDb;
 pub use postgres::PgDb;
 pub use sqlite::SqliteDb;
@@ -558,6 +558,75 @@ pub(crate) fn render_cell(v: &serde_json::Value) -> String {
     }
 }
 
+/// Statements on one connection, in order; see `Db::session`.
+pub struct Session<'a> {
+    db: &'a Db,
+    pinned: Pinned,
+    /// why the connection was given up, once it has been
+    lost: Option<String>,
+    deadline: Duration,
+}
+
+enum Pinned {
+    Postgres(sqlx::pool::PoolConnection<sqlx::Postgres>),
+    MySql(sqlx::pool::PoolConnection<sqlx::MySql>),
+    Sqlite(sqlx::pool::PoolConnection<sqlx::Sqlite>),
+    Nothing,
+}
+
+impl Session<'_> {
+    /// Each statement's deadline, `QUERY_TIMEOUT` unless set: a check that
+    /// times one out need not wait half a minute for it.
+    #[must_use]
+    pub fn with_deadline(self, deadline: Duration) -> Self {
+        Self { deadline, ..self }
+    }
+
+    /// `sql` on the session's connection.
+    ///
+    /// A failure that is not the server's own answer — a timeout, a
+    /// dropped socket — leaves the connection in a state nobody knows: a
+    /// statement may still be running on it, or a result half read. So it
+    /// is closed, and every statement after is not run at all, as
+    /// [`NotRun`]. Running them on a fresh connection instead would put
+    /// the second half of a transaction outside it.
+    pub async fn query(&mut self, sql: &str) -> Result<QueryResult> {
+        if let Some(why) = &self.lost {
+            return Err(NotRun { why: why.clone() }.into());
+        }
+        let cancel = CancellationToken::new();
+        let r = match (self.db, &mut self.pinned) {
+            (Db::Postgres(p), Pinned::Postgres(c)) => {
+                p.query_on(c, sql, "", &cancel, self.deadline).await
+            }
+            (Db::MySql(m), Pinned::MySql(c)) => {
+                m.query_on(c, sql, "", &cancel, self.deadline).await
+            }
+            (Db::Sqlite(s), Pinned::Sqlite(c)) => s.query_on(c, sql, &cancel, self.deadline).await,
+            (db, _) => db.query_cancellable(sql, "", &cancel, self.deadline).await,
+        };
+        if let Err(e) = &r
+            && !matches!(self.pinned, Pinned::Nothing)
+            && !error::server_answered(e)
+        {
+            self.lost = Some(format!(
+                "an earlier statement failed with no answer from the server ({}), so its \
+                 connection was closed rather than trusted with the rest",
+                ServerError::from_error(e).message
+            ));
+            // out of the pool, and closed when dropped: not handed back to
+            // be pinged and reused
+            match std::mem::replace(&mut self.pinned, Pinned::Nothing) {
+                Pinned::Postgres(c) => drop(c.detach()),
+                Pinned::MySql(c) => drop(c.detach()),
+                Pinned::Sqlite(c) => drop(c.detach()),
+                Pinned::Nothing => {}
+            }
+        }
+        r
+    }
+}
+
 /// The set of engines is closed, so adding one will not compile until every
 /// match below handles it.
 pub enum Db {
@@ -900,6 +969,27 @@ impl Db {
             Db::MySql(m) => m.query_cancellable(sql, query_id, cancel, deadline).await,
             Db::Sqlite(s) => s.query_cancellable(sql, query_id, cancel, deadline).await,
         }
+    }
+
+    /// One connection for several statements, so a transaction written
+    /// across them holds. Each `query` checks a connection out of the pool
+    /// afresh, and sqlx puts one back only after pinging it, on a task of
+    /// its own — so the next statement usually gets the other one, and a
+    /// `BEGIN; INSERT …; ROLLBACK` kept the insert. `ClickHouse` has no
+    /// transactions and no connection to hold.
+    pub async fn session(&self) -> Result<Session<'_>> {
+        let pinned = match self {
+            Db::Postgres(p) => Pinned::Postgres(p.acquire(QUERY_TIMEOUT).await?),
+            Db::MySql(m) => Pinned::MySql(m.acquire(QUERY_TIMEOUT).await?),
+            Db::Sqlite(s) => Pinned::Sqlite(s.acquire().await?),
+            Db::ClickHouse(_) => Pinned::Nothing,
+        };
+        Ok(Session {
+            db: self,
+            pinned,
+            lost: None,
+            deadline: QUERY_TIMEOUT,
+        })
     }
 
     pub async fn kill(&self, query_id: &str) -> Result<()> {

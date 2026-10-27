@@ -258,7 +258,10 @@ adit query -g dev -p pg-dev --batch --file checks.sql
 JSON only: `{"statements": [...], "failed": n}`, one entry per statement
 in the shape a single result has (or its `error` object), each with its
 `sql`. A failure does not stop the statements after it; the exit code is
-`1` if any failed. Statements end at a `;` outside strings, quoted names,
+`1` if any failed. The statements share one connection, so a transaction
+written into the batch holds, and one left open at the end is rolled back.
+A statement that times out or loses the connection takes the connection
+with it: those after it are not run, each with the code `adit:not-run`. Statements end at a `;` outside strings, quoted names,
 comments and Postgres `$$` bodies, by each engine's own rules — and, as
 `sqlite3` and psql count them, not inside a SQLite `CREATE TRIGGER … BEGIN
 … END`, a Postgres `BEGIN ATOMIC` body, or Postgres parentheses. A MySQL

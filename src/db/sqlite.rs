@@ -34,8 +34,9 @@ use super::access::Access;
 use super::{QueryResult, ROW_CAP, Relation};
 use anyhow::{Context, Result};
 use sqlx::{
-    AssertSqlSafe, Executor, Row, SqlSafeStr, Statement, sqlite::SqliteConnectOptions,
-    sqlite::SqlitePoolOptions, sqlite::SqliteRow,
+    AssertSqlSafe, Executor, Row, SqlSafeStr, Sqlite, SqliteConnection, Statement,
+    pool::PoolConnection, sqlite::SqliteConnectOptions, sqlite::SqlitePoolOptions,
+    sqlite::SqliteRow,
 };
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -135,7 +136,24 @@ impl SqliteDb {
         // one connection for the statement and for describing it after: a
         // pooled one each would put the description on a connection that
         // never saw the session's temp tables or ATTACHes
-        let mut conn = self.pool.acquire().await.context("opening the file")?;
+        let mut conn = self.acquire().await?;
+        self.query_on(&mut conn, sql, cancel, deadline).await
+    }
+
+    /// A connection of the pool's own, for statements that must all run on
+    /// one; see `Db::session`.
+    pub async fn acquire(&self) -> Result<PoolConnection<Sqlite>> {
+        self.pool.acquire().await.context("opening the file")
+    }
+
+    /// `sql` on `conn`.
+    pub async fn query_on(
+        &self,
+        conn: &mut SqliteConnection,
+        sql: &str,
+        cancel: &CancellationToken,
+        deadline: Duration,
+    ) -> Result<QueryResult> {
         let mut rows = sqlx::query(AssertSqlSafe(sql.to_owned())).fetch(&mut *conn);
         // Rows nothing will keep are simply not stepped for, whatever the
         // access: SQLite makes every change of a statement with RETURNING
