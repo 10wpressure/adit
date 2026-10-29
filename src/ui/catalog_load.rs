@@ -281,18 +281,23 @@ pub(super) fn spawn_catalog_view(
 
 /// Which connection reaches `database` on `profile`.
 ///
-/// The profile's own connection where it is already bound to that
-/// database or the engine is not bound at all; the secondary one
-/// otherwise. The one rule for every reader of a table — opening it, the
+/// An open secondary connection first, even if the profile's own went idle.
+/// Otherwise the profile's own where it is bound to that database or the
+/// engine is not bound at all; the secondary one otherwise.
+/// The one rule for every reader of a table — opening it, the
 /// picker's preview, `s` and `S` — so none of them can ask the bound
 /// database about a table of the same name in another.
 pub(super) fn which_connection(app: &App, profile: &str, database: &str) -> String {
+    let secondary = crate::conn::conn_key(profile, Some(database));
+    if app.dbs.contains_key(&secondary) {
+        return secondary;
+    }
     let bound = app
         .dbs
         .get(profile)
         .and_then(|d| d.connected_database().map(str::to_owned));
     match bound {
-        Some(b) if b != database => crate::conn::conn_key(profile, Some(database)),
+        Some(b) if b != database => secondary,
         _ => profile.to_owned(),
     }
 }

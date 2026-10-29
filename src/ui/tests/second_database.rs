@@ -142,6 +142,55 @@ async fn structure_of_a_table_in_another_database_asks_that_database() {
     assert!(a.result_error.is_some(), "{}", a.status);
 }
 
+#[tokio::test]
+async fn an_idle_profile_keeps_its_open_secondary_database_reachable() {
+    for action in ["\r", "s", "S", " fwidgets"] {
+        let mut a = bound();
+        a.dbs.insert(
+            "pg-dev/other".into(),
+            Arc::new(Db::postgres_offline("other")),
+        );
+        a.index
+            .insert("pg-dev/other".into(), a.index["pg-dev"].clone());
+        on_widgets(&mut a);
+        apply_t(&mut a, Msg::Closed(vec!["pg-dev".into()], ClosedBy::Idle));
+        let reg = Arc::new(Mutex::new(crate::conn::Registry::new(
+            crate::config::Config::default(),
+        )));
+        let (tx, mut rx) = mpsc::channel::<Msg>(8);
+
+        for ch in action.chars() {
+            keys::handle_key(&mut a, key_for(ch), &reg, &tx);
+        }
+
+        match action {
+            "\r" => {
+                assert_eq!(a.active, "pg-dev/other", "{}", a.status);
+                assert!(a.sql().contains("\"public\".\"widgets\""), "{}", a.sql());
+                assert!(a.running.is_some(), "{}", a.status);
+            }
+            " fwidgets" => {
+                assert_eq!(a.selected_preview(), Some(widgets()));
+                preview_due(&mut a);
+                assert_eq!(a.preview_fetching, Some(widgets()), "{}", a.status);
+                let screen = render(&mut a, 120, 30);
+                assert!(!screen.contains("is not open"), "{screen}");
+            }
+            _ => {
+                assert!(a.busy, "{action}: {}", a.status);
+                let msg = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                    .await
+                    .expect("no catalog reply")
+                    .expect("a message");
+                let Msg::Work(origin, Work::Catalogue(_)) = msg else {
+                    panic!("expected a catalog reply");
+                };
+                assert_eq!(origin.profile, "pg-dev/other", "{action}");
+            }
+        }
+    }
+}
+
 /// Opening a table in another database moves the editor to that
 /// database's connection, and has to put the profile's own buffer away
 /// first. It used to carry it along, so back on pg-dev its text was gone.
