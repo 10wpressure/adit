@@ -519,44 +519,42 @@ async fn count_rows(db: &Db, sql: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// A black-holed endpoint must fail with a timeout, not hang forever.
+/// A silent peer must fail at the client deadline, not with a network error.
 async fn timeout_phase() -> bool {
     use std::time::{Duration, Instant};
     use tokio_util::sync::CancellationToken;
 
-    // 192.0.2.1 is TEST-NET-1: it black-holes rather than refusing, which is
-    // what a dropped VPN route looks like. A 2s deadline here, with no outer
-    // guard, so only our own timeout can end this. The client is built
-    // without `Db::clickhouse`, which now asks the server something while
-    // opening and would wait out its own deadline before this one is tried.
-    let Ok(db) = adit::db::clickhouse::ClickHouseDb::connect(
-        "http://192.0.2.1:8123",
-        dev_creds(),
-        Access::ReadWrite,
-    ) else {
-        println!("  timeout:     FAIL (the client could not be built)");
-        return false;
-    };
-    let deadline = Duration::from_secs(2);
-    let t0 = Instant::now();
-    let r = db
-        .query_cancellable(
-            "SELECT 1",
-            "adit-timeout-check",
-            &CancellationToken::new(),
-            deadline,
-        )
-        .await;
-    let took = t0.elapsed();
-
-    let ok = r.is_err() && took < deadline + Duration::from_millis(500);
-    println!(
-        "  timeout:     {} (our own deadline fired in {:?}: {})",
-        if ok { "PASS" } else { "FAIL" },
-        took,
-        r.err().map_or_else(|| "no error".into(), |e| e.to_string())
-    );
-    ok
+    super::silent_peer(async |addr| {
+        // skip the opening ping so this tests the query's own deadline
+        let db = adit::db::clickhouse::ClickHouseDb::connect(
+            &format!("http://{addr}"),
+            dev_creds(),
+            Access::ReadWrite,
+        )?;
+        let deadline = Duration::from_secs(2);
+        let t0 = Instant::now();
+        let r = db
+            .query_cancellable(
+                "SELECT 1",
+                "adit-timeout-check",
+                &CancellationToken::new(),
+                deadline,
+            )
+            .await;
+        let took = t0.elapsed();
+        let why = r.err().map_or_else(|| "no error".into(), |e| e.to_string());
+        let ok = why == "timed out after 2s" && took < deadline + Duration::from_millis(500);
+        println!(
+            "  timeout:     {} (our own deadline fired in {took:?}: {why})",
+            if ok { "PASS" } else { "FAIL" },
+        );
+        Ok(ok)
+    })
+    .await
+    .unwrap_or_else(|why| {
+        println!("  timeout:     FAIL ({why:#})");
+        false
+    })
 }
 
 async fn count_running(db: &Db, id: &str) -> Result<usize> {
@@ -567,4 +565,16 @@ async fn count_running(db: &Db, id: &str) -> Result<usize> {
         .and_then(|c| c.first())
         .and_then(|v| v.parse().ok())
         .unwrap_or(0))
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    #[tokio::test]
+    async fn a_silent_query_hits_the_client_deadline() {
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(4), super::timeout_phase())
+                .await
+                .expect("query probe exceeded the outer guard")
+        );
+    }
 }

@@ -420,8 +420,7 @@ async fn connect_failures() -> Result<String> {
     Ok("refused in under 2s and named · 28P01 / 28000 on a wrong password, kept when the message quotes it · an unanswering host times out connecting · a second database is named in its own error · read-write ClickHouse answers before it opens".into())
 }
 
-/// TEST-NET-1 black-holes rather than refusing, so only the deadline ends
-/// this, and it has to say that is what happened.
+/// A silent peer must fail at the client deadline and name that timeout.
 async fn unanswering() -> Result<()> {
     use adit::db::access::Access;
     use std::time::{Duration, Instant};
@@ -429,22 +428,28 @@ async fn unanswering() -> Result<()> {
     let deadline = Duration::from_secs(2);
     let creds = super::dev_creds();
     let t0 = Instant::now();
-    let pg = adit::db::postgres::PgDb::connect(
-        "postgres://192.0.2.1:5432/adit_dev",
-        creds,
-        deadline,
-        Access::ReadOnly,
-    )
-    .await
-    .err();
-    let my = adit::db::mysql::MySqlDb::connect(
-        "mysql://192.0.2.1:3306/adit_dev",
-        creds,
-        deadline,
-        Access::ReadOnly,
-    )
-    .await
-    .err();
+    let pg = super::silent_peer(async |addr| {
+        Ok(adit::db::postgres::PgDb::connect(
+            &format!("postgres://{addr}/adit_dev"),
+            creds,
+            deadline,
+            Access::ReadOnly,
+        )
+        .await
+        .err())
+    })
+    .await?;
+    let my = super::silent_peer(async |addr| {
+        Ok(adit::db::mysql::MySqlDb::connect(
+            &format!("mysql://{addr}/adit_dev"),
+            creds,
+            deadline,
+            Access::ReadOnly,
+        )
+        .await
+        .err())
+    })
+    .await?;
     let took = t0.elapsed();
     for (name, e) in [("postgres", pg), ("mysql", my)] {
         let why = e.map(|e| format!("{e:#}")).unwrap_or_default();
@@ -1506,4 +1511,15 @@ async fn batch() -> Result<String> {
     );
     let _ = std::fs::remove_file(&counter);
     Ok("one password run for three statements (control: one per call); a failure does not stop the rest".into())
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    #[tokio::test]
+    async fn silent_connections_hit_the_client_deadlines() {
+        tokio::time::timeout(std::time::Duration::from_secs(6), super::unanswering())
+            .await
+            .expect("connect probes exceeded the outer guard")
+            .unwrap();
+    }
 }

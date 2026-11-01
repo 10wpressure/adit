@@ -17,6 +17,27 @@ pub mod types;
 
 use adit::config::{Backend, Config, Profile};
 
+async fn silent_peer<T>(
+    probe: impl AsyncFnOnce(std::net::SocketAddr) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    use anyhow::Context;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("binding a silent loopback peer")?;
+    let probe = probe(listener.local_addr()?);
+    tokio::pin!(probe);
+    let mut held = Vec::new();
+    loop {
+        tokio::select! {
+            result = &mut probe => return result,
+            accepted = listener.accept() => {
+                // keep sockets open so only the client's deadline ends the probe
+                held.push(accepted.context("accepting a probe connection")?.0);
+            }
+        }
+    }
+}
+
 pub const CH_URL: &str = "http://127.0.0.1:18123";
 pub const PG_URL: &str = "postgres://adit:adit@127.0.0.1:15432/adit_dev";
 pub const MY_URL: &str = "mysql://adit:adit@127.0.0.1:13306/adit_dev?ssl-mode=REQUIRED";
@@ -92,5 +113,45 @@ pub fn dev_creds() -> adit::db::Creds<'static> {
         user: "adit",
         password: "adit",
         database: "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+    use tokio::{io::AsyncReadExt, net::TcpStream, time::timeout};
+
+    #[tokio::test]
+    async fn silent_peers_close_on_success_failure_and_cancellation() {
+        for outcome in ["success", "failure", "cancellation"] {
+            let mut target = None;
+            let mut stream = None;
+            let result = timeout(
+                Duration::from_secs(1),
+                super::silent_peer(async |addr| {
+                    target = Some(addr);
+                    stream = Some(TcpStream::connect(addr).await?);
+                    // let the listener accept before the probe finishes
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    match outcome {
+                        "success" => Ok(()),
+                        "failure" => anyhow::bail!("probe failed"),
+                        _ => std::future::pending().await,
+                    }
+                }),
+            )
+            .await;
+            match outcome {
+                "success" => result.unwrap().unwrap(),
+                "failure" => assert_eq!(result.unwrap().unwrap_err().to_string(), "probe failed"),
+                _ => assert!(result.is_err()),
+            }
+            assert!(TcpStream::connect(target.unwrap()).await.is_err());
+            let mut byte = [0];
+            let closed = timeout(Duration::from_secs(1), stream.unwrap().read(&mut byte))
+                .await
+                .expect("accepted connection was left open");
+            assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+        }
     }
 }
