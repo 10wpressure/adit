@@ -166,6 +166,10 @@ that a query cannot start later. Bound confirmation attempts and retain query
 identity when the outcome is unknown. Define best-effort cleanup on quit and
 connection loss without promising that every network failure is cancellable.
 
+On TUI exit, query cancellation and closing pools each get `SHUTDOWN_GRACE`
+(2s). Pools close concurrently under one deadline; connections still unclosed
+are named on stderr after the terminal is restored.
+
 Test server process disappearance for confirmed cancellation, denied/timeout
 cancellation, reconnect races, unreachable hosts, slow consumers and oversized
 rows. PostgreSQL and MySQL cancel by connection (`pg_cancel_backend`, `KILL

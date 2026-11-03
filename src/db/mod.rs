@@ -135,7 +135,7 @@ impl Budget {
 /// Client-side deadline. We cancel and kill when this elapses.
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Bounded wait for the kill we issue while shutting down.
+/// Bounded wait for cancelling queries or closing connections on exit.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 /// Name and type of each column, as the grid and the CLI carry them.

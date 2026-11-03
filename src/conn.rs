@@ -754,14 +754,14 @@ impl Registry {
         (stale, closing)
     }
 
-    /// Close everything, on the way out.
-    pub async fn close_all(&mut self) {
-        close_each(self.take_all()).await;
+    /// Close everything on exit, returning names that outlasted the grace period.
+    pub async fn close_all(&mut self) -> Vec<String> {
+        close_on_exit(self.take_all()).await
     }
 
-    pub fn take_all(&mut self) -> Vec<Arc<Db>> {
+    pub fn take_all(&mut self) -> Vec<(String, Arc<Db>)> {
         self.pending.clear();
-        self.open.drain().map(|(_, e)| e.db).collect()
+        self.open.drain().map(|(name, e)| (name, e.db)).collect()
     }
 }
 
@@ -810,6 +810,21 @@ async fn close_each(dbs: Vec<Arc<Db>>) {
     for db in dbs {
         db.close().await;
     }
+}
+
+async fn close_on_exit(dbs: Vec<(String, Arc<Db>)>) -> Vec<String> {
+    let until = tokio::time::Instant::now() + crate::db::SHUTDOWN_GRACE;
+    let closing = dbs.into_iter().map(|(name, db)| async move {
+        tokio::time::timeout_at(until, db.close())
+            .await
+            .err()
+            .map(|_| name)
+    });
+    futures::future::join_all(closing)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// [`Registry::acquire`] over the shared lock, held only to take a ticket
@@ -869,9 +884,9 @@ pub async fn close_idle(reg: &Mutex<Registry>, older_than: Duration) -> Vec<Stri
 }
 
 /// [`Registry::close_all`] over the shared lock.
-pub async fn close_all(reg: &Mutex<Registry>) {
+pub async fn close_all(reg: &Mutex<Registry>) -> Vec<String> {
     let closing = reg.lock().await.take_all();
-    close_each(closing).await;
+    close_on_exit(closing).await
 }
 
 /// [`Registry::adopt`] over the shared lock, with the rows the new config
@@ -942,6 +957,50 @@ fn scrubbed(e: anyhow::Error, secrets: &[String]) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closing_all_is_bounded_while_connections_are_checked_out() {
+        for shared in [true, false] {
+            let busy = Arc::new(
+                Db::sqlite("sqlite::memory:", Access::ReadWrite)
+                    .await
+                    .unwrap(),
+            );
+            let other = Arc::new(
+                Db::sqlite("sqlite::memory:", Access::ReadWrite)
+                    .await
+                    .unwrap(),
+            );
+            let healthy = Arc::new(
+                Db::sqlite("sqlite::memory:", Access::ReadWrite)
+                    .await
+                    .unwrap(),
+            );
+            let held = (
+                busy.session().await.unwrap(),
+                other.session().await.unwrap(),
+            );
+            let mut reg = Registry::new(Config::default());
+            reg.insert("busy", busy.clone());
+            reg.insert("busy/other", other.clone());
+            reg.insert("healthy", healthy.clone());
+            let bound = crate::db::SHUTDOWN_GRACE + Duration::from_millis(500);
+            let finished = if shared {
+                let reg = Mutex::new(reg);
+                tokio::time::timeout(bound, close_all(&reg)).await
+            } else {
+                tokio::time::timeout(bound, reg.close_all()).await
+            };
+            drop(held);
+            let mut unfinished = finished.expect("closing all exceeded the shutdown grace");
+            unfinished.sort();
+            assert_eq!(unfinished, ["busy", "busy/other"]);
+            assert!(
+                healthy.query("SELECT 1").await.is_err(),
+                "healthy pool left open"
+            );
+        }
+    }
 
     /// The backstop, apart from `redact_url`: a library quoting a secret
     /// in its own words still does not get it out, and an error with no

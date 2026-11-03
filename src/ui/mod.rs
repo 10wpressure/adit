@@ -1119,7 +1119,12 @@ pub async fn run(
     {
         eprintln!("adit: on exit, {why}");
     }
-    crate::conn::close_all(&reg).await;
+    for name in crate::conn::close_all(&reg).await {
+        eprintln!(
+            "adit: on exit, close of {name:?} unconfirmed after {:?}",
+            crate::db::SHUTDOWN_GRACE
+        );
+    }
     Ok(())
 }
 
