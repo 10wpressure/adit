@@ -20,6 +20,16 @@ pub struct MySqlDb {
     in_flight: super::InFlight<u64>,
 }
 
+async fn set_timeout(conn: &mut MySqlConnection) -> Result<(), sqlx::Error> {
+    sqlx::query(AssertSqlSafe(format!(
+        "SET SESSION max_execution_time = {}",
+        super::QUERY_TIMEOUT.as_millis()
+    )))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 impl MySqlDb {
     /// These servers commonly require TLS while presenting a self-signed
     /// certificate that Rust's TLS stack rejects, so callers usually want
@@ -68,12 +78,17 @@ impl MySqlDb {
         }
         // the first connection proves the server is there; the pool opens
         // its own on first use
-        let first: MySqlConnection =
+        let mut first: MySqlConnection =
             super::first_connection(&opts, deadline, url, creds.database).await?;
+        tokio::time::timeout(deadline, set_timeout(&mut first))
+            .await
+            .context("timed out setting MySQL server deadline")?
+            .context("setting MySQL server deadline")?;
         let _ = first.close().await;
         let pool = MySqlPoolOptions::new()
             .max_connections(4)
             .acquire_timeout(deadline)
+            .after_connect(|conn, _| Box::pin(set_timeout(conn)))
             .connect_lazy_with(opts);
         Ok(Self {
             pool,

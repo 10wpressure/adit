@@ -46,6 +46,8 @@ impl PgDb {
         if !creds.database.is_empty() {
             opts = opts.database(creds.database);
         }
+        // the server's deadline survives a vanished client
+        opts = opts.options([("statement_timeout", super::QUERY_TIMEOUT.as_millis())]);
         // the first connection proves the server is there and answers the
         // one question asked at open; the pool opens its own on first use
         let mut first: PgConnection =

@@ -170,6 +170,13 @@ On TUI exit, query cancellation and closing pools each get `SHUTDOWN_GRACE`
 (2s). Pools close concurrently under one deadline; connections still unclosed
 are named on stderr after the terminal is restored.
 
+Postgres sessions start with `statement_timeout` and MySQL sessions with
+`max_execution_time` equal to `QUERY_TIMEOUT` (30s), so the server also has a
+deadline when the client disappears. MySQL applies this only to read-only
+`SELECT` statements outside stored programs. These are session defaults set
+when each connection opens; a user's later `SET` on that connection can override
+them.
+
 Test server process disappearance for confirmed cancellation, denied/timeout
 cancellation, reconnect races, unreachable hosts, slow consumers and oversized
 rows. PostgreSQL and MySQL cancel by connection (`pg_cancel_backend`, `KILL

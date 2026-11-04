@@ -81,6 +81,7 @@ pub async fn query_check() -> Result<()> {
     report("group", read_only_group().await, &mut failures);
     report("types", super::types::types().await, &mut failures);
     report("connect", connect_failures().await, &mut failures);
+    report("server limit", server_timeouts().await, &mut failures);
     report("exit codes", codes().await, &mut failures);
 
     ensure!(failures == 0, "{failures} check(s) failed");
@@ -1511,6 +1512,64 @@ async fn batch() -> Result<String> {
     );
     let _ = std::fs::remove_file(&counter);
     Ok("one password run for three statements (control: one per call); a failure does not stop the rest".into())
+}
+
+async fn server_timeouts() -> Result<String> {
+    use std::time::{Duration, Instant};
+
+    let mut reg = adit::conn::Registry::new(dev_config());
+    let expected = adit::db::QUERY_TIMEOUT.as_millis().to_string();
+    for (profile, setting, shorter, slow, code, message) in [
+        (
+            "pg-dev",
+            "SELECT setting FROM pg_settings WHERE name = 'statement_timeout'",
+            "SET statement_timeout = 250",
+            "SELECT pg_sleep(2)",
+            "57014",
+            "statement timeout",
+        ),
+        (
+            "my-dev",
+            "SELECT @@session.max_execution_time",
+            "SET SESSION max_execution_time = 250",
+            "SELECT 1 FROM types_mixed WHERE SLEEP(2) = 0 LIMIT 1",
+            "HY000",
+            "maximum statement execution time exceeded",
+        ),
+    ] {
+        let db = reg.acquire(profile).await?;
+        let mut sessions = Vec::new();
+        for _ in 0..4 {
+            sessions.push(db.session().await?);
+        }
+        for session in &mut sessions {
+            let got = session.query(setting).await?;
+            ensure!(
+                got.rows == [vec![expected.clone()]],
+                "{profile}: server timeout is {:?}, expected {expected} ms on every connection",
+                got.rows
+            );
+        }
+        let session = &mut sessions[0];
+        session.query(shorter).await?;
+        let t0 = Instant::now();
+        let why = session.query(slow).await.err().ok_or_else(|| {
+            anyhow::anyhow!("{profile}: the server let a two-second query finish")
+        })?;
+        let why = adit::db::ServerError::from_error(&why);
+        ensure!(
+            why.code.as_deref() == Some(code) && why.message.contains(message),
+            "{profile}: no server timeout error: {why:?}"
+        );
+        ensure!(
+            t0.elapsed() < Duration::from_secs(1),
+            "{profile}: the user's shorter timeout was not applied promptly"
+        );
+        session.query("SELECT 1").await?;
+        drop(sessions);
+        db.close().await;
+    }
+    Ok("30s on all four connections per engine · a shorter SET wins with a server error · session still usable".into())
 }
 
 #[cfg(test)]
