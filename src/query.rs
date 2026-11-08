@@ -546,6 +546,76 @@ async fn outcome(cfg: Config, args: Args) -> Outcome {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "requires the optional MariaDB fixture; mise run mariadb-check"]
+    async fn mariadb_cli_reads_refuses_writes_and_keeps_blocks_together() {
+        let mut cfg = Config::default();
+        cfg.profiles.insert(
+            "maria".into(),
+            adit::config::Profile {
+                backend: adit::config::Backend::MySql,
+                url: "mysql://adit:adit@127.0.0.1:13307/adit_dev?ssl-mode=DISABLED".into(),
+                read_only: Some(false),
+                ..adit::config::Profile::default()
+            },
+        );
+        cfg.default_access = adit::config::DefaultAccess::ReadWrite;
+        let run = |sql: &str, writes: bool| {
+            execute(
+                cfg.clone(),
+                Args {
+                    profile: Some("maria".into()),
+                    format: Format::Json,
+                    sql: Source::Literal(sql.to_owned()),
+                    allow_writes: writes,
+                    batch: true,
+                    groups: Vec::new(),
+                },
+            )
+        };
+        let setup = run(
+            "DROP TABLE IF EXISTS adit_maria_probe; CREATE TABLE adit_maria_probe (a int)",
+            true,
+        )
+        .await;
+        assert_eq!(setup.code, OK, "{}", setup.data);
+        for sql in [
+            "INSERT INTO adit_maria_probe VALUES (1)",
+            "UPDATE adit_maria_probe SET a = 2",
+            "DELETE FROM adit_maria_probe",
+            "DROP TABLE adit_maria_probe",
+            "BEGIN NOT ATOMIC COMMIT; SET SESSION TRANSACTION READ WRITE; START TRANSACTION; INSERT INTO adit_maria_probe VALUES (3); COMMIT; END",
+            "SET STATEMENT tx_read_only=0 FOR INSERT INTO adit_maria_probe VALUES (4)",
+        ] {
+            let denied = run(sql, false).await;
+            assert_eq!(denied.code, QUERY_FAILED, "{sql}: {}", denied.data);
+        }
+        let read = run("SELECT count(*) FROM adit_maria_probe", false).await;
+        assert_eq!(read.code, OK, "{}", read.data);
+        let json: serde_json::Value = serde_json::from_str(&read.data).unwrap();
+        assert_eq!(json["statements"][0]["rows"][0][0], "0");
+        let writes = run("INSERT INTO adit_maria_probe VALUES (1); \
+            IF (0) THEN SELECT 1; DELETE FROM adit_maria_probe; END IF; \
+            CASE WHEN 0 THEN SELECT 1; DELETE FROM adit_maria_probe; ELSE SELECT 2; END CASE; \
+            WHILE 0 DO SELECT 1; DELETE FROM adit_maria_probe; END WHILE; \
+            REPEAT IF (0) THEN SELECT 1; DELETE FROM adit_maria_probe; END IF; UNTIL 1 END REPEAT; \
+            BEGIN; INSERT INTO adit_maria_probe VALUES (2); ROLLBACK; SELECT count(*) FROM adit_maria_probe", true).await;
+        assert_eq!(writes.code, OK, "{}", writes.data);
+        let json: serde_json::Value = serde_json::from_str(&writes.data).unwrap();
+        assert_eq!(
+            json["statements"].as_array().unwrap().last().unwrap()["rows"][0][0],
+            "1"
+        );
+        let stopped = run("LOOP SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'stop'; DELETE FROM adit_maria_probe; END LOOP; SELECT count(*) FROM adit_maria_probe", true).await;
+        assert_eq!(stopped.code, QUERY_FAILED, "{}", stopped.data);
+        let json: serde_json::Value = serde_json::from_str(&stopped.data).unwrap();
+        assert_eq!(json["failed"], 1);
+        assert_eq!(json["statements"][0]["error"]["code"], "45000");
+        assert_eq!(json["statements"][1]["rows"][0][0], "1");
+        let cleaned = run("DROP TABLE adit_maria_probe", true).await;
+        assert_eq!(cleaned.code, OK, "{}", cleaned.data);
+    }
+
     fn argv(rest: &[&str]) -> Vec<String> {
         std::iter::once("adit".to_string())
             .chain(std::iter::once("query".to_string()))

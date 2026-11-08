@@ -48,7 +48,7 @@
 //!   transaction is three statements still.
 //! - MySQL, which no client counts: the `mysql` client needs `DELIMITER`
 //!   for a stored program. In a `CREATE PROCEDURE`, `FUNCTION`, `TRIGGER`
-//!   or `EVENT`, an `ALTER EVENT`, or MariaDB's top-level `BEGIN NOT ATOMIC`,
+//!   or `EVENT`, an `ALTER EVENT`, or a MariaDB top-level compound statement,
 //!   each compound statement — `BEGIN`,
 //!   `CASE`, `IF`, `LOOP`, `WHILE`, `REPEAT` — opens what its own `END`
 //!   closes, and a `;` ends the statement only outside all of them. The
@@ -61,6 +61,9 @@
 //!     after `TABLE` & co. is no `IF`, and `REPEAT(` is the function
 //!   - a `THEN` or `ELSE` belongs to an open `IF` or `CASE`, `ELSEIF` to
 //!     an `IF`, `UNTIL` to a `REPEAT`
+//!
+//!   MariaDB may start with `IF`, `CASE`, `LOOP`, `WHILE`, `REPEAT`, or
+//!   `BEGIN NOT ATOMIC`; a plain `BEGIN` is still a transaction.
 //!
 //!   A count that goes wrong — something closed that was not open, a
 //!   `THEN` that belongs to nothing — may have split inside the body, so
@@ -565,7 +568,10 @@ impl Body {
                 let exists = self.prev.as_deref().is_some_and(names_an_object);
                 self.pending = Some(Pending::If { at_start, exists });
             }
-            "repeat" => self.pending = Some(Pending::Repeat),
+            "repeat" => {
+                self.pending = Some(Pending::Repeat);
+                self.start = true;
+            }
             // a name where a name goes: `SELECT 2 AS begin` runs in a body
             "begin" if !at_start && self.names_go_here() => {}
             "begin" => {
@@ -625,6 +631,14 @@ impl My {
             My::Start if w == "create" => My::Create,
             My::Start if w == "alter" => My::Alter,
             My::Start if w == "begin" => My::Begin,
+            My::Start if matches!(w, "if" | "case" | "loop" | "while" | "repeat") => {
+                let mut body = Body {
+                    start: true,
+                    ..Body::default()
+                };
+                body.word(w);
+                My::Program(body)
+            }
             My::Begin if w == "not" => My::BeginNot,
             My::BeginNot if w == "atomic" => {
                 let mut body = Body::default();
@@ -1152,6 +1166,12 @@ mod tests {
             "BEGIN NOT ATOMIC DECLARE i INT DEFAULT 0; \
              WHILE i < 2 DO SET i = i + 1; END WHILE; \
              SELECT CASE WHEN i = 2 THEN 'a;b' ELSE 'c' END; END",
+            "IF (0) THEN SELECT 1; DELETE FROM t; END IF",
+            "CASE WHEN 1 THEN SELECT 1; ELSE DELETE FROM t; END CASE",
+            "WHILE 0 DO SELECT 1; DELETE FROM t; END WHILE",
+            "LOOP SELECT 1; DELETE FROM t; END LOOP",
+            "REPEAT SELECT 1; DELETE FROM t; UNTIL 1 END REPEAT",
+            "REPEAT IF (0) THEN SELECT 1; DELETE FROM t; END IF; UNTIL 1 END REPEAT",
         ] {
             assert_eq!(
                 my(&format!("{block}; SELECT 2")),

@@ -16,19 +16,36 @@ use tokio_util::sync::CancellationToken;
 pub struct MySqlDb {
     pool: sqlx::MySqlPool,
     access: Access,
+    mariadb: bool,
     /// the connection serving each running query, for `kill`
     in_flight: super::InFlight<u64>,
     pub(super) session: tokio::sync::Mutex<Option<super::SessionState>>,
 }
 
-async fn set_timeout(conn: &mut MySqlConnection) -> Result<(), sqlx::Error> {
-    sqlx::query(AssertSqlSafe(format!(
-        "SET SESSION max_execution_time = {}",
-        super::QUERY_TIMEOUT.as_millis()
-    )))
-    .execute(conn)
-    .await?;
+async fn set_timeout(conn: &mut MySqlConnection, mariadb: bool) -> Result<(), sqlx::Error> {
+    let (variable, limit) = if mariadb {
+        ("max_statement_time", super::QUERY_TIMEOUT.as_secs())
+    } else {
+        ("max_execution_time", super::QUERY_TIMEOUT.as_secs() * 1000)
+    };
+    sqlx::query(AssertSqlSafe(format!("SET SESSION {variable} = {limit}")))
+        .execute(conn)
+        .await?;
     Ok(())
+}
+
+async fn server_deadline(conn: &mut MySqlConnection) -> Result<bool, sqlx::Error> {
+    match set_timeout(conn, false).await {
+        Ok(()) => Ok(false),
+        Err(sqlx::Error::Database(e))
+            if e.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                .is_some_and(|e| e.number() == 1193) =>
+        {
+            set_timeout(conn, true).await?;
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 impl MySqlDb {
@@ -81,7 +98,7 @@ impl MySqlDb {
         // its own on first use
         let mut first: MySqlConnection =
             super::first_connection(&opts, deadline, url, creds.database).await?;
-        tokio::time::timeout(deadline, set_timeout(&mut first))
+        let mariadb = tokio::time::timeout(deadline, server_deadline(&mut first))
             .await
             .context("timed out setting MySQL server deadline")?
             .context("setting MySQL server deadline")?;
@@ -89,11 +106,12 @@ impl MySqlDb {
         let pool = MySqlPoolOptions::new()
             .max_connections(4)
             .acquire_timeout(deadline)
-            .after_connect(|conn, _| Box::pin(set_timeout(conn)))
+            .after_connect(move |conn, _| Box::pin(set_timeout(conn, mariadb)))
             .connect_lazy_with(opts);
         Ok(Self {
             pool,
             access,
+            mariadb,
             in_flight: super::InFlight::new(),
             session: tokio::sync::Mutex::new(None),
         })
@@ -115,7 +133,11 @@ impl MySqlDb {
     pub async fn verify_read_only(&self) -> Result<()> {
         let r = self
             .query_cancellable(
-                "SELECT @@transaction_read_only",
+                if self.mariadb {
+                    "SELECT @@tx_read_only"
+                } else {
+                    "SELECT @@transaction_read_only"
+                },
                 "",
                 &CancellationToken::new(),
                 super::QUERY_TIMEOUT,
@@ -129,7 +151,7 @@ impl MySqlDb {
             .map_or("", String::as_str);
         anyhow::ensure!(
             got == "1",
-            "statements run with @@transaction_read_only={got:?}; refusing to open a read-only connection"
+            "statements run with read-only={got:?}; refusing to open a read-only connection"
         );
         Ok(())
     }
@@ -216,6 +238,11 @@ impl MySqlDb {
         let _held = self.in_flight.hold(query_id, conn_id);
 
         let read = async {
+            if self.mariadb && self.access.is_read_only() {
+                // MariaDB prepares compound commands that can COMMIT and lift the guard.
+                conn.prepare(AssertSqlSafe(format!("EXPLAIN {sql}")).into_sql_str())
+                    .await.context("MariaDB read-only queries must be explainable; control and compound commands require read-write access")?;
+            }
             let prepared = {
                 let mut rows = sqlx::query(AssertSqlSafe(sql.to_owned())).fetch(&mut *conn);
                 self.take(conn_id, &mut rows).await
@@ -537,5 +564,77 @@ fn pad_hours(t: &str) -> String {
     match rest.split_once(':') {
         Some((h, tail)) if h.len() < 2 => format!("{sign}0{h}:{tail}"),
         _ => t.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MARIA: &str = "mysql://adit:adit@127.0.0.1:13307/adit_dev?ssl-mode=DISABLED";
+
+    #[tokio::test]
+    #[ignore = "requires the optional MariaDB fixture; mise run mariadb-check"]
+    async fn mariadb_deadlines_cover_initial_and_pooled_connections() {
+        let mut first = MySqlConnection::connect(MARIA).await.unwrap();
+        assert!(server_deadline(&mut first).await.unwrap());
+        let initial: f64 = sqlx::query_scalar("SELECT @@max_statement_time")
+            .fetch_one(&mut first)
+            .await
+            .unwrap();
+        assert_eq!(initial, super::super::QUERY_TIMEOUT.as_secs_f64());
+        first.close().await.unwrap();
+        let db = MySqlDb::connect(
+            MARIA,
+            super::super::Creds::default(),
+            super::super::QUERY_TIMEOUT,
+            Access::ReadWrite,
+        )
+        .await
+        .unwrap();
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(db.acquire(super::super::QUERY_TIMEOUT).await.unwrap());
+        }
+        for conn in &mut held {
+            let seconds: f64 = sqlx::query_scalar("SELECT @@max_statement_time")
+                .fetch_one(&mut **conn)
+                .await
+                .unwrap();
+            assert_eq!(seconds, super::super::QUERY_TIMEOUT.as_secs_f64());
+        }
+        let conn = &mut held[0];
+        sqlx::raw_sql("SET SESSION max_statement_time = 0.1")
+            .execute(&mut **conn)
+            .await
+            .unwrap();
+        let error = db
+            .query_on(
+                conn,
+                "SELECT SLEEP(2)",
+                "deadline",
+                &CancellationToken::new(),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap_err();
+        assert!(super::super::error::server_answered(&error), "{error:#}");
+        assert!(
+            super::super::ServerError::from_error(&error)
+                .message
+                .contains("max_statement_time"),
+            "{error:#}"
+        );
+        db.query_on(
+            conn,
+            "SELECT 1",
+            "reuse",
+            &CancellationToken::new(),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        drop(held);
+        db.close().await;
     }
 }

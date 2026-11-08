@@ -2,8 +2,9 @@
 //!
 //! Every mechanism below was measured against the `dev/compose.yaml`
 //! fixtures; `adit --readonly-check` re-runs those measurements. A client
-//! guard that inspects SQL text is deliberately absent: it would be a
-//! keyword filter dressed up as a permission.
+//! keyword filter is deliberately absent. MariaDB additionally requires
+//! the server to prepare EXPLAIN, refusing compound/control commands that
+//! could end the guard transaction before writing.
 
 /// What a connection is allowed to do. Two variants rather than a `bool`,
 /// so no call site can read the polarity backwards.

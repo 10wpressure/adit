@@ -283,8 +283,9 @@ Statements end at a `;` outside strings, quoted names, comments and Postgres `$$
 … END`, a Postgres `BEGIN ATOMIC` body, or Postgres parentheses — nor,
 on MySQL, inside a stored program's body, which no client counts (mysql
 itself needs `DELIMITER`): adit matches each `BEGIN`, `CASE`, `IF` and
-loop with its `END`. MariaDB's `BEGIN NOT ATOMIC … END` blocks use the
-same body tracking; a plain `BEGIN` still starts a transaction. Where the text leaves it unclear, as with `IF (…)
+loop with its `END`. MariaDB's top-level `BEGIN NOT ATOMIC`, `IF`, `CASE`,
+`LOOP`, `WHILE` and `REPEAT` blocks use the same body tracking; a plain
+`BEGIN` still starts a transaction. Where the text leaves it unclear, as with `IF (…)
 THEN` as the very first thing in a body, the program is refused before
 anything runs, and wrapping the body in `BEGIN … END` settles it. On MySQL
 a `/*! … */` comment is code, as the server runs it — mysqldump writes
@@ -293,6 +294,14 @@ one splits, as the `mysql` client splits it, unless it is in a stored
 program's body, as in a dumped trigger; MariaDB's `/*M! … */` stays a
 comment. Without
 `--batch`, more than one statement is refused rather than half-run.
+
+MariaDB uses the MySQL backend, with `max_statement_time` in seconds instead
+of MySQL's `max_execution_time` in milliseconds. In MariaDB read-only mode,
+the server must also accept `EXPLAIN` for the statement before it can run:
+ordinary `SELECT` and CTE reads work, while `SHOW`, `SET`, `CALL` and compound
+commands are refused. This prevents a compound command from committing the
+guard transaction and switching itself to writable. Catalog inspection uses
+queries that pass this check. Read-write access supports the compound commands.
 
 On MySQL, a statement the server will not prepare — `CREATE` or `DROP` of a
 procedure, function, trigger or event, or `HELP` — is sent again as plain

@@ -40,18 +40,18 @@ express *TLS on, verification off* as a distinct option rather than a vague
 Finding that out locally is much cheaper than finding it out against a
 production replica.
 
-## MariaDB splitter regression
+## MariaDB regression checks
 
 `mise run mariadb-check` starts the optional MariaDB 11.4 container and runs
-the ignored `mariadb_blocks_against_server` test. It uses a temporary table
-to prove that a `DELETE` inside a false branch stays inside its anonymous
-block, and checks ordinary transaction rollback. Default `cargo test` and
+the ignored `mariadb_` tests. They cover initial and pooled deadlines,
+CLI read-only refusal and allowed writes, compound escape attempts, block
+splitting and ordinary transaction rollback. Default `cargo test` and
 `mise run smoke` do not require this container.
 
-This tests the splitter through the native SQL driver. Adit's MySQL adapter
-currently fails to open MariaDB because its timeout setup sets MySQL's
-`max_execution_time`, which MariaDB rejects with error 1193. This check does
-not establish full MariaDB adapter support.
+The splitter test uses the native driver; the adapter tests also exercise
+`adit query`. MariaDB read-only queries must pass the server's `EXPLAIN`
+parser before execution, since its prepared compound commands can commit
+and change the session's access mode. These checks use MariaDB 11.4.
 
 Stop the optional container with
 `docker compose -f dev/compose.yaml --profile mariadb stop mariadb` from

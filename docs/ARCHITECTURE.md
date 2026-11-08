@@ -435,6 +435,14 @@ and `adit --readonly-check` re-runs those measurements.
 | ClickHouse | `readonly=2` as a client setting | every request, including the catalog and `KILL QUERY` |
 | PostgreSQL | `START TRANSACTION READ ONLY` | one transaction per statement |
 | MySQL | `SET SESSION TRANSACTION READ ONLY` plus a transaction | re-sent before every statement |
+| MariaDB | the MySQL guard plus server preparation of `EXPLAIN` | refuses non-explainable control/compound commands before execution |
+
+MariaDB uses `max_statement_time` in seconds on the initial connection and
+each pooled connection. The adapter tries it only when MySQL's
+`max_execution_time` is specifically an unknown variable; other errors fail
+the connection. Its read-only check uses `@@tx_read_only`, including on
+servers predating `transaction_read_only`. The EXPLAIN preflight runs inside
+the same cancellation and deadline scope as the statement.
 
 Three findings shaped that table:
 
@@ -705,11 +713,10 @@ connection is read-only for the same reasons in both.
   adit matches each compound statement with its `END` (`batch.rs` says
   how), and refuses a program it cannot match rather than split one
   inside its body; `--query-check` (`bodies`) has the server run one of
-  every kind. MariaDB's top-level `BEGIN NOT ATOMIC` enters the same body
-  counter, preserving its outer block; `BEGIN` alone remains a transaction.
-  `mise run mariadb-check` runs a splitter regression on an optional MariaDB
-  container through the native driver. Adapter compatibility is separate:
-  the current MySQL timeout setup uses a variable MariaDB does not support.
+  every kind. MariaDB's top-level `BEGIN NOT ATOMIC`, `IF`, `CASE`, `LOOP`,
+  `WHILE` and `REPEAT` enter the same body counter; `BEGIN` alone remains a
+  transaction. `mise run mariadb-check` tests the adapter and splitter against
+  an optional MariaDB container.
 - Values are strings, SQL NULL is JSON `null`, and a value adit cannot read
   is `null` with a caveat naming its column — never a stand-in that reads
   as data.
