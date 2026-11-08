@@ -71,6 +71,7 @@ pub async fn query_check() -> Result<()> {
 
     report("batch", batch().await, &mut failures);
     report("one conn", one_connection().await, &mut failures);
+    report("TUI session", tui_sessions().await, &mut failures);
     report("routines", routines().await, &mut failures);
     report("bodies", bodies().await, &mut failures);
     report("catalog", catalog().await, &mut failures);
@@ -1570,6 +1571,204 @@ async fn server_timeouts() -> Result<String> {
         db.close().await;
     }
     Ok("30s on all four connections per engine · a shorter SET wins with a server error · session still usable".into())
+}
+
+async fn tui_sessions() -> Result<String> {
+    use adit::db::{Access, Db, NotRun, QUERY_TIMEOUT, ServerError};
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    for db in [
+        Db::postgres(PG_URL, super::dev_creds(), Access::ReadWrite).await?,
+        Db::mysql(MY_URL, super::dev_creds(), Access::ReadWrite).await?,
+    ] {
+        let cancel = CancellationToken::new();
+        let run = |sql| db.query_session_cancellable(sql, "tui-check", &cancel, QUERY_TIMEOUT);
+        let (id, slow, running) = match &db {
+            Db::Postgres(_) => (
+                "SELECT pg_backend_pid()",
+                "SELECT pg_sleep(5) /* adit-tui-session */",
+                "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' \
+                 AND query LIKE 'SELECT pg_sleep(5)%adit-tui-session%'",
+            ),
+            _ => (
+                "SELECT CONNECTION_ID()",
+                "SELECT SLEEP(5) /* adit-tui-session */",
+                "SELECT count(*) FROM information_schema.processlist \
+                 WHERE info LIKE 'SELECT SLEEP(5)%adit-tui-session%'",
+            ),
+        };
+        run("DROP TABLE IF EXISTS adit_tui_tx").await?;
+        run("CREATE TABLE adit_tui_tx (a int)").await?;
+        let first = run(id).await?.rows;
+        for _ in 0..3 {
+            ensure!(
+                run(id).await?.rows == first,
+                "TUI statements changed connection"
+            );
+        }
+        run("BEGIN").await?;
+        run("INSERT INTO adit_tui_tx VALUES (1)").await?;
+        ensure!(
+            db.query("SELECT count(*) FROM adit_tui_tx").await?.rows[0][0] == "0",
+            "the catalog connection saw an uncommitted TUI write"
+        );
+        ensure!(
+            run("SELECT count(*) FROM adit_tui_tx").await?.rows[0][0] == "1",
+            "the TUI did not see its own uncommitted write"
+        );
+        ensure!(
+            run("SELECT * FROM adit_no_such_table").await.is_err(),
+            "the error probe succeeded"
+        );
+        run("ROLLBACK").await?;
+        ensure!(
+            run("SELECT count(*) FROM adit_tui_tx").await?.rows[0][0] == "0",
+            "ROLLBACK kept the write"
+        );
+        run("BEGIN").await?;
+        run("INSERT INTO adit_tui_tx VALUES (2)").await?;
+        run("COMMIT").await?;
+        ensure!(
+            db.query("SELECT count(*) FROM adit_tui_tx").await?.rows[0][0] == "1",
+            "COMMIT lost the write"
+        );
+
+        // A timeout loses the session; a follow-up cannot escape the transaction.
+        run("BEGIN").await?;
+        run("INSERT INTO adit_tui_tx VALUES (3)").await?;
+        ensure!(
+            db.query_session_cancellable(slow, "tui-timeout", &cancel, Duration::from_millis(100))
+                .await
+                .is_err(),
+            "the slow statement beat its deadline"
+        );
+        let after = run("INSERT INTO adit_tui_tx VALUES (4)")
+            .await
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("the lost session ran a follow-up"))?;
+        ensure!(
+            ServerError::from_error(&after).code.as_deref() == Some(NotRun::CODE),
+            "the lost session ran a follow-up: {after:#}"
+        );
+        ensure!(
+            db.query("SELECT count(*) FROM adit_tui_tx").await?.rows[0][0] == "1",
+            "a lost session kept uncommitted work"
+        );
+        ensure!(
+            db.query(running).await?.rows[0][0] == "0",
+            "the timed out statement is still running"
+        );
+        db.close().await;
+        let reopened = match &db {
+            Db::Postgres(_) => Db::postgres(PG_URL, super::dev_creds(), Access::ReadWrite).await?,
+            _ => Db::mysql(MY_URL, super::dev_creds(), Access::ReadWrite).await?,
+        };
+        tui_session_cancel(&reopened, slow, running).await?;
+        reopened.close().await;
+    }
+
+    tui_mysql_close().await?;
+    let db = Db::postgres(PG_URL, super::dev_creds(), Access::ReadWrite).await?;
+    db.query("DROP TABLE adit_tui_tx").await?;
+    db.close().await;
+    Ok("pg and mysql: shared connection, ROLLBACK after an error, COMMIT, catalog isolation, timeout/cancel lose session, close releases transaction and locks".into())
+}
+
+async fn tui_session_cancel(db: &adit::db::Db, slow: &str, running: &str) -> Result<()> {
+    use adit::db::{NotRun, QUERY_TIMEOUT, ServerError};
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    let cancel = CancellationToken::new();
+    for sql in ["BEGIN", "INSERT INTO adit_tui_tx VALUES (6)"] {
+        db.query_session_cancellable(sql, "tui-check", &cancel, QUERY_TIMEOUT)
+            .await?;
+    }
+    let pending = db.query_session_cancellable(slow, "tui-cancel", &cancel, QUERY_TIMEOUT);
+    tokio::pin!(pending);
+    let seen = async {
+        loop {
+            if db.query(running).await?.rows[0][0] == "1" {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        r = &mut pending => anyhow::bail!("the cancel probe finished before it was observed: {:?}", r?),
+        r = tokio::time::timeout(Duration::from_secs(3), seen) => r??,
+    }
+    cancel.cancel();
+    let r = tokio::time::timeout(Duration::from_secs(3), pending).await??;
+    ensure!(
+        r.cancelled && r.cancel_error.is_none(),
+        "cancel was not confirmed: {r:?}"
+    );
+    let after = db
+        .query_session_cancellable(
+            "COMMIT",
+            "tui-after-cancel",
+            &CancellationToken::new(),
+            QUERY_TIMEOUT,
+        )
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("a cancelled session ran COMMIT"))?;
+    ensure!(
+        ServerError::from_error(&after).code.as_deref() == Some(NotRun::CODE),
+        "cancel did not lose the session"
+    );
+    ensure!(
+        db.session_status() == Some("session lost · reconnect"),
+        "the lost session is not visible"
+    );
+    ensure!(
+        db.query(running).await?.rows[0][0] == "0",
+        "cancel left the server running"
+    );
+    ensure!(
+        db.query("SELECT count(*) FROM adit_tui_tx").await?.rows[0][0] == "1",
+        "cancel kept uncommitted work"
+    );
+    Ok(())
+}
+
+/// Explicitly closing a session must release its transactions and table locks.
+async fn tui_mysql_close() -> Result<()> {
+    use adit::db::{Access, Db, QUERY_TIMEOUT};
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    let db = Db::mysql(MY_URL, super::dev_creds(), Access::ReadWrite).await?;
+    let cancel = CancellationToken::new();
+    for sql in [
+        "LOCK TABLES adit_tui_tx WRITE",
+        "UNLOCK TABLES",
+        "BEGIN",
+        "INSERT INTO adit_tui_tx VALUES (5)",
+    ] {
+        db.query_session_cancellable(sql, "tui-close", &cancel, QUERY_TIMEOUT)
+            .await?;
+    }
+    tokio::time::timeout(Duration::from_secs(2), db.close()).await?;
+    let db = Db::mysql(MY_URL, super::dev_creds(), Access::ReadWrite).await?;
+    ensure!(
+        db.query("SELECT count(*) FROM adit_tui_tx").await?.rows[0][0] == "1",
+        "reconnect kept the open transaction"
+    );
+    db.query_session_cancellable(
+        "LOCK TABLES adit_tui_tx WRITE",
+        "tui-lock",
+        &cancel,
+        QUERY_TIMEOUT,
+    )
+    .await?;
+    tokio::time::timeout(Duration::from_secs(2), db.close()).await?;
+    let db = Db::mysql(MY_URL, super::dev_creds(), Access::ReadWrite).await?;
+    db.query("DROP TABLE adit_tui_tx").await?;
+    db.close().await;
+    Ok(())
 }
 
 #[cfg(test)]

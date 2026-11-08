@@ -729,7 +729,7 @@ impl Registry {
             .collect()
     }
 
-    /// Close whatever has been idle too long. Returns the names closed, for
+    /// Close idle read-only SQL and `ClickHouse` connections. Returns their names, for
     /// the status line: a connection that vanished silently and reopened
     /// silently is indistinguishable from one that was never closed, and the
     /// difference matters when a reopen is going to prompt for a password.
@@ -744,7 +744,10 @@ impl Registry {
         let stale: Vec<String> = self
             .open
             .iter()
-            .filter(|(_, e)| e.idle_since.is_some_and(|t| now - t >= older_than))
+            // shortcut: sqlx hides server transaction state; sweep writable sessions only when it exposes it.
+            .filter(|(_, e)| {
+                !e.db.keeps_session() && e.idle_since.is_some_and(|t| now - t >= older_than)
+            })
             .map(|(n, _)| n.clone())
             .collect();
         let closing = stale

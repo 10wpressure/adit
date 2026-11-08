@@ -95,7 +95,7 @@ pub(super) fn spawn_query(
     let (db, tx) = (db.clone(), tx.clone());
     tokio::spawn(async move {
         let mut out = match db
-            .query_cancellable(&sql, &id, &cancel, QUERY_TIMEOUT)
+            .query_session_cancellable(&sql, &id, &cancel, QUERY_TIMEOUT)
             .await
         {
             Ok(r) => Ok(r),
@@ -135,6 +135,10 @@ pub(super) fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
         app.status = "not connected · ⏎ a connection in the tree to open it".into();
         return;
     };
+    if db.keeps_session() && app.running.is_some() {
+        app.status = "SQL session is busy · wait for its query or esc to cancel it".into();
+        return;
+    }
     if let Some((old, tok)) = app.running.take() {
         tok.cancel(); // supersede whatever is in flight
         app.superseded.insert(old);

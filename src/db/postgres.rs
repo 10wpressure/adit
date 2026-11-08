@@ -23,6 +23,7 @@ pub struct PgDb {
     database: String,
     /// the backend serving each running query, for `kill`
     in_flight: super::InFlight<i32>,
+    pub(super) session: tokio::sync::Mutex<Option<super::SessionState>>,
 }
 
 impl PgDb {
@@ -66,6 +67,7 @@ impl PgDb {
             access,
             database,
             in_flight: super::InFlight::new(),
+            session: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -85,6 +87,7 @@ impl PgDb {
             access: Access::ReadOnly,
             database: database.to_owned(),
             in_flight: super::InFlight::new(),
+            session: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -133,6 +136,8 @@ impl PgDb {
     }
 
     pub async fn close(&self) {
+        let mut session = self.session.lock().await;
+        drop(session.take());
         self.pool.close().await;
     }
 
@@ -205,37 +210,43 @@ impl PgDb {
         }
 
         if !self.access.is_read_only() {
-            return self.run(conn, sql, query_id, cancel, deadline).await;
+            return self.run(conn, sql, query_id, cancel, deadline, None).await;
         }
 
         let mut tx = conn
             .begin_with(PG_BEGIN_READ_ONLY)
             .await
             .context("starting a read-only transaction")?;
-        let out = self.run(&mut tx, sql, query_id, cancel, deadline).await;
+        let out = self
+            .run(&mut tx, sql, query_id, cancel, deadline, None)
+            .await;
         // nothing was written, so a failure to roll back is not worth
         // replacing the query's own error with; dropping tx queues one too
         let _ = tx.rollback().await;
         out
     }
 
-    async fn run(
+    pub(super) async fn run(
         &self,
         conn: &mut PgConnection,
         sql: &str,
         query_id: &str,
         cancel: &CancellationToken,
         deadline: Duration,
+        pid: Option<i32>,
     ) -> Result<QueryResult> {
         // Postgres identifies a query by the backend serving it, so the id
         // comes from this connection rather than from the caller. Under the
         // read-only guard this doubles as the first statement of the
         // transaction, which is what freezes its access mode: after it,
         // SET TRANSACTION READ WRITE is refused.
-        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *conn)
-            .await
-            .context("reading backend pid")?;
+        let pid = match pid {
+            Some(pid) => pid,
+            None => sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *conn)
+                .await
+                .context("reading backend pid")?,
+        };
         // until this returns, `kill` can stop it from outside
         let _held = self.in_flight.hold(query_id, pid);
 

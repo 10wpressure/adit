@@ -44,6 +44,7 @@ use tokio_util::sync::CancellationToken;
 pub struct SqliteDb {
     pool: sqlx::SqlitePool,
     access: Access,
+    pub(super) session: tokio::sync::Mutex<Option<super::SessionState>>,
 }
 
 impl SqliteDb {
@@ -66,7 +67,11 @@ impl SqliteDb {
             .connect_with(opts)
             .await
             .with_context(|| format!("opening {}", display_path(url)))?;
-        Ok(Self { pool, access })
+        Ok(Self {
+            pool,
+            access,
+            session: tokio::sync::Mutex::new(None),
+        })
     }
 
     pub fn access(&self) -> Access {
@@ -74,6 +79,8 @@ impl SqliteDb {
     }
 
     pub async fn close(&self) {
+        let mut session = self.session.lock().await;
+        drop(session.take());
         self.pool.close().await;
     }
 

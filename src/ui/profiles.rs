@@ -166,6 +166,9 @@ pub(super) fn switch_failed(
 /// must not show it as one that was never opened — the second has not
 /// been tried and may yet prompt for a password.
 pub(super) fn swept(app: &mut App, names: &[String], by: ClosedBy) {
+    let ended_session = names
+        .iter()
+        .any(|name| app.dbs.get(name).is_some_and(|db| db.keeps_session()));
     for name in names {
         app.dbs.remove(name);
         app.workspace.went_idle(name);
@@ -177,6 +180,10 @@ pub(super) fn swept(app: &mut App, names: &[String], by: ClosedBy) {
             names.join(", ")
         ),
     };
+    if ended_session {
+        app.status
+            .push_str(" · SQL session ended; uncommitted work cannot continue");
+    }
 }
 
 /// Let go of one connection.
@@ -185,10 +192,8 @@ pub(super) fn swept(app: &mut App, names: &[String], by: ClosedBy) {
 /// thing and a destructive one depending on invisible state is how you
 /// kill a running query by reflex.
 ///
-/// Closing is cheap and reversible — `⏎` opens it again — so it asks
-/// only in the one case that is not: when it would cancel a query this
-/// connection is running. Friction belongs on the irreversible part,
-/// not on the key.
+/// Ask before cancelling a running query or losing a writable SQL session's
+/// uncommitted work. Read-only connections reopen without that risk.
 pub(super) fn disconnect(
     app: &mut App,
     reg: &Arc<Mutex<Registry>>,
@@ -208,6 +213,17 @@ pub(super) fn disconnect(
     if profile == app.active_profile() && app.running.is_some() {
         app.confirm = Some(Confirm {
             question: format!("{profile} is running a query — close it anyway?  y / n"),
+            action: Pending::Disconnect(profile),
+        });
+        return;
+    }
+    if app
+        .dbs
+        .iter()
+        .any(|(name, db)| crate::conn::split_conn(name).0 == profile && db.keeps_session())
+    {
+        app.confirm = Some(Confirm {
+            question: format!("close {profile}'s SQL session and lose uncommitted work?  y / n"),
             action: Pending::Disconnect(profile),
         });
         return;
@@ -377,8 +393,15 @@ pub(super) fn request_access(
         app.status = format!("already {}", verbose(access));
         return;
     }
+    if app.db().is_some_and(|db| db.keeps_session()) {
+        app.confirm = Some(Confirm {
+            question: "changing access closes the SQL session and loses uncommitted work. continue?  y / n".into(),
+            action: Pending::Reopen(access),
+        });
+        return;
+    }
     // loosening a production profile is the one case worth interrupting for;
-    // tightening never is
+    // tightening a connection without a writable SQL session is safe
     let production = app
         .profiles
         .iter()

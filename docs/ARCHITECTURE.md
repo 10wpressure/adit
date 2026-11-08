@@ -308,8 +308,28 @@ Profiles are opened on first use and kept in a `conn::Registry`. Reconnecting
 on every switch is the obvious design and the wrong one: over a VPN it is
 slow, and with `password_command` it means a GPG prompt each time. But they
 are not kept forever either — a laptop that sleeps with several pools open
-wakes with several dead ones — so anything idle for five minutes is closed and
-transparently reopened on next use.
+wakes with several dead ones — so read-only SQL connections and ClickHouse
+connections idle for five minutes are closed and transparently reopened on
+next use.
+
+Writable PostgreSQL, MySQL and SQLite TUI queries instead keep one checked-out
+SQL connection in the `Db`, shared by all its tabs. PostgreSQL databases have
+separate registry entries, so they have separate sessions too. The existing
+`SessionState` also serves CLI batches; dropping it detaches and closes its
+connection rather than returning a manual transaction or table lock to the
+catalog pool. Catalog reads and cancellation still use the pool. A mutex
+serializes session executions; the TUI refuses another run while one is active.
+
+The status bar says `shared session`, not a guessed transaction state. sqlx
+does not expose the server transaction state for both engines, so writable
+sessions are excluded from idle cleanup even after a commit. They end on
+explicit close, access/config changes or exit. Close and access changes warn
+about losing uncommitted work; a config reload reports that the session ended.
+Cancellation or an error without a server answer closes the session and leaves
+it lost: later executions are refused until an explicit disconnect and reopen.
+The PostgreSQL session caches its backend pid on acquisition, so Adit can send
+`ROLLBACK` after a statement error without first trying a `SELECT` inside the
+aborted transaction. Read-only statements still read the pid inside their guard.
 
 The UI shares the registry behind one lock, and nothing slow happens while it
 is held: a password helper may wait a minute on a pinentry, and held across
@@ -384,7 +404,7 @@ so one global counter could not say which reply was stale.
 `--switch-check` proves the registry end to end against the dev stack: each
 profile answers with a catalog only its own engine could produce, a second
 acquire returns the same connection rather than reopening, and an idle
-connection is closed, reopened fresh and usable. Two of its own assertions had
+read-only connection is closed, reopened fresh and usable. Two of its own assertions had
 to be rewritten after they passed on nothing — Postgres `tables()` takes a
 schema, not a database, so `adit_dev` returned an empty list that read as a
 clean pass; and table names cannot tell the engines apart, because the

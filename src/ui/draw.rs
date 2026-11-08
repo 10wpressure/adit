@@ -1188,8 +1188,11 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     {
         spans.push(Span::styled("PROD ", app.theme.production_badge()));
     }
+    spans.push(access);
+    if let Some(session) = app.db().and_then(|db| db.session_status()) {
+        spans.push(Span::styled(format!("{session} · "), app.theme.hint()));
+    }
     spans.extend([
-        access,
         Span::from(display(&app.status).into_owned()),
         Span::from("   "),
         Span::styled(hints, app.theme.hint()),

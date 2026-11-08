@@ -561,14 +561,17 @@ pub(crate) fn render_cell(v: &serde_json::Value) -> String {
 /// Statements on one connection, in order; see `Db::session`.
 pub struct Session<'a> {
     db: &'a Db,
-    pinned: Pinned,
-    /// why the connection was given up, once it has been
-    lost: Option<String>,
+    state: SessionState,
     deadline: Duration,
 }
 
+pub(super) struct SessionState {
+    pinned: Pinned,
+    lost: Option<String>,
+}
+
 enum Pinned {
-    Postgres(sqlx::pool::PoolConnection<sqlx::Postgres>),
+    Postgres(sqlx::pool::PoolConnection<sqlx::Postgres>, i32),
     MySql(sqlx::pool::PoolConnection<sqlx::MySql>),
     Sqlite(sqlx::pool::PoolConnection<sqlx::Sqlite>),
     Nothing,
@@ -591,39 +594,90 @@ impl Session<'_> {
     /// [`NotRun`]. Running them on a fresh connection instead would put
     /// the second half of a transaction outside it.
     pub async fn query(&mut self, sql: &str) -> Result<QueryResult> {
+        self.state
+            .query(self.db, sql, "", &CancellationToken::new(), self.deadline)
+            .await
+    }
+}
+
+impl SessionState {
+    async fn open(db: &Db) -> Result<Self> {
+        let pinned = match db {
+            Db::Postgres(p) => {
+                let mut c = p.acquire(QUERY_TIMEOUT).await?;
+                let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(&mut *c)
+                    .await?;
+                Pinned::Postgres(c, pid)
+            }
+            Db::MySql(m) => Pinned::MySql(m.acquire(QUERY_TIMEOUT).await?),
+            Db::Sqlite(s) => Pinned::Sqlite(s.acquire().await?),
+            Db::ClickHouse(_) => Pinned::Nothing,
+        };
+        Ok(Self { pinned, lost: None })
+    }
+
+    async fn query(
+        &mut self,
+        db: &Db,
+        sql: &str,
+        id: &str,
+        cancel: &CancellationToken,
+        deadline: Duration,
+    ) -> Result<QueryResult> {
         if let Some(why) = &self.lost {
             return Err(NotRun { why: why.clone() }.into());
         }
-        let cancel = CancellationToken::new();
-        let r = match (self.db, &mut self.pinned) {
-            (Db::Postgres(p), Pinned::Postgres(c)) => {
-                p.query_on(c, sql, "", &cancel, self.deadline).await
+        if cancel.is_cancelled() {
+            return Ok(QueryResult {
+                cancelled: true,
+                ..Default::default()
+            });
+        }
+        let r = match (db, &mut self.pinned) {
+            (Db::Postgres(p), Pinned::Postgres(c, pid)) if !p.access().is_read_only() => {
+                p.run(c, sql, id, cancel, deadline, Some(*pid)).await
             }
-            (Db::MySql(m), Pinned::MySql(c)) => {
-                m.query_on(c, sql, "", &cancel, self.deadline).await
+            (Db::Postgres(p), Pinned::Postgres(c, _)) => {
+                p.query_on(c, sql, id, cancel, deadline).await
             }
-            (Db::Sqlite(s), Pinned::Sqlite(c)) => s.query_on(c, sql, &cancel, self.deadline).await,
-            (db, _) => db.query_cancellable(sql, "", &cancel, self.deadline).await,
+            (Db::MySql(m), Pinned::MySql(c)) => m.query_on(c, sql, id, cancel, deadline).await,
+            (Db::Sqlite(s), Pinned::Sqlite(c)) => s.query_on(c, sql, cancel, deadline).await,
+            (db, _) => db.query_cancellable(sql, id, cancel, deadline).await,
         };
-        if let Err(e) = &r
+        let uncertain = match &r {
+            Err(e) if !error::server_answered(e) => Some(ServerError::from_error(e).message),
+            Ok(r) if r.cancelled || r.cancel_error.is_some() => {
+                Some("the statement was cancelled".into())
+            }
+            _ => None,
+        };
+        if let Some(why) = uncertain
             && !matches!(self.pinned, Pinned::Nothing)
-            && !error::server_answered(e)
         {
             self.lost = Some(format!(
-                "an earlier statement failed with no answer from the server ({}), so its \
-                 connection was closed rather than trusted with the rest",
-                ServerError::from_error(e).message
+                "the SQL session was lost ({why}); its connection was closed and uncommitted \
+                 work cannot be continued. Start a new session to continue"
             ));
-            // out of the pool, and closed when dropped: not handed back to
-            // be pinged and reused
-            match std::mem::replace(&mut self.pinned, Pinned::Nothing) {
-                Pinned::Postgres(c) => drop(c.detach()),
-                Pinned::MySql(c) => drop(c.detach()),
-                Pinned::Sqlite(c) => drop(c.detach()),
-                Pinned::Nothing => {}
-            }
+            self.close();
         }
         r
+    }
+
+    fn close(&mut self) {
+        // Never return user SQL's open transaction or locks to the catalog pool.
+        match std::mem::replace(&mut self.pinned, Pinned::Nothing) {
+            Pinned::Postgres(c, _) => drop(c.detach()),
+            Pinned::MySql(c) => drop(c.detach()),
+            Pinned::Sqlite(c) => drop(c.detach()),
+            Pinned::Nothing => {}
+        }
+    }
+}
+
+impl Drop for SessionState {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -978,18 +1032,69 @@ impl Db {
     /// `BEGIN; INSERT …; ROLLBACK` kept the insert. `ClickHouse` has no
     /// transactions and no connection to hold.
     pub async fn session(&self) -> Result<Session<'_>> {
-        let pinned = match self {
-            Db::Postgres(p) => Pinned::Postgres(p.acquire(QUERY_TIMEOUT).await?),
-            Db::MySql(m) => Pinned::MySql(m.acquire(QUERY_TIMEOUT).await?),
-            Db::Sqlite(s) => Pinned::Sqlite(s.acquire().await?),
-            Db::ClickHouse(_) => Pinned::Nothing,
-        };
         Ok(Session {
             db: self,
-            pinned,
-            lost: None,
+            state: SessionState::open(self).await?,
             deadline: QUERY_TIMEOUT,
         })
+    }
+
+    fn session_slot(&self) -> Option<&tokio::sync::Mutex<Option<SessionState>>> {
+        if self.access().is_read_only() {
+            return None;
+        }
+        match self {
+            Db::Postgres(p) => Some(&p.session),
+            Db::MySql(m) => Some(&m.session),
+            Db::Sqlite(s) => Some(&s.session),
+            Db::ClickHouse(_) => None,
+        }
+    }
+
+    /// Writable TUI sessions survive switches and idle sweeps.
+    pub fn keeps_session(&self) -> bool {
+        self.session_slot().is_some()
+    }
+
+    pub fn session_status(&self) -> Option<&'static str> {
+        let slot = self.session_slot()?;
+        Some(
+            if slot
+                .try_lock()
+                .is_ok_and(|s| s.as_ref().is_some_and(|s| s.lost.is_some()))
+            {
+                "session lost · reconnect"
+            } else {
+                "shared session"
+            },
+        )
+    }
+
+    /// The TUI's SQL connection; catalog operations continue to use the pool.
+    pub async fn query_session_cancellable(
+        &self,
+        sql: &str,
+        id: &str,
+        cancel: &CancellationToken,
+        deadline: Duration,
+    ) -> Result<QueryResult> {
+        let Some(slot) = self.session_slot() else {
+            return self.query_cancellable(sql, id, cancel, deadline).await;
+        };
+        let mut held = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(QueryResult { cancelled: true, ..Default::default() }),
+            r = tokio::time::timeout(deadline, slot.lock()) => r.map_err(|_| anyhow::anyhow!("timed out waiting for the shared SQL session"))?,
+        };
+        let session = match held.as_mut() {
+            Some(s) => s,
+            None => held.insert(
+                tokio::time::timeout(deadline, SessionState::open(self))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("timed out opening the SQL session"))??,
+            ),
+        };
+        session.query(self, sql, id, cancel, deadline).await
     }
 
     pub async fn kill(&self, query_id: &str) -> Result<()> {

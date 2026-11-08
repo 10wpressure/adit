@@ -36,6 +36,21 @@ databases does not eat what you were writing; bounded retention, so a
 is confirmed gone server-side rather than the client merely hanging up;
 and non-Latin keyboard layouts that do not silently break every binding.
 
+On writable PostgreSQL, MySQL and SQLite profiles, TUI executions share one
+SQL session per open connection (per database on PostgreSQL). Tabs share that
+session: `BEGIN` in one tab, a write in another, then `ROLLBACK` rolls the write
+back. Only one user query runs on that connection at a time; catalog reads use
+separate connections. The status bar says `shared session`.
+
+These writable sessions stay open across switches and are never closed by the
+idle sweep, even after `COMMIT`: finish transactions yourself and close unused
+connections with `x` in the tree. Disconnecting, changing access or connection
+settings, and exiting end the session and lose uncommitted work. Cancellation,
+a client timeout or a broken connection can lose the session too; the bar then
+says `session lost · reconnect`, and further statements are refused until you
+disconnect and reopen. Read-only profiles keep their per-statement guards;
+ClickHouse keeps its HTTP request model.
+
 ## Install
 
 Not published yet — the name is reserved on crates.io and nothing is

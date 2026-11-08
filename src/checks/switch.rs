@@ -62,7 +62,8 @@ const ENGINES: [Engine; 3] = [
 
 pub async fn switch_check() -> Result<()> {
     println!("switch check (dev fixtures only)\n");
-    let mut reg = Registry::new(super::dev_config());
+    // Idle cleanup must not discard a writable SQL session's transaction.
+    let mut reg = Registry::new(super::dev_config()).read_only();
 
     // an engine that will not open is a failure, not a skip: the check
     // covers all three, and a stopped server used to leave it green

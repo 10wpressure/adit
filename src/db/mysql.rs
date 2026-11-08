@@ -18,6 +18,7 @@ pub struct MySqlDb {
     access: Access,
     /// the connection serving each running query, for `kill`
     in_flight: super::InFlight<u64>,
+    pub(super) session: tokio::sync::Mutex<Option<super::SessionState>>,
 }
 
 async fn set_timeout(conn: &mut MySqlConnection) -> Result<(), sqlx::Error> {
@@ -94,6 +95,7 @@ impl MySqlDb {
             pool,
             access,
             in_flight: super::InFlight::new(),
+            session: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -102,6 +104,8 @@ impl MySqlDb {
     }
 
     pub async fn close(&self) {
+        let mut session = self.session.lock().await;
+        drop(session.take());
         self.pool.close().await;
     }
 

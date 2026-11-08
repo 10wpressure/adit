@@ -900,9 +900,7 @@ async fn the_active_connection_can_be_closed_and_reopened() {
     );
 }
 
-/// Closing is cheap and reversible, so it does not ask — except in the
-/// one case that is not reversible, where it would cancel a query the
-/// connection is running.
+/// Stateless connections ask only when closing would cancel a query.
 #[tokio::test]
 async fn closing_asks_only_when_it_would_cancel_a_query() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
@@ -1661,4 +1659,120 @@ async fn a_late_result_for_a_second_database_waits_in_its_tab() {
 
     connect(&mut a, "pg-dev/other");
     assert_eq!(a.result.rows, vec![vec!["late".to_string()]]);
+}
+#[tokio::test]
+async fn a_transaction_spans_tabs_and_stays_out_of_catalog_connections() {
+    let path = std::env::temp_dir().join(format!("adit-tui-session-{}.db", std::process::id()));
+    std::fs::File::create(&path).unwrap();
+    let db = Arc::new(
+        Db::sqlite(path.to_str().unwrap(), Access::ReadWrite)
+            .await
+            .unwrap(),
+    );
+    db.query("CREATE TABLE t (a int)").await.unwrap();
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    a.dbs.insert(a.active.clone(), db.clone());
+    a.access = Access::ReadWrite;
+    let (tx, mut rx) = mpsc::channel(8);
+    for sql in ["BEGIN", "INSERT INTO t VALUES (1)", "ROLLBACK"] {
+        super::super::query::start_query(&mut a, &tx, sql.into());
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        apply(&mut a, msg, &tx);
+        assert!(a.result_error.is_none(), "{}: {:?}", sql, a.result_error);
+        if sql == "BEGIN" {
+            assert!(render(&mut a, 110, 24).contains("shared session"));
+            press(&mut a, " t");
+            assert_eq!(a.tab_position(), (2, 2));
+        }
+        if sql.starts_with("INSERT") {
+            assert_eq!(
+                db.query("SELECT count(*) FROM t").await.unwrap().rows[0][0],
+                "0"
+            );
+        }
+    }
+    assert_eq!(
+        db.query("SELECT count(*) FROM t").await.unwrap().rows[0][0],
+        "0"
+    );
+    let mut reg = crate::conn::Registry::with_connection(&a.active, db.clone());
+    reg.release_all_but("another-profile");
+    assert_eq!(
+        reg.close_idle(std::time::Duration::ZERO).await,
+        Vec::<String>::new()
+    );
+    super::super::query::start_query(&mut a, &tx, "BEGIN".into());
+    apply(&mut a, rx.recv().await.unwrap(), &tx);
+    super::super::query::start_query(&mut a, &tx, "INSERT INTO t VALUES (2)".into());
+    apply(&mut a, rx.recv().await.unwrap(), &tx);
+    let reg = Arc::new(Mutex::new(reg));
+    disconnect(&mut a, &reg, &tx, "ch-dev".into());
+    assert!(
+        a.confirm
+            .as_ref()
+            .unwrap()
+            .question
+            .contains("lose uncommitted work")
+    );
+    press(&mut a, "n");
+    request_access(&mut a, &reg, &tx, Access::ReadOnly);
+    assert!(
+        a.confirm
+            .as_ref()
+            .unwrap()
+            .question
+            .contains("loses uncommitted work")
+    );
+    press(&mut a, "n");
+    assert_eq!(
+        db.query_session_cancellable(
+            "SELECT count(*) FROM t",
+            "still-open",
+            &CancellationToken::new(),
+            crate::db::QUERY_TIMEOUT
+        )
+        .await
+        .unwrap()
+        .rows[0][0],
+        "1"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), db.close())
+        .await
+        .unwrap();
+    let reopened = Db::sqlite(path.to_str().unwrap(), Access::ReadWrite)
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.query("SELECT count(*) FROM t").await.unwrap().rows[0][0],
+        "0"
+    );
+    reopened.close().await;
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn a_busy_sql_session_is_not_superseded_from_another_tab() {
+    let path = std::env::temp_dir().join(format!("adit-tui-busy-{}.db", std::process::id()));
+    std::fs::File::create(&path).unwrap();
+    let db = Arc::new(
+        Db::sqlite(path.to_str().unwrap(), Access::ReadWrite)
+            .await
+            .unwrap(),
+    );
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    a.dbs.insert(a.active.clone(), db.clone());
+    let cancel = CancellationToken::new();
+    a.running = Some(("original".into(), cancel.clone()));
+    press(&mut a, " t");
+    let (tx, mut rx) = mpsc::channel(8);
+    super::super::query::start_query(&mut a, &tx, "COMMIT".into());
+    assert!(a.status.contains("SQL session is busy"));
+    assert_eq!(a.running.as_ref().unwrap().0, "original");
+    assert!(!cancel.is_cancelled());
+    assert!(rx.try_recv().is_err());
+    db.close().await;
+    std::fs::remove_file(path).unwrap();
 }
