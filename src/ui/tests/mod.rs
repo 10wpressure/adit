@@ -13,6 +13,7 @@ mod flatten;
 mod groups;
 mod layout;
 mod marks;
+mod mouse_input;
 mod paste;
 mod performance;
 mod picker;
@@ -98,6 +99,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         visible_rows: 20,
         result_epoch: 0,
         drawn: draw::Drawn::default(),
+        mouse: mouse::State::default(),
         status: String::new(),
         focus,
         busy: false,

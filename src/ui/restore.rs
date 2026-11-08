@@ -12,35 +12,42 @@
 //! terminal mode too, and a shell left with it on wraps every paste in
 //! `\e[200~`…`\e[201~`. So it is turned on by `take` and off by `give_back`,
 //! the only ways in and out, and every path above goes through them.
+//! Mouse capture is opt-in at `take` and always disabled during restoration.
 
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
 use std::cell::Cell;
 use std::io::Write;
 
 /// Take the terminal: raw mode, the alternate screen and bracketed paste.
 /// Used at start and on the way back from `$EDITOR`, so the two cannot
 /// drift apart.
-pub fn take() -> ratatui::DefaultTerminal {
+pub fn take(mouse: bool) -> ratatui::DefaultTerminal {
     let terminal = ratatui::init();
     // a terminal that does not know the mode ignores it, and pastes then
     // arrive as keys, as they always did
-    let _ = paste_on(&mut std::io::stdout());
+    let _ = modes_on(&mut std::io::stdout(), mouse);
     terminal
 }
 
 /// Put back everything `take` changed. Errors are ignored: this runs on
 /// the way out, possibly inside a panic, with nobody left to tell.
 fn give_back() {
-    let _ = paste_off(&mut std::io::stdout());
+    let _ = modes_off(&mut std::io::stdout());
     ratatui::restore();
 }
 
-fn paste_on(out: &mut impl Write) -> std::io::Result<()> {
-    crossterm::execute!(out, EnableBracketedPaste)
+fn modes_on(out: &mut impl Write, mouse: bool) -> std::io::Result<()> {
+    crossterm::execute!(out, EnableBracketedPaste)?;
+    if mouse {
+        crossterm::execute!(out, EnableMouseCapture)?;
+    }
+    Ok(())
 }
 
-fn paste_off(out: &mut impl Write) -> std::io::Result<()> {
-    crossterm::execute!(out, DisableBracketedPaste)
+fn modes_off(out: &mut impl Write) -> std::io::Result<()> {
+    crossterm::execute!(out, DisableMouseCapture, DisableBracketedPaste)
 }
 
 pub struct Restore {
@@ -119,13 +126,24 @@ mod tests {
     /// On, and off again: a shell left in bracketed paste wraps every
     /// paste in `^[[200~`, which is as broken as a shell left in raw mode.
     #[test]
-    fn bracketed_paste_is_turned_on_and_off_again() {
+    fn terminal_modes_are_enabled_as_configured_and_released() {
         let mut on = Vec::new();
-        paste_on(&mut on).unwrap();
+        modes_on(&mut on, false).unwrap();
         assert_eq!(on, b"\x1b[?2004h");
         let mut off = Vec::new();
-        paste_off(&mut off).unwrap();
-        assert_eq!(off, b"\x1b[?2004l");
+        modes_off(&mut off).unwrap();
+        assert!(off.ends_with(b"\x1b[?2004l"));
+        let mut captured = Vec::new();
+        modes_on(&mut captured, true).unwrap();
+        assert!(
+            captured
+                .windows(b"\x1b[?1006h".len())
+                .any(|w| w == b"\x1b[?1006h")
+        );
+        assert!(
+            off.windows(b"\x1b[?1006l".len())
+                .any(|w| w == b"\x1b[?1006l")
+        );
     }
 
     /// One test, not two: the panic hook is process-global, so anything that

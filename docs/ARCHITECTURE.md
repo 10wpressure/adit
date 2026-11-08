@@ -304,6 +304,15 @@ published numbers.
 
 ## Connections and switching
 
+Optional `[mouse] enabled = true` adds pane/tab clicks, tree selection and
+double-click opening, and tree/result wheel scrolling. Rendering records the
+pane and visible tab rectangles; input uses those rectangles and the list's
+current viewport offset. A double-click tracks the stable row identity, and
+keyboard navigation clears that pending click. Modal overlays and Shift mouse
+events are ignored. Mouse capture is off by default and restored on every
+terminal exit path, including the temporary hand-off to `$EDITOR`. Changes to
+this setting take effect on restart, like the other startup UI settings.
+
 Profiles are opened on first use and kept in a `conn::Registry`. Reconnecting
 on every switch is the obvious design and the wrong one: over a VPN it is
 slow, and with `password_command` it means a GPG prompt each time. But they

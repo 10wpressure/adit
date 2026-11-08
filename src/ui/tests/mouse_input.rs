@@ -1,0 +1,185 @@
+use super::*;
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+fn send(a: &mut App, kind: MouseEventKind, column: u16, row: u16, modifiers: KeyModifiers) {
+    let reg = Arc::new(Mutex::new(crate::conn::Registry::new(
+        crate::config::Config::default(),
+    )));
+    let (tx, _rx) = mpsc::channel(8);
+    super::super::mouse::handle(
+        a,
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers,
+        },
+        &reg,
+        &tx,
+    );
+}
+
+fn click(a: &mut App, column: u16, row: u16) {
+    send(
+        a,
+        MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        KeyModifiers::NONE,
+    );
+}
+
+#[tokio::test]
+async fn mouse_focus_and_tabs_use_the_drawn_regions() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    a.tab(TabAction::New);
+    let screen = render(&mut a, 100, 30);
+    for (area, n) in &a.mouse.tabs {
+        assert_eq!(
+            screen
+                .lines()
+                .nth(usize::from(area.y))
+                .unwrap()
+                .chars()
+                .nth(usize::from(area.x + 1)),
+            n.to_string().chars().next()
+        );
+    }
+    let catalog = a.mouse.catalog;
+    click(&mut a, catalog.x + 1, catalog.y + 1);
+    assert_eq!(a.focus, Focus::Editor, "disabled mouse changed focus");
+    a.mouse.enabled = true;
+    click(&mut a, catalog.x, catalog.y);
+    assert_eq!(a.focus, Focus::Catalog);
+    let results = a.mouse.results;
+    click(&mut a, results.x + 1, results.y + 1);
+    assert_eq!(a.focus, Focus::Results);
+    let (first, _) = a.mouse.tabs[0];
+    click(&mut a, first.x + 1, first.y);
+    assert_eq!(a.tab_position(), (1, 2));
+    assert_eq!(a.focus, Focus::Editor);
+    send(
+        &mut a,
+        MouseEventKind::Down(MouseButton::Left),
+        catalog.x,
+        catalog.y,
+        KeyModifiers::SHIFT,
+    );
+    assert_eq!(a.focus, Focus::Editor, "shift click was consumed");
+    a.confirm = Some(Confirm {
+        question: "stay?".into(),
+        action: Pending::Quit,
+    });
+    click(&mut a, catalog.x, catalog.y);
+    assert_eq!(a.focus, Focus::Editor, "click went through an overlay");
+    render(&mut a, 38, 8);
+    assert!(
+        a.mouse
+            .tabs
+            .iter()
+            .all(|(r, _)| r.right() < a.mouse.editor.right())
+    );
+}
+
+#[tokio::test]
+async fn tree_click_selects_and_double_click_opens_without_connecting_on_selection() {
+    let mut a = app(Focus::Editor, EditorMode::Normal);
+    a.mouse.enabled = true;
+    render(&mut a, 100, 20);
+    let area = a.mouse.catalog;
+    click(&mut a, area.x + 2, area.y + 1);
+    assert_eq!(a.workspace.selected(), 0);
+    assert!(
+        !a.workspace.is_expanded("ch-dev"),
+        "selection opened the row"
+    );
+    click(&mut a, area.x + 2, area.y + 1);
+    assert!(
+        a.workspace.is_expanded("ch-dev"),
+        "double click did not open"
+    );
+    a.mouse.last_click = None;
+    click(&mut a, area.x + 2, area.y + 1);
+    press(&mut a, "j");
+    click(&mut a, area.x + 2, area.y + 1);
+    assert!(
+        a.workspace.is_expanded("ch-dev"),
+        "a key between clicks was ignored"
+    );
+    click(&mut a, area.x + 2, area.y + 2);
+    assert!(
+        !a.workspace.is_expanded("pg-prod"),
+        "clicking another row opened it"
+    );
+    let id = a.workspace.rows()[0].id.clone();
+    a.mouse.last_click = Some((
+        std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap(),
+        id,
+    ));
+    click(&mut a, area.x + 2, area.y + 1);
+    assert!(
+        a.workspace.is_expanded("ch-dev"),
+        "a late second click opened the row"
+    );
+    assert!(!a.busy, "a simple selection started work");
+}
+
+#[tokio::test]
+async fn wheel_scrolls_both_viewports_and_tree_click_uses_the_visible_offset() {
+    let result = QueryResult {
+        rows: (0..100).map(|i| vec![i.to_string()]).collect(),
+        columns: vec![("n".into(), "int".into())],
+        ..Default::default()
+    };
+    let mut a = app_with(Focus::Editor, EditorMode::Normal, result);
+    a.mouse.enabled = true;
+    a.profiles = (0..40)
+        .map(|i| ProfileRow {
+            name: format!("p{i:02}"),
+            production: false,
+            target: String::new(),
+            group: None,
+        })
+        .collect();
+    render(&mut a, 100, 20);
+    let results = a.mouse.results;
+    send(
+        &mut a,
+        MouseEventKind::ScrollDown,
+        results.x + 2,
+        results.y + 2,
+        KeyModifiers::NONE,
+    );
+    assert_eq!((a.row, a.row_offset), (3, 3));
+    send(
+        &mut a,
+        MouseEventKind::ScrollUp,
+        results.x + 2,
+        results.y + 2,
+        KeyModifiers::NONE,
+    );
+    assert_eq!((a.row, a.row_offset), (0, 0));
+    let catalog = a.mouse.catalog;
+    send(
+        &mut a,
+        MouseEventKind::ScrollDown,
+        catalog.x + 2,
+        catalog.y + 2,
+        KeyModifiers::NONE,
+    );
+    assert_eq!(a.workspace.state.offset(), 3);
+    render(&mut a, 100, 20);
+    let offset = a.workspace.state.offset();
+    click(&mut a, catalog.x + 2, catalog.y + 2);
+    assert_eq!(a.workspace.selected(), offset + 1);
+    send(
+        &mut a,
+        MouseEventKind::ScrollUp,
+        catalog.x + 2,
+        catalog.y + 2,
+        KeyModifiers::NONE,
+    );
+    assert_eq!(a.workspace.state.offset(), 0);
+}

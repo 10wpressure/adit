@@ -48,7 +48,7 @@ type ResultsKey = (
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Drawn {
     results: ResultsKey,
-    catalog: (u64, u64, usize, bool, u16, u16),
+    catalog: (u64, u64, usize, usize, bool, u16, u16),
 }
 
 const MIN_COL: u16 = 4;
@@ -185,6 +185,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         ])
         .split(cols[1]);
 
+    app.mouse.catalog = cols[0];
+    app.mouse.editor = right[0];
+    app.mouse.results = right[1];
+
     draw_catalog(f, app, cols[0]);
     draw_editor(f, app, right[0]);
     draw_results(f, app, right[1]);
@@ -204,6 +208,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         app.workspace.epoch,
         app.catalogs.values().map(|c| c.epoch).sum::<u64>(),
         app.workspace.selected(),
+        app.workspace.state.offset(),
         app.focus == Focus::Catalog,
         cols[0].width,
         cols[0].height,
@@ -623,13 +628,19 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
 /// In the title row, so it costs no height. A tab bar would spend a line
 /// of the editor permanently, and the panes are already three deep on a
 /// laptop.
-fn tab_title(app: &App, mode: &str) -> Line<'static> {
+fn tab_title(app: &mut App, mode: &str, area: Rect) -> Line<'static> {
+    app.mouse.tabs.clear();
     let (at, of) = app.tab_position();
     if of <= 1 {
         return Line::from(format!(" query · {mode} "));
     }
     let mut spans = vec![Span::raw(" query ")];
+    let mut x = area.x.saturating_add(8);
     for n in app.tab_numbers() {
+        if area.height > 0 && x.saturating_add(3) <= area.right().saturating_sub(1) {
+            app.mouse.tabs.push((Rect::new(x, area.y, 3, 1), n));
+        }
+        x = x.saturating_add(3);
         if n == at {
             spans.push(Span::styled(format!(" {n} "), app.theme.selection(true)));
         } else {
@@ -650,7 +661,7 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(app.theme.border(app.focus == Focus::Editor))
-        .title(tab_title(app, mode));
+        .title(tab_title(app, mode, area));
     let inner = block.inner(area);
     f.render_widget(block, area);
 

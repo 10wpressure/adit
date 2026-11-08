@@ -332,6 +332,16 @@ columns only; the indexes are in `-f json`.
 
 ## Keys
 
+Mouse support is opt-in. Add `[mouse]` with `enabled = true` to the config
+and restart Adit. Click panes to focus them or a tab number to switch tabs.
+In the tree, one click selects and a double-click opens. The wheel scrolls
+the tree or result grid under the pointer. Keyboard bindings remain available.
+
+Mouse capture takes terminal text selection away. Hold Shift to select text
+in terminals that support that override; otherwise set `enabled = false`.
+Mouse capture is disabled again on exit, errors, panic and while `$EDITOR`
+owns the terminal. With mouse support off, Adit never enables capture.
+
 Space is the leader — not `^B` or `^P`, which tmux and Zellij take before
 they reach any program running inside them.
 

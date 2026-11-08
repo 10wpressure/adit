@@ -4,7 +4,7 @@
 # whole-file keys, then one `[profiles.<name>]` table each and the
 # `[groups.<name>]` that gather them. The bottom is the settings, one
 # banner-headed `[section]` per part of the application — `[keys]`,
-# `[theme]`, `[tree]`, `[history]`. A new setting goes in the section for
+# `[theme]`, `[tree]`, `[history]`, `[mouse]`. A new setting goes in the section for
 # the thing it changes, or gets a new banner; a new database goes above.
 #
 # Settings and profiles are not split across two files on purpose. TOML
@@ -252,6 +252,19 @@ password_command = "printf adit"
 #
 # The order group headings are drawn in. Groups not named here follow,
 # alphabetically, and connections in no group come last.
+
+
+# ---------------------------------------------------------------------------
+# Mouse
+# ---------------------------------------------------------------------------
+#
+# [mouse]
+# enabled = false
+#
+# Opt in to pane/tab clicks, tree selection/double-click opening and wheel
+# scrolling. Capture is off by default so terminal text selection stays normal.
+# With capture on, hold Shift to select text in terminals that support it;
+# otherwise disable this setting. Restart adit after changing it.
 
 
 # ---------------------------------------------------------------------------

@@ -229,6 +229,13 @@ pub struct Keys {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Mouse {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub default_profile: Option<String>,
@@ -249,6 +256,8 @@ pub struct Config {
     pub tree: Tree,
     #[serde(default)]
     pub history: History,
+    #[serde(default)]
+    pub mouse: Mouse,
 }
 
 /// The commented reference config, compiled in.
@@ -1269,6 +1278,19 @@ password_env = "ADIT_TEST_PW"
         );
         // and the other one in the section keeps its own default
         assert!(!cfg().tree.fold_others, "fold_others should stay off");
+    }
+
+    #[test]
+    fn mouse_capture_is_opt_in_and_its_config_is_strict() {
+        assert!(!cfg().mouse.enabled);
+        assert!(!toml::from_str::<Config>("[mouse]").unwrap().mouse.enabled);
+        assert!(
+            toml::from_str::<Config>("[mouse]\nenabled = true")
+                .unwrap()
+                .mouse
+                .enabled
+        );
+        assert!(toml::from_str::<Config>("[mouse]\nenable = true").is_err());
     }
 
     #[test]

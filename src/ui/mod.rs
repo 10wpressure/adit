@@ -23,6 +23,7 @@ mod keys;
 pub mod langmap;
 mod leader;
 mod marks;
+mod mouse;
 mod paste;
 pub mod picker;
 mod profiles;
@@ -368,6 +369,7 @@ struct App {
     /// whole: an idle frame was emitting 2.7 kB, nearly all of it a results
     /// grid nobody had touched, on every keystroke in the editor.
     drawn: draw::Drawn,
+    mouse: mouse::State,
     status: String,
     focus: Focus,
     busy: bool,
@@ -751,6 +753,10 @@ pub enum TabAction {
     Go(usize),
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent configuration flags"
+)]
 pub struct Settings {
     pub langmap: langmap::LangMap,
     /// what `[theme]` asked for, already resolved
@@ -767,6 +773,7 @@ pub struct Settings {
     pub fold_others: bool,
     pub focus_query: bool,
     pub history_limit: usize,
+    pub mouse_enabled: bool,
     /// `adit -g`: the groups this run is limited to; empty for none
     pub scope: Vec<String>,
 }
@@ -782,6 +789,7 @@ impl Default for Settings {
             fold_others: false,
             focus_query: true,
             history_limit: 100,
+            mouse_enabled: false,
             scope: Vec::new(),
         }
     }
@@ -806,6 +814,7 @@ fn build_app(
         fold_others,
         focus_query,
         history_limit,
+        mouse_enabled,
         scope,
     } = settings;
     let profiles = profiles.to_vec();
@@ -867,6 +876,10 @@ fn build_app(
         visible_rows: 1,
         result_epoch: 0,
         drawn: draw::Drawn::default(),
+        mouse: mouse::State {
+            enabled: mouse_enabled,
+            ..mouse::State::default()
+        },
         status: match &opening_failed {
             Some(e) => format!("{e} · ⏎ another connection in the tree"),
             None => "loading catalog…".into(),
@@ -905,7 +918,7 @@ fn edit_config_in_place(
 ) -> Result<ratatui::DefaultTerminal> {
     restore.now();
     let outcome = edit_config_file();
-    let mut terminal = restore::take();
+    let mut terminal = restore::take(app.mouse.enabled);
     // the guard was spent by the `now` above, and `take` has just taken
     // the terminal again
     restore.rearm();
@@ -1029,7 +1042,7 @@ pub async fn run(
     // before the terminal is raw: until here a signal ends adit outright,
     // which is right while there is no screen to put back
     let mut hangup = Hangup::new();
-    let mut terminal = restore::take();
+    let mut terminal = restore::take(settings.mouse_enabled);
     let (tx, mut rx) = mpsc::channel::<Msg>(32);
 
     let notes = std::mem::take(&mut settings.theme_notes);
@@ -1096,7 +1109,8 @@ pub async fn run(
                 }
                 // one piece of text, never keys: see `ui::paste`
                 Some(Ok(Event::Paste(text))) => keys::handle_paste(&mut app, &text, &tx),
-                Some(Ok(_)) => {}        // resize, focus, mouse: redraw only
+                Some(Ok(Event::Mouse(event))) => mouse::handle(&mut app, event, &reg, &tx),
+                Some(Ok(_)) => {}        // resize and focus: redraw only
                 Some(Err(e)) => { app.status = format!("input error: {e}"); }
                 None => break,           // terminal closed
             },

@@ -236,6 +236,7 @@ pub fn quits(app: &App, k: &KeyEvent) -> bool {
 }
 
 pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
+    app.mouse.last_click = None;
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
 
     // before anything that owns the keyboard, so a picker, a form or
@@ -1153,7 +1154,7 @@ fn reload(app: &mut App, tx: &mpsc::Sender<Msg>) {
 /// On a closed connection this connects — the tree *is* the interface,
 /// and connecting is a side effect of opening a node exactly as
 /// expanding a database is.
-fn open_row(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
+pub(super) fn open_row(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
     // a group heading folds and unfolds; it opens nothing
     if let Some(crate::ui::workspace::RowKind::Group(g)) =
         app.workspace.row().map(|r| r.kind.clone())

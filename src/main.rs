@@ -391,6 +391,7 @@ async fn open(profile: Option<&str>, read_only: bool, groups: &[String]) -> Resu
         fold_others: cfg.tree.fold_others,
         focus_query: cfg.tree.focus_query,
         history_limit: cfg.history.limit,
+        mouse_enabled: cfg.mouse.enabled,
         scope: groups.to_vec(),
         // the command-line ones are filled in by the caller: `open` has
         // four exits and no business knowing about flags
