@@ -283,7 +283,8 @@ Statements end at a `;` outside strings, quoted names, comments and Postgres `$$
 … END`, a Postgres `BEGIN ATOMIC` body, or Postgres parentheses — nor,
 on MySQL, inside a stored program's body, which no client counts (mysql
 itself needs `DELIMITER`): adit matches each `BEGIN`, `CASE`, `IF` and
-loop with its `END`. Where the text leaves it unclear, as with `IF (…)
+loop with its `END`. MariaDB's `BEGIN NOT ATOMIC … END` blocks use the
+same body tracking; a plain `BEGIN` still starts a transaction. Where the text leaves it unclear, as with `IF (…)
 THEN` as the very first thing in a body, the program is refused before
 anything runs, and wrapping the body in `BEGIN … END` settles it. On MySQL
 a `/*! … */` comment is code, as the server runs it — mysqldump writes

@@ -48,7 +48,8 @@
 //!   transaction is three statements still.
 //! - MySQL, which no client counts: the `mysql` client needs `DELIMITER`
 //!   for a stored program. In a `CREATE PROCEDURE`, `FUNCTION`, `TRIGGER`
-//!   or `EVENT`, or an `ALTER EVENT`, each compound statement — `BEGIN`,
+//!   or `EVENT`, an `ALTER EVENT`, or MariaDB's top-level `BEGIN NOT ATOMIC`,
+//!   each compound statement — `BEGIN`,
 //!   `CASE`, `IF`, `LOOP`, `WHILE`, `REPEAT` — opens what its own `END`
 //!   closes, and a `;` ends the statement only outside all of them. The
 //!   text does not always say which a word is, so:
@@ -90,7 +91,7 @@ pub fn unsplittable(sql: &str, backend: Backend) -> Option<String> {
     before_last.iter().find(|p| p.miscounted).map(|p| {
         let head: String = p.sql.chars().take(60).collect();
         format!(
-            "`{head}…` is a MySQL stored program whose body adit cannot match up (an END or \
+            "`{head}…` is a compound statement whose body adit cannot match up (an END or \
              THEN where none belongs, as adit reads it), so it cannot tell where the body \
              ends, and none of this was run. Wrapped in BEGIN … END, its end can be found"
         )
@@ -384,13 +385,16 @@ impl Pg {
     }
 }
 
-/// A MySQL statement, far enough to know whether it is a stored program,
+/// A MySQL statement, far enough to know whether it has a compound body,
 /// and inside one, how deep a `;` is. See the module doc.
 #[derive(Debug, Default)]
 enum My {
     /// no word yet
     #[default]
     Start,
+    /// A transaction, unless `NOT ATOMIC` follows.
+    Begin,
+    BeginNot,
     /// after `CREATE`, before the word saying what it creates; `DEFINER`
     /// and its user come in here
     Create,
@@ -620,6 +624,13 @@ impl My {
         *self = match std::mem::take(self) {
             My::Start if w == "create" => My::Create,
             My::Start if w == "alter" => My::Alter,
+            My::Start if w == "begin" => My::Begin,
+            My::Begin if w == "not" => My::BeginNot,
+            My::BeginNot if w == "atomic" => {
+                let mut body = Body::default();
+                body.word("begin");
+                My::Program(body)
+            }
             My::Create if matches!(w, "procedure" | "function" | "trigger" | "event") => {
                 My::Program(Body::default())
             }
@@ -650,7 +661,7 @@ impl My {
                 My::Other
             }
             s @ (My::Create | My::Alter) => s,
-            My::Start | My::Other | My::Program(_) => My::Other,
+            My::Start | My::Begin | My::BeginNot | My::Other | My::Program(_) => My::Other,
         };
         // the kind's own word: `IF NOT EXISTS` straight after it is no IF
         if let My::Program(b) = self {
@@ -659,8 +670,10 @@ impl My {
     }
 
     fn other(&mut self, ch: char) {
-        if let My::Program(b) = self {
-            b.other(ch);
+        match self {
+            My::Program(b) => b.other(ch),
+            My::Begin | My::BeginNot => *self = My::Other,
+            _ => {}
         }
     }
 
@@ -1128,6 +1141,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_mariadb_anonymous_block_is_one_statement() {
+        for block in [
+            "BEGIN NOT ATOMIC DELETE FROM t; SELECT 1; END",
+            "begin /* block */ not\natomic SELECT 1; END",
+            "BEGIN NOT ATOMIC END",
+            "BEGIN NOT ATOMIC BEGIN SELECT 1; END; SELECT 2; END",
+            "BEGIN NOT ATOMIC IF (1) THEN SELECT 1; ELSE SELECT 2; END IF; END",
+            "BEGIN NOT ATOMIC DECLARE i INT DEFAULT 0; \
+             WHILE i < 2 DO SET i = i + 1; END WHILE; \
+             SELECT CASE WHEN i = 2 THEN 'a;b' ELSE 'c' END; END",
+        ] {
+            assert_eq!(
+                my(&format!("{block}; SELECT 2")),
+                [block, "SELECT 2"],
+                "{block}"
+            );
+            assert_eq!(unsplittable(block, Backend::MySql), None, "{block}");
+        }
+        assert_eq!(
+            my("BEGIN; SELECT 1; COMMIT"),
+            ["BEGIN", "SELECT 1", "COMMIT"]
+        );
+        assert_eq!(
+            my("BEGIN WORK; SELECT 1; COMMIT"),
+            ["BEGIN WORK", "SELECT 1", "COMMIT"]
+        );
+        assert!(unsplittable("BEGIN NOT ATOMIC END IF; DELETE FROM t", Backend::MySql).is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the optional MariaDB fixture; mise run mariadb-check"]
+    async fn mariadb_blocks_against_server() {
+        use sqlx::{AssertSqlSafe, Connection};
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            // Direct driver: this proves splitting, independent of adapter compatibility.
+            let mut conn = sqlx::MySqlConnection::connect(
+                "mysql://adit:adit@127.0.0.1:13307/adit_dev?ssl-mode=DISABLED",
+            ).await.unwrap();
+            sqlx::raw_sql("CREATE TEMPORARY TABLE adit_split_probe (a INT); INSERT INTO adit_split_probe VALUES (1)")
+                .execute(&mut conn).await.unwrap();
+            let statements = my("BEGIN NOT ATOMIC IF (0) THEN SELECT 1; \
+                DELETE FROM adit_split_probe; END IF; \
+                BEGIN SELECT 2; END; END; SELECT 3");
+            let mut errors = Vec::new();
+            for sql in &statements {
+                if let Err(e) = sqlx::raw_sql(AssertSqlSafe(sql.clone())).execute(&mut conn).await {
+                    errors.push(e.to_string());
+                }
+            }
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM adit_split_probe")
+                .fetch_one(&mut conn).await.unwrap();
+            assert_eq!(count, 1, "a DELETE inside IF(0) ran on its own: {errors:?}");
+            assert_eq!(errors, Vec::<String>::new());
+            assert_eq!(statements.len(), 2);
+            for sql in my("BEGIN; INSERT INTO adit_split_probe VALUES (2); ROLLBACK") {
+                sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut conn).await.unwrap();
+            }
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM adit_split_probe")
+                .fetch_one(&mut conn).await.unwrap();
+            assert_eq!(count, 1, "a normal transaction no longer rolls back");
+            conn.close().await.unwrap();
+        }).await.expect("MariaDB probe exceeded its deadline");
+    }
+
     /// Where the text cannot say what a word is, the count goes wrong, and
     /// a program that went wrong is refused rather than split: nothing runs.
     /// Each of these, counted as adit reads it, would split inside the body.
@@ -1151,7 +1229,7 @@ mod tests {
         ));
     }
 
-    /// Only stored programs: elsewhere a `BEGIN` is a transaction, an `END`
+    /// Outside compound bodies a `BEGIN` is a transaction, an `END`
     /// a name, and a `;` the end.
     #[test]
     fn mysql_outside_a_program_splits_at_every_semicolon() {

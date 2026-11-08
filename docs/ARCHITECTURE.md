@@ -705,7 +705,11 @@ connection is read-only for the same reasons in both.
   adit matches each compound statement with its `END` (`batch.rs` says
   how), and refuses a program it cannot match rather than split one
   inside its body; `--query-check` (`bodies`) has the server run one of
-  every kind.
+  every kind. MariaDB's top-level `BEGIN NOT ATOMIC` enters the same body
+  counter, preserving its outer block; `BEGIN` alone remains a transaction.
+  `mise run mariadb-check` runs a splitter regression on an optional MariaDB
+  container through the native driver. Adapter compatibility is separate:
+  the current MySQL timeout setup uses a variable MariaDB does not support.
 - Values are strings, SQL NULL is JSON `null`, and a value adit cannot read
   is `null` with a caveat naming its column — never a stand-in that reads
   as data.

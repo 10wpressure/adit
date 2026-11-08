@@ -57,6 +57,22 @@ services:
       timeout: 3s
       retries: 20
 
+  mariadb:
+    image: mariadb:11.4
+    profiles: [mariadb]
+    ports:
+      - "127.0.0.1:13307:3306"
+    environment:
+      MARIADB_ROOT_PASSWORD: adit
+      MARIADB_DATABASE: adit_dev
+      MARIADB_USER: adit
+      MARIADB_PASSWORD: adit
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
   postgres:
     image: postgres:17
     ports:

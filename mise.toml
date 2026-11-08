@@ -92,6 +92,13 @@ run = "cargo run --features dev --bin seed"
 description = "Run all tests (integration tests manage their own containers)"
 run = "cargo test --all-features"
 
+[tasks.mariadb-check]
+description = "Verify anonymous block splitting against the optional MariaDB fixture"
+run = [
+  "docker compose -f dev/compose.yaml --profile mariadb up -d --wait mariadb",
+  "cargo test --bin adit batch::tests::mariadb_blocks_against_server -- --ignored",
+]
+
 [tasks.fmt]
 description = "Format"
 run = "cargo fmt --all"
