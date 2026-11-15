@@ -199,7 +199,7 @@ impl MySqlDb {
         }
 
         if !self.access.is_read_only() {
-            return self.run(conn, sql, query_id, cancel, deadline).await;
+            return self.run(conn, sql, query_id, cancel, deadline, None).await;
         }
 
         // re-sent for every statement rather than once per connection: the
@@ -213,27 +213,33 @@ impl MySqlDb {
         // refusal of SET TRANSACTION READ WRITE while a statement is in
         // flight, which the session setting alone does not give
         let mut tx = conn.begin().await.context("starting a transaction")?;
-        let out = self.run(&mut tx, sql, query_id, cancel, deadline).await;
+        let out = self
+            .run(&mut tx, sql, query_id, cancel, deadline, None)
+            .await;
         // nothing was written, so a failed rollback is not worth replacing
         // the query's own error with; dropping tx queues one too
         let _ = tx.rollback().await;
         out
     }
 
-    async fn run(
+    pub(super) async fn run(
         &self,
         conn: &mut MySqlConnection,
         sql: &str,
         query_id: &str,
         cancel: &CancellationToken,
         deadline: Duration,
+        conn_id: Option<u64>,
     ) -> Result<QueryResult> {
         // MySQL kills by connection id, so read it from the connection we
         // are about to run on
-        let conn_id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
-            .fetch_one(&mut *conn)
-            .await
-            .context("reading connection id")?;
+        let conn_id = match conn_id {
+            Some(id) => id,
+            None => sqlx::query_scalar("SELECT CONNECTION_ID()")
+                .fetch_one(&mut *conn)
+                .await
+                .context("reading connection id")?,
+        };
         // until this returns, `kill` can stop it from outside
         let _held = self.in_flight.hold(query_id, conn_id);
 

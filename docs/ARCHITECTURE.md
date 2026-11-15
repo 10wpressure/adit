@@ -336,9 +336,13 @@ explicit close, access/config changes or exit. Close and access changes warn
 about losing uncommitted work; a config reload reports that the session ended.
 Cancellation or an error without a server answer closes the session and leaves
 it lost: later executions are refused until an explicit disconnect and reopen.
-The PostgreSQL session caches its backend pid on acquisition, so Adit can send
-`ROLLBACK` after a statement error without first trying a `SELECT` inside the
-aborted transaction. Read-only statements still read the pid inside their guard.
+Writable session acquisition and execution share one deadline, including time
+waiting for the session lock. Cancellation during setup sends no user SQL and
+allows a fresh attempt; cancellation after execution starts loses the session.
+PostgreSQL and MySQL sessions cache their backend ids during cancellable setup.
+For PostgreSQL this also allows `ROLLBACK` after a statement error without first
+trying a `SELECT` inside the aborted transaction. Read-only statements still
+read the pid inside their guard.
 
 The UI shares the registry behind one lock, and nothing slow happens while it
 is held: a password helper may wait a minute on a pinentry, and held across

@@ -572,7 +572,7 @@ pub(super) struct SessionState {
 
 enum Pinned {
     Postgres(sqlx::pool::PoolConnection<sqlx::Postgres>, i32),
-    MySql(sqlx::pool::PoolConnection<sqlx::MySql>),
+    MySql(sqlx::pool::PoolConnection<sqlx::MySql>, u64),
     Sqlite(sqlx::pool::PoolConnection<sqlx::Sqlite>),
     Nothing,
 }
@@ -610,7 +610,13 @@ impl SessionState {
                     .await?;
                 Pinned::Postgres(c, pid)
             }
-            Db::MySql(m) => Pinned::MySql(m.acquire(QUERY_TIMEOUT).await?),
+            Db::MySql(m) => {
+                let mut c = m.acquire(QUERY_TIMEOUT).await?;
+                let id = sqlx::query_scalar("SELECT CONNECTION_ID()")
+                    .fetch_one(&mut *c)
+                    .await?;
+                Pinned::MySql(c, id)
+            }
             Db::Sqlite(s) => Pinned::Sqlite(s.acquire().await?),
             Db::ClickHouse(_) => Pinned::Nothing,
         };
@@ -641,7 +647,10 @@ impl SessionState {
             (Db::Postgres(p), Pinned::Postgres(c, _)) => {
                 p.query_on(c, sql, id, cancel, deadline).await
             }
-            (Db::MySql(m), Pinned::MySql(c)) => m.query_on(c, sql, id, cancel, deadline).await,
+            (Db::MySql(m), Pinned::MySql(c, conn_id)) if !m.access().is_read_only() => {
+                m.run(c, sql, id, cancel, deadline, Some(*conn_id)).await
+            }
+            (Db::MySql(m), Pinned::MySql(c, _)) => m.query_on(c, sql, id, cancel, deadline).await,
             (Db::Sqlite(s), Pinned::Sqlite(c)) => s.query_on(c, sql, cancel, deadline).await,
             (db, _) => db.query_cancellable(sql, id, cancel, deadline).await,
         };
@@ -668,7 +677,7 @@ impl SessionState {
         // Never return user SQL's open transaction or locks to the catalog pool.
         match std::mem::replace(&mut self.pinned, Pinned::Nothing) {
             Pinned::Postgres(c, _) => drop(c.detach()),
-            Pinned::MySql(c) => drop(c.detach()),
+            Pinned::MySql(c, _) => drop(c.detach()),
             Pinned::Sqlite(c) => drop(c.detach()),
             Pinned::Nothing => {}
         }
@@ -1081,20 +1090,28 @@ impl Db {
         let Some(slot) = self.session_slot() else {
             return self.query_cancellable(sql, id, cancel, deadline).await;
         };
+        let end = tokio::time::Instant::now() + deadline;
         let mut held = tokio::select! {
             biased;
             () = cancel.cancelled() => return Ok(QueryResult { cancelled: true, ..Default::default() }),
-            r = tokio::time::timeout(deadline, slot.lock()) => r.map_err(|_| anyhow::anyhow!("timed out waiting for the shared SQL session"))?,
+            r = tokio::time::timeout_at(end, slot.lock()) => r.map_err(|_| anyhow::anyhow!("timed out waiting for the shared SQL session"))?,
         };
         let session = match held.as_mut() {
             Some(s) => s,
-            None => held.insert(
-                tokio::time::timeout(deadline, SessionState::open(self))
-                    .await
-                    .map_err(|_| anyhow::anyhow!("timed out opening the SQL session"))??,
-            ),
+            None => held.insert(tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(QueryResult { cancelled: true, ..Default::default() }),
+                r = tokio::time::timeout_at(end, SessionState::open(self)) => {
+                    r.map_err(|_| anyhow::anyhow!("timed out opening the SQL session"))??
+                }
+            }),
         };
-        session.query(self, sql, id, cancel, deadline).await
+        let remaining = end.saturating_duration_since(tokio::time::Instant::now());
+        anyhow::ensure!(
+            !remaining.is_zero(),
+            "timed out before running the SQL statement"
+        );
+        session.query(self, sql, id, cancel, remaining).await
     }
 
     pub async fn kill(&self, query_id: &str) -> Result<()> {
@@ -1236,6 +1253,112 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelling_session_setup_sends_no_sql_and_allows_retry() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("adit-setup-{}.db", std::process::id()));
+        std::fs::File::create_new(&path)?;
+        let db = Db::sqlite(path.to_str().unwrap(), Access::ReadWrite).await?;
+        let mut occupied = Vec::new();
+        for _ in 0..4 {
+            occupied.push(db.session().await?);
+        }
+        let cancel = CancellationToken::new();
+        let pending = db.query_session_cancellable(
+            "CREATE TABLE must_not_exist (a int)",
+            "setup",
+            &cancel,
+            Duration::from_secs(5),
+        );
+        tokio::pin!(pending);
+        tokio::select! {
+            r = &mut pending => panic!("setup finished with the pool full: {r:?}"),
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        cancel.cancel();
+        let out = tokio::time::timeout(Duration::from_millis(300), &mut pending).await??;
+        assert!(out.cancelled && out.cancel_error.is_none());
+        assert!(db.session_slot().unwrap().lock().await.is_none());
+        drop(occupied);
+        let out = db
+            .query_session_cancellable(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'must_not_exist'",
+                "retry",
+                &CancellationToken::new(),
+                QUERY_TIMEOUT,
+            )
+            .await?;
+        assert_eq!(out.rows[0][0], "0");
+        db.close().await;
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_lock_and_open_share_one_deadline() -> Result<()> {
+        let db = Db::sqlite("sqlite::memory:", Access::ReadWrite).await?;
+        let mut occupied = Vec::new();
+        for _ in 0..4 {
+            occupied.push(db.session().await?);
+        }
+        let held = db.session_slot().unwrap().lock().await;
+        let cancel = CancellationToken::new();
+        let pending = db.query_session_cancellable(
+            "SELECT 1",
+            "deadline",
+            &cancel,
+            Duration::from_millis(500),
+        );
+        tokio::pin!(pending);
+        let start = tokio::time::Instant::now();
+        tokio::select! {
+            r = &mut pending => panic!("setup finished with the slot locked: {r:?}"),
+            () = tokio::time::sleep(Duration::from_millis(400)) => {}
+        }
+        drop(held);
+        let error = tokio::time::timeout(Duration::from_millis(250), &mut pending)
+            .await?
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out opening"));
+        assert!(start.elapsed() < Duration::from_millis(700));
+        assert!(db.session_slot().unwrap().lock().await.is_none());
+        drop(occupied);
+        db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_lock_and_execution_share_one_deadline() -> Result<()> {
+        let db = Db::sqlite("sqlite::memory:", Access::ReadWrite).await?;
+        let cancel = CancellationToken::new();
+        db.query_session_cancellable("SELECT 1", "open", &cancel, QUERY_TIMEOUT)
+            .await?;
+        let held = db.session_slot().unwrap().lock().await;
+        let pending = db.query_session_cancellable(
+            "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<5000000) \
+             SELECT sum(i) FROM s",
+            "deadline",
+            &cancel,
+            Duration::from_millis(500),
+        );
+        tokio::pin!(pending);
+        tokio::select! {
+            r = &mut pending => panic!("query finished with the slot locked: {r:?}"),
+            () = tokio::time::sleep(Duration::from_millis(400)) => {}
+        }
+        drop(held);
+        let error = tokio::time::timeout(Duration::from_millis(250), &mut pending)
+            .await?
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        let error = db
+            .query_session_cancellable("SELECT 1", "after", &cancel, QUERY_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(error.downcast_ref::<NotRun>().is_some());
+        db.close().await;
+        Ok(())
+    }
 
     /// `kill` finds a query by its id only while it runs: afterwards the
     /// pid may serve someone else's query, and cancelling it would stop
