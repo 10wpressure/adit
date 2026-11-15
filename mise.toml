@@ -89,7 +89,7 @@ depends = ["up"]
 run = "cargo run --features dev --bin seed"
 
 [tasks.test]
-description = "Run all tests (integration tests manage their own containers)"
+description = "Run unit and process tests without database servers"
 run = "cargo test --all-features"
 
 [tasks.mariadb-check]
@@ -150,9 +150,13 @@ run = [
 ]
 
 [tasks.check]
-description = "Everything CI would run"
+description = "Fast CI checks without database servers"
 # deliberately not `fmt`: it rewrites sources while lint and test read them
 depends = ["fmt-check", "lint", "test"]
+
+[tasks.full-check]
+description = "All local gates, including database smoke and MariaDB regressions"
+run = ["mise run check", "mise run smoke", "mise run mariadb-check"]
 
 [tasks.spike]
 description = "Run a throwaway spike from .scripts, e.g. mise run spike clickhouse-dynamic"

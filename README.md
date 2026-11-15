@@ -569,6 +569,8 @@ predictable:
 mise run check   # fmt, clippy, the unit tests — no Docker needed, seconds
 mise run up      # the local ClickHouse/Postgres/MySQL stack
 mise run smoke   # the checks that need real servers
+mise run mariadb-check # start MariaDB and run its three ignored regression tests
+mise run full-check # check, smoke and mariadb-check in sequence (Docker required)
 ```
 
 `mise run hooks` installs that pre-commit hook. `mise run install-on-commit`
@@ -598,6 +600,13 @@ print wire-level detail rather than a pass/fail:
 the keyboard. `.github/workflows/ci.yml` runs the same list against the
 same compose stack, and a test fails when the two differ — but there is
 no remote yet, so CI has never run, and smoke is the gate today.
+
+The CI database job also starts the optional MariaDB fixture and runs
+`cargo test --all-features mariadb_ -- --ignored`: adapter deadlines, the
+read-only compound-command guard and statement splitting. `mise run full-check`
+includes this gate locally; missing/unhealthy fixtures or failed assertions
+fail validation. Ordinary `cargo test` and the pre-commit hook keep these tests
+ignored so they remain usable without database servers.
 
 Every check carries a negative control. Two of them were once found to be
 incapable of failing at all, which is the same as not existing.

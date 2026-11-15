@@ -663,9 +663,11 @@ is rejected by Rust and Go TLS stacks.
 
 **The database checks use that stack; `cargo test` does not.** Unit tests
 need no server — the UI is tested through an offline ClickHouse client and
-SQLite files — so `cargo test` works on a clean checkout. Everything that
-needs a real server is a `--*-check` subcommand against `dev/compose.yaml`,
-run by `mise run smoke`. Each check exits non-zero on any failure, and a
+SQLite files — so `cargo test` works on a clean checkout. The `--*-check`
+subcommands against `dev/compose.yaml` run through `mise run smoke`; three
+ignored MariaDB regressions run through `mise run mariadb-check` and CI's
+database job. `mise run full-check` runs the fast gates, smoke and MariaDB
+regressions in sequence. Each check exits non-zero on any failure, and a
 phase that could not run is a failure, not a skip. Moving them to cargo tests
 that start their own containers (`testcontainers`) is planned, not done.
 
@@ -729,7 +731,8 @@ connection is read-only for the same reasons in both.
   every kind. MariaDB's top-level `BEGIN NOT ATOMIC`, `IF`, `CASE`, `LOOP`,
   `WHILE` and `REPEAT` enter the same body counter; `BEGIN` alone remains a
   transaction. `mise run mariadb-check` tests the adapter and splitter against
-  an optional MariaDB container.
+  an optional MariaDB container; CI starts it explicitly and executes the same
+  three ignored tests. Fixture startup or assertion failures fail the gate.
 - Values are strings, SQL NULL is JSON `null`, and a value adit cannot read
   is `null` with a caveat naming its column — never a stand-in that reads
   as data.

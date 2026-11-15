@@ -114,5 +114,10 @@ jobs:
           XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
         run: ./target/debug/adit --sqlite-check
 
+      - name: start the MariaDB regression fixture
+        run: docker compose -f dev/compose.yaml --profile mariadb up -d --wait mariadb
+      - name: MariaDB deadlines, read-only guard and statement splitting
+        run: cargo test --all-features mariadb_ -- --ignored
+
       - if: always()
-        run: docker compose -f dev/compose.yaml logs --no-color --tail=50
+        run: docker compose -f dev/compose.yaml --profile mariadb logs --no-color --tail=50
