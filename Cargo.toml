@@ -23,6 +23,12 @@ default-run = "adit"
 # PATH beside adit. `cargo run --features dev --bin seed`.
 [features]
 dev = ["dep:fake", "dep:rand"]
+gui = ["dep:gpui-kit", "tokio-util/rt"]
+
+[[bin]]
+name = "adit-gui"
+path = "src/bin/adit-gui/main.rs"
+required-features = ["gui"]
 
 [[bin]]
 name = "seed"
@@ -55,6 +61,9 @@ uuid = "1.26.1"
 # crossterm, so it adds nothing to the tree
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui-kit = { version = "=0.7.3", features = ["tree-sitter-sql"], optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

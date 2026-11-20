@@ -63,6 +63,27 @@ cargo install --path .
 
 Requires Rust 1.98 or newer. Once published, `cargo install adit`.
 
+## Desktop GUI (macOS)
+
+Build and install the standalone graphical client from this checkout:
+
+```sh
+cargo install --path . --locked --features gui --bin adit-gui
+adit-gui
+```
+
+For development, use `cargo run --features gui --bin adit-gui`. The ordinary
+`adit` command still runs the TUI and its headless subcommands.
+
+Choose a profile to connect. Each profile has its own read-only worksheet.
+Open a schema or database and click a table for a 200-row preview. **Run** or
+**⌘Enter** executes the selected SQL, or the whole editor when nothing is
+selected. Switching profiles preserves the editor and routes pending results
+to the worksheet that started the query. Drag across result cells or
+Shift-click the opposite corner, then use **Copy cells** or **⌘C**. **Copy row**
+includes every column of the selected rows. SQL NULL appears in italics and
+copies as the text `NULL`.
+
 ## Configure
 
 `~/.config/adit/config.toml`, or `$XDG_CONFIG_HOME/adit/config.toml` —
