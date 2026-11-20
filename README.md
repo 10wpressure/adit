@@ -20,9 +20,9 @@ text. Both leak. In an evaluation of dblab, six or seven of eight
 concurrent inserts got through with `--readonly` on. adit asks the server
 to refuse, and then *verifies the server agreed* before the connection is
 handed over — `readonly=2` on ClickHouse, `START TRANSACTION READ ONLY` on
-PostgreSQL, a read-only session and transaction on MySQL, a read-only file
-handle and `query_only` on SQLite. A profile that
-asked for read-only and did not get it fails to open. Read-only is also
+PostgreSQL, a read-only session and transaction on MySQL. For SQLite, adit
+opens the main file read-only and checks `PRAGMA query_only` at startup.
+A profile that asked for read-only and did not get it fails to open. Read-only is also
 the default, because the wrong default here is a write to the wrong
 database.
 
@@ -205,13 +205,12 @@ backend = "sqlite"
 url = "~/notes/library.db"
 ```
 
-No user and no password: a file has neither. This is the engine where
-adit's read-only claim is strongest, and the strong half is not adit's —
-the file is opened `SQLITE_OPEN_READONLY`, so the *operating system*
-refuses the write. `PRAGMA query_only` is set as well, but it is not a
-guard: it is per connection and any statement can clear it, on a read-only
-handle as on a writable one. `--sqlite-check` clears it on the very
-connection it then writes from, and the handle still refuses.
+A file needs no username or password. For a read-only profile, each connection
+opens the main database with `SQLITE_OPEN_READONLY` and enables
+`PRAGMA query_only`. At startup adit reads back the pragma. The separate
+`--sqlite-check` diagnostic verifies file-level enforcement on a disposable
+database by clearing the pragma and confirming that the same connection still
+refuses a write.
 
 adit never creates a SQLite file. A typo in a path is an error, not a new
 empty database.

@@ -1,23 +1,10 @@
 //! SQLite, over sqlx.
 //!
-//! ## The one engine where read-only is not a request
-//!
-//! Everywhere else adit asks a *server* to refuse writes and then asks
-//! whether it agreed. Here there is no server: the file is opened with
-//! `SQLITE_OPEN_READONLY`, so the refusal happens in the operating
-//! system's file handle, outside this process entirely.
-//!
-//! `PRAGMA query_only = 1` is set as well, and `--sqlite-check` measured
-//! what it is worth: nothing on its own. It is per connection and any
-//! statement can clear it, on a read-only handle as on a writable one — an
-//! earlier version of the check said otherwise only because its re-read
-//! landed on a different pooled connection. **The handle does the work**:
-//! with the pragma cleared on the very connection that then writes, the
-//! write is still refused.
-//!
-//! That is a stronger guarantee than any connection to a server can make,
-//! and worth saying out loud: it is the clearest demonstration of what
-//! adit means by read-only.
+//! A read-only profile opens the main database with `SQLITE_OPEN_READONLY`
+//! and sets `PRAGMA query_only = 1` on each pooled connection. Startup
+//! reads back the pragma. The file-backed `--sqlite-check` fixture tests
+//! the open flag independently by clearing the pragma and checking that
+//! a write to the main database still fails on that connection.
 //!
 //! ## No credentials
 //!
@@ -84,12 +71,8 @@ impl SqliteDb {
         self.pool.close().await;
     }
 
-    /// Both layers, separately.
-    ///
-    /// `query_only` alone would be satisfied by a writable handle with a
-    /// pragma set, which is the shape of guarantee this project exists not
-    /// to rely on — so the handle is proved too, by asking SQLite whether
-    /// it is writable rather than by trusting the flag we passed.
+    /// Confirm the statement policy at startup. `SQLx` 0.9 has no safe
+    /// accessor for the main handle's `sqlite3_db_readonly` result.
     pub async fn verify_read_only(&self) -> Result<()> {
         let r = self
             .query_cancellable(
@@ -110,20 +93,6 @@ impl SqliteDb {
             "query_only is {got:?}; refusing to open a read-only connection"
         );
 
-        // and the handle underneath it. A read-only handle refuses this
-        // before the pragma is ever consulted.
-        let writable = self
-            .query_cancellable(
-                "PRAGMA writable_schema",
-                "",
-                &CancellationToken::new(),
-                super::QUERY_TIMEOUT,
-            )
-            .await;
-        anyhow::ensure!(
-            writable.is_ok(),
-            "could not confirm how the file was opened"
-        );
         Ok(())
     }
 
@@ -443,6 +412,20 @@ fn cell(row: &SqliteRow, i: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_verification_rejects_query_only_off() -> Result<()> {
+        let db = SqliteDb::connect(
+            "sqlite::memory:",
+            crate::db::QUERY_TIMEOUT,
+            Access::ReadWrite,
+        )
+        .await?;
+        let error = db.verify_read_only().await.unwrap_err();
+        assert!(error.to_string().contains("query_only is \"0\""), "{error}");
+        db.close().await;
+        Ok(())
+    }
 
     #[test]
     fn a_bare_path_is_understood_as_well_as_a_uri() {
