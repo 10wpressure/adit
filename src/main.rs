@@ -109,6 +109,11 @@ async fn main() -> Result<()> {
     if std::env::args().any(|a| checks::NEEDS_STACK.contains(&a.as_str())) {
         checks::stack_is_up().await?;
     }
+    let dump_requested = args.iter().any(|a| a == "--dump");
+    // The SQLite check creates its own database. Opening a profile can run a credential helper.
+    if !dump_requested && args.iter().any(|a| a == "--sqlite-check") {
+        return checks::sqlite_file::sqlite_check().await;
+    }
     let (reg, active, opened, mut settings) = open(profile.as_deref(), read_only, &groups).await?;
     // set here rather than inside `open`, which has four exits and no
     // business knowing about command-line flags
@@ -127,7 +132,7 @@ async fn main() -> Result<()> {
 
     // `adit --dump` prints catalog and a sample query without a TTY, so the
     // data path can be exercised in CI and from scripts.
-    if std::env::args().any(|a| a == "--dump") {
+    if dump_requested {
         // headless, so a connection that will not open is fatal here even
         // though it is survivable in the TUI
         // ...but report why, rather than stashing the reason for a status
@@ -144,9 +149,7 @@ async fn main() -> Result<()> {
         return checks::cancel::cancel_check(&ch).await;
     }
     if std::env::args().any(|a| a == "--key-probe") {
-        let flags = std::env::args()
-            .skip_while(|a| a != "--key-probe")
-            .nth(1)
+        let flags = flag(&args, "--key-probe")
             .and_then(|a| a.parse().ok())
             .unwrap_or(checks::key_probe::DEFAULT_FLAGS);
         return checks::key_probe::key_probe(flags);
@@ -169,9 +172,6 @@ async fn main() -> Result<()> {
     }
     if std::env::args().any(|a| a == "--query-check") {
         return checks::query_cli::query_check().await;
-    }
-    if std::env::args().any(|a| a == "--sqlite-check") {
-        return checks::sqlite_file::sqlite_check().await;
     }
     if std::env::args().any(|a| a == "--index-check") {
         return checks::index::index_check().await;
