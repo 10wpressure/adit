@@ -361,7 +361,7 @@ fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
 /// kept in a dotfiles repository and linked into place would otherwise
 /// become a plain file, and the repository's copy would silently stop
 /// being the one in use.
-fn write_atomically(path: &Path, text: &str) -> Result<()> {
+pub fn write_atomically(path: &Path, text: &str) -> Result<()> {
     use std::io::Write;
     let resolved = match std::fs::canonicalize(path) {
         Ok(target) => target,

@@ -75,6 +75,9 @@ adit-gui
 For development, use `cargo run --features gui --bin adit-gui`. The ordinary
 `adit` command still runs the TUI and its headless subcommands.
 
+The GUI starts in dark mode. The theme button at the bottom of the connections
+sidebar switches between light and dark and remembers your choice.
+
 Choose a profile to connect. Each profile has its own read-only worksheet.
 Open a schema or database and click a table for a 200-row preview. **Run** or
 **⌘Enter** executes the selected SQL, or the whole editor when nothing is

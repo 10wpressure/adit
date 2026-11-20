@@ -5,7 +5,7 @@ use adit::{
     db::SHUTDOWN_GRACE,
 };
 use gpui_kit::component::{
-    ActiveTheme as _,
+    ActiveTheme as _, IconName, Theme, ThemeMode,
     button::{Button, ButtonVariants as _},
 };
 use gpui_kit::{
@@ -51,6 +51,14 @@ pub(super) fn run() -> anyhow::Result<()> {
         .with_assets(gpui::assets::Assets)
         .run(move |cx| {
             gpui::init(cx);
+            let saved =
+                std::fs::read_to_string(path.with_file_name("gui-theme")).unwrap_or_default();
+            let mode = if saved.trim() == "light" {
+                ThemeMode::Light
+            } else {
+                ThemeMode::Dark
+            };
+            Theme::change(mode, None, cx);
             cx.set_app_identity("io.adit.desktop", "Adit");
             cx.bind_keys([
                 KeyBinding::new("cmd-enter", RunSql, Some("AditWorksheet > Input")),
@@ -102,6 +110,31 @@ struct Desktop {
 }
 
 impl Desktop {
+    fn theme_switch(cx: &mut Context<Self>) -> Button {
+        let (next, icon, label) = if cx.theme().is_dark() {
+            (ThemeMode::Light, IconName::Sun, "Use light theme")
+        } else {
+            (ThemeMode::Dark, IconName::Moon, "Use dark theme")
+        };
+        Button::new("theme")
+            .ghost()
+            .icon(icon)
+            .label(label)
+            .on_click(cx.listener(move |this, _, w, cx| {
+                Theme::change(next, Some(w), cx);
+                if let Err(e) = adit::config_edit::write_atomically(
+                    &Config::path().with_file_name("gui-theme"),
+                    next.name(),
+                ) {
+                    this.message = format!(
+                        "Couldn't save the theme preference. {}",
+                        adit::ui::whole(&e)
+                    );
+                }
+                cx.notify();
+            }))
+    }
+
     fn select(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.active = Some(name.to_owned());
         self.sheets
@@ -161,7 +194,14 @@ impl Render for Desktop {
             .border_color(cx.theme().border)
             .bg(cx.theme().sidebar)
             .child(div().px_3().py_3().text_sm().child("Connections"))
-            .child(profiles);
+            .child(profiles)
+            .child(
+                div()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(Self::theme_switch(cx)),
+            );
         let sheet = self.active.as_ref().and_then(|name| self.sheets.get(name));
         let main = div().flex_1().min_w_0().size_full();
         let main = if let Some(view) = sheet {

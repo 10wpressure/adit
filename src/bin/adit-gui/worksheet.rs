@@ -8,7 +8,7 @@ use adit::{
     ui,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, StyledExt as _,
     button::{Button, ButtonVariants as _},
     input::{Editor, EditorState},
     table::{DataTable, TableState},
@@ -33,6 +33,8 @@ pub(super) struct Worksheet {
     namespaces: Vec<String>,
     tables: Vec<String>,
     catalog_status: String,
+    connect_error: Option<String>,
+    show_details: bool,
     loading: bool,
 }
 
@@ -56,6 +58,8 @@ impl Worksheet {
             namespaces: vec![],
             tables: vec![],
             catalog_status: String::new(),
+            connect_error: None,
+            show_details: false,
             loading: false,
         };
         sheet.connect(window, cx);
@@ -89,7 +93,8 @@ impl Worksheet {
             return;
         }
         self.loading = true;
-        self.catalog_status = "Connecting…".into();
+        self.connect_error = None;
+        self.show_details = false;
         let reg = self.worker.registry.clone();
         let profile = self.profile.clone();
         self.job(
@@ -103,7 +108,7 @@ impl Worksheet {
                         this.db = Some(db);
                         this.load_catalog(None, w, cx);
                     }
-                    Err(e) => this.catalog_status = ui::whole(&e),
+                    Err(e) => this.connect_error = Some(ui::whole(&e)),
                 }
             },
         );
@@ -223,6 +228,120 @@ impl Worksheet {
         }
     }
 
+    fn connection_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut panel = div()
+            .w_full()
+            .max_w(px(500.))
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().sidebar)
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(self.profile.clone()),
+            );
+        if let Some(details) = &self.connect_error {
+            let (title, hint) = connection_message(details);
+            panel = panel
+                .child(
+                    div()
+                        .id("connection-error")
+                        .role(gpui_kit::Role::Alert)
+                        .aria_label(format!("{}. {title}. {hint}", self.profile))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Icon::new(IconName::TriangleAlert).text_color(cx.theme().warning))
+                        .child(div().text_xl().font_semibold().child(title)),
+                )
+                .child(div().text_sm().child(hint))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("retry")
+                                .primary()
+                                .label("Retry connection")
+                                .on_click(cx.listener(|this, _, w, cx| this.connect(w, cx))),
+                        )
+                        .child(
+                            Button::new("details")
+                                .ghost()
+                                .label(if self.show_details {
+                                    "Hide details"
+                                } else {
+                                    "Show details"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_details = !this.show_details;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .when(self.show_details, |d| {
+                    d.child(Self::error_details(details, cx))
+                });
+        } else {
+            panel = panel.child(
+                div()
+                    .id("connecting")
+                    .role(gpui_kit::Role::Status)
+                    .aria_label("Connecting")
+                    .child("Connecting…"),
+            );
+        }
+        div()
+            .id("connection-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .w_full()
+                    .min_h_full()
+                    .p_4()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(panel),
+            )
+    }
+
+    fn error_details(details: &str, cx: &Context<Self>) -> impl IntoElement {
+        let text = gpui_kit::SharedString::from(details.to_owned());
+        div()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .pt_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .id("error-detail")
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(text.clone())
+                    .text_sm()
+                    .child(text.clone()),
+            )
+            .child(
+                Button::new("copy-error")
+                    .ghost()
+                    .compact()
+                    .label("Copy details")
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                    }),
+            )
+    }
+
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.running.is_some();
         let title = self
@@ -296,11 +415,7 @@ impl Worksheet {
                     .label("Catalog  ↻")
                     .disabled(self.loading)
                     .on_click(cx.listener(|this, _, w, cx| {
-                        if this.db.is_some() {
-                            this.load_catalog(None, w, cx);
-                        } else {
-                            this.connect(w, cx);
-                        }
+                        this.load_catalog(None, w, cx);
                     }))
             }))
             .when(!self.catalog_status.is_empty(), |d| {
@@ -362,6 +477,27 @@ impl Worksheet {
     }
 }
 
+fn connection_message(details: &str) -> (&'static str, &'static str) {
+    // Drivers can flatten transport errors while scrubbing credentials.
+    let message = details.to_ascii_lowercase();
+    if message.contains("connection refused") {
+        (
+            "Connection refused",
+            "Check that the database is running and the profile points to the right host and port.",
+        )
+    } else if message.contains("timed out") || message.contains("timeout") {
+        (
+            "Connection timed out",
+            "Check your network and whether the database is reachable, then retry.",
+        )
+    } else {
+        (
+            "Couldn’t open connection",
+            "Open the details to see why this profile could not connect.",
+        )
+    }
+}
+
 fn result_status(data: &QueryResult, started: Instant) -> String {
     let count = data.rows.len();
     let unit = if count == 1 { "row" } else { "rows" };
@@ -378,6 +514,9 @@ fn result_status(data: &QueryResult, started: Instant) -> String {
 
 impl Render for Worksheet {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.db.is_none() {
+            return self.connection_view(cx).into_any_element();
+        }
         let result_bar = div()
             .flex()
             .items_center()
@@ -443,5 +582,30 @@ impl Render for Worksheet {
                             .child(self.status.clone()),
                     ),
             )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connection_message;
+
+    #[test]
+    fn connection_summary_handles_wrapped_and_unknown_errors() {
+        assert_eq!(
+            connection_message(
+                "checking readonly: tcp connect error: Connection refused (os error 61)"
+            )
+            .0,
+            "Connection refused"
+        );
+        assert_eq!(
+            connection_message("connection attempt timed out").0,
+            "Connection timed out"
+        );
+        assert_eq!(
+            connection_message("secret helper failed").0,
+            "Couldn’t open connection"
+        );
     }
 }
