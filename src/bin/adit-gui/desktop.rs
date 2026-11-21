@@ -1,11 +1,11 @@
-use super::worksheet::Worksheet;
+use super::worksheet::{CatalogView, Worksheet};
 use adit::{
     config::Config,
     conn::{self, ProfileRow, Registry},
     db::SHUTDOWN_GRACE,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Theme, ThemeMode,
+    ActiveTheme as _, Icon, IconName, StyledExt as _, Theme, ThemeMode,
     button::{Button, ButtonVariants as _},
 };
 use gpui_kit::{
@@ -37,7 +37,12 @@ pub(super) fn run() -> anyhow::Result<()> {
         Err(e) => (Config::default(), adit::ui::whole(&e)),
     };
     let reg = Registry::new(config).read_only();
-    let profiles = reg.rows();
+    let mut profiles = reg.rows();
+    profiles.sort_by_cached_key(|row| {
+        row.group.as_ref().map_or((true, 0, String::new()), |g| {
+            (false, g.rank, g.name.clone())
+        })
+    });
     let worker = Worker {
         runtime: runtime.handle().clone(),
         tasks: TaskTracker::new(),
@@ -58,7 +63,7 @@ pub(super) fn run() -> anyhow::Result<()> {
             } else {
                 ThemeMode::Dark
             };
-            Theme::change(mode, None, cx);
+            apply_theme(mode, cx);
             cx.set_app_identity("io.adit.desktop", "Adit");
             cx.bind_keys([
                 KeyBinding::new("cmd-enter", RunSql, Some("AditWorksheet > Input")),
@@ -79,6 +84,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                     profiles,
                     sheets: HashMap::new(),
                     active: None,
+                    catalog: None,
                     worker: app_worker,
                     message,
                 })
@@ -101,9 +107,38 @@ pub(super) fn run() -> anyhow::Result<()> {
     startup_error.take().map_or(Ok(()), Err)
 }
 
+fn apply_theme(mode: ThemeMode, cx: &mut gpui::App) {
+    Theme::change(mode, None, cx);
+    Theme::update(cx, |theme| {
+        let color =
+            |dark, light| gpui::Hsla::from(gpui::rgb(if mode.is_dark() { dark } else { light }));
+        theme.background = color(0x17_1c_23, 0xff_ff_ff);
+        theme.sidebar = color(0x10_16_1c, 0xf3_f6_f8);
+        theme.border = color(0x31_3b_46, 0xd5_df_e3);
+        theme.muted_foreground = color(0xa2_af_bb, 0x54_65_74);
+        theme.primary = color(0x82_de_ca, 0x00_6c_5b);
+        theme.primary_foreground = color(0x0c_2e_27, 0xff_ff_ff);
+        theme.primary_hover = color(0xa1_ea_d9, 0x00_5a_4b);
+        theme.primary_active = color(0x63_c5_af, 0x00_4c_40);
+        theme.button_primary = theme.primary;
+        theme.button_primary_foreground = theme.primary_foreground;
+        theme.button_primary_hover = theme.primary_hover;
+        theme.button_primary_active = theme.primary_active;
+        theme.ring = theme.primary;
+        theme.drag_border = theme.primary;
+        theme.warning = color(0xf6_c5_73, 0x87_4d_00);
+        theme.list_active = color(0x23_44_3e, 0xd8_ee_e8);
+        theme.table = theme.background;
+        theme.table_head = theme.sidebar;
+        theme.table_head_foreground = theme.muted_foreground;
+        theme.table_row_border = theme.border;
+    });
+}
+
 struct Desktop {
     profiles: Vec<ProfileRow>,
     active: Option<String>,
+    catalog: Option<Entity<CatalogView>>,
     sheets: HashMap<String, Entity<Worksheet>>,
     worker: Worker,
     message: String,
@@ -120,8 +155,8 @@ impl Desktop {
             .ghost()
             .icon(icon)
             .label(label)
-            .on_click(cx.listener(move |this, _, w, cx| {
-                Theme::change(next, Some(w), cx);
+            .on_click(cx.listener(move |this, _, _, cx| {
+                apply_theme(next, cx);
                 if let Err(e) = adit::config_edit::write_atomically(
                     &Config::path().with_file_name("gui-theme"),
                     next.name(),
@@ -136,67 +171,100 @@ impl Desktop {
     }
 
     fn select(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active.as_deref() == Some(name) {
+            return;
+        }
         self.active = Some(name.to_owned());
-        self.sheets
+        let sheet = self
+            .sheets
             .entry(name.to_owned())
             .or_insert_with(|| cx.new(|cx| Worksheet::new(name, self.worker.clone(), window, cx)));
+        self.catalog = Some(cx.new(|cx| CatalogView::new(sheet.clone(), cx)));
         cx.notify();
+    }
+
+    fn profile_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut profiles = div()
+            .id("profiles")
+            .when(self.active.is_some(), |p| p.max_h(gpui::relative(0.5)))
+            .pb_2()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_2();
+        let mut previous = None;
+        for (index, profile) in self.profiles.iter().enumerate() {
+            let group = profile.group.as_ref().map(|g| g.name.as_str());
+            if previous != Some(group) {
+                profiles = profiles.child(
+                    div()
+                        .id(("group", index))
+                        .role(gpui::Role::Label)
+                        .aria_label(group.unwrap_or("Ungrouped").to_owned())
+                        .px_2()
+                        .pt_3()
+                        .pb_1()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(group.unwrap_or("Ungrouped").to_owned()),
+                );
+                previous = Some(group);
+            }
+            let name = profile.name.clone();
+            let active = self.active.as_ref() == Some(&name);
+            profiles = profiles.child(
+                Button::new(("profile", index))
+                    .ghost()
+                    .w_full()
+                    .accessibility_label(if profile.production {
+                        format!("{name}, production")
+                    } else {
+                        name.clone()
+                    })
+                    .tooltip(name.clone())
+                    .when(active, |b| b.bg(cx.theme().list_active))
+                    .child(Icon::new(IconName::HardDrive).text_color(if active {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().muted_foreground
+                    }))
+                    .child(div().flex_1().truncate().child(name.clone()))
+                    .when(profile.production, |b| {
+                        b.child(div().text_xs().text_color(cx.theme().warning).child("Prod"))
+                    })
+                    .on_click(cx.listener(move |this, _, w, cx| this.select(&name, w, cx))),
+            );
+        }
+        profiles
     }
 }
 
 impl Render for Desktop {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut profiles = div()
-            .id("profiles")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px_2();
-        for (index, profile) in self.profiles.iter().enumerate() {
-            let name = profile.name.clone();
-            let group = profile.group.as_ref().map(|g| g.name.as_str());
-            let context = [group, profile.production.then_some("production")]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" · ");
-            let active = self.active.as_ref() == Some(&name);
-            profiles = profiles.child(
-                div()
-                    .mb_1()
-                    .rounded_md()
-                    .when(active, |d| d.bg(cx.theme().accent))
-                    .child(
-                        Button::new(("profile", index))
-                            .ghost()
-                            .w_full()
-                            .label(profile.name.clone())
-                            .on_click(cx.listener(move |this, _, w, cx| this.select(&name, w, cx))),
-                    )
-                    .when(!context.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .px_2()
-                                .pb_1()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(context),
-                        )
-                    }),
-            );
-        }
         let side = div()
             .flex()
             .flex_col()
-            .w(px(190.))
+            .w(px(228.))
             .flex_shrink_0()
             .border_r_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().sidebar)
-            .child(div().px_3().py_3().text_sm().child("Connections"))
-            .child(profiles)
             .child(
                 div()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .text_sm()
+                    .font_semibold()
+                    .child("Connections"),
+            )
+            .child(self.profile_list(cx))
+            .when_some(self.catalog.clone(), gpui::ParentElement::child)
+            .child(
+                div()
+                    .mt_auto()
+                    .flex_shrink_0()
                     .p_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
@@ -208,9 +276,16 @@ impl Render for Desktop {
             main.child(view.clone())
         } else {
             main.flex()
+                .flex_col()
+                .gap_3()
                 .items_center()
                 .justify_center()
                 .text_color(cx.theme().muted_foreground)
+                .child(
+                    Icon::new(IconName::SquareTerminal)
+                        .size(px(32.))
+                        .text_color(cx.theme().primary),
+                )
                 .child(if self.profiles.is_empty() {
                     format!("Add a profile in {}", Config::path().display())
                 } else {

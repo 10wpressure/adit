@@ -11,6 +11,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, StyledExt as _,
     button::{Button, ButtonVariants as _},
     input::{Editor, EditorState},
+    resizable::{resizable_panel, v_resizable},
     table::{DataTable, TableState},
 };
 use gpui_kit::{
@@ -38,11 +39,34 @@ pub(super) struct Worksheet {
     loading: bool,
 }
 
+/// Renders the active worksheet's catalog in the connections sidebar.
+pub(super) struct CatalogView(Entity<Worksheet>);
+
+impl CatalogView {
+    pub fn new(sheet: Entity<Worksheet>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&sheet, |_, _, cx| cx.notify()).detach();
+        Self(sheet)
+    }
+}
+
+impl Render for CatalogView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.0.update(cx, |sheet, cx| {
+            if sheet.db.is_some() {
+                sheet.catalog(cx).into_any_element()
+            } else {
+                div().into_any_element()
+            }
+        })
+    }
+}
+
 impl Worksheet {
     pub fn new(profile: &str, worker: Worker, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("sql")
+                .placeholder("Write a SQL query…")
                 .line_number(true)
         });
         let mut sheet = Self {
@@ -356,15 +380,33 @@ impl Worksheet {
             .flex()
             .items_center()
             .justify_between()
-            .px_3()
-            .py_2()
+            .px_4()
+            .py_3()
+            .gap_3()
+            .border_b_1()
+            .border_color(cx.theme().border)
             .child(
-                div().child(title).child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Read-only worksheet"),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .id("worksheet-title")
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(format!("{title}, read-only worksheet"))
+                    .child(Icon::new(IconName::SquareTerminal).text_color(cx.theme().primary))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(div().truncate().text_lg().font_semibold().child(title))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Read-only worksheet"),
+                            ),
+                    ),
             )
             .child(if busy {
                 Button::new("cancel")
@@ -379,10 +421,43 @@ impl Worksheet {
             } else {
                 Button::new("run")
                     .primary()
+                    .icon(IconName::Play)
                     .label("Run  ⌘↵")
                     .disabled(self.db.is_none())
                     .on_click(cx.listener(|this, _, w, cx| this.run_editor(w, cx)))
             })
+    }
+
+    fn catalog_navigation(&self, cx: &mut Context<Self>) -> Button {
+        if let Some(ns) = &self.namespace {
+            Button::new("back")
+                .ghost()
+                .icon(IconName::ChevronLeft)
+                .compact()
+                .max_w(px(140.))
+                .overflow_hidden()
+                .label(ns.clone())
+                .accessibility_label(format!("Back to catalog from {ns}"))
+                .tooltip("Back to catalog")
+                .disabled(self.loading)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.namespace = None;
+                    this.tables.clear();
+                    this.catalog_status.clear();
+                    cx.notify();
+                }))
+        } else {
+            Button::new("reload")
+                .ghost()
+                .compact()
+                .accessibility_label("Reload catalog")
+                .icon(IconName::RefreshCw)
+                .tooltip("Reload catalog")
+                .disabled(self.loading)
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.load_catalog(None, w, cx);
+                }))
+        }
     }
 
     fn catalog(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -394,30 +469,22 @@ impl Worksheet {
         div()
             .flex()
             .flex_col()
-            .w(px(200.))
-            .flex_shrink_0()
-            .border_r_1()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .border_t_1()
             .border_color(cx.theme().border)
-            .child(div().p_2().child(if let Some(ns) = &self.namespace {
-                Button::new("back")
-                    .ghost()
-                    .label(format!("‹  {ns}"))
-                    .disabled(self.loading)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.namespace = None;
-                        this.tables.clear();
-                        this.catalog_status.clear();
-                        cx.notify();
-                    }))
-            } else {
-                Button::new("reload")
-                    .ghost()
-                    .label("Catalog  ↻")
-                    .disabled(self.loading)
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.load_catalog(None, w, cx);
-                    }))
-            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pl_4()
+                    .pr_2()
+                    .py_2()
+                    .child(div().text_sm().font_semibold().child("Catalog"))
+                    .child(self.catalog_navigation(cx)),
+            )
             .when(!self.catalog_status.is_empty(), |d| {
                 d.child(
                     div()
@@ -444,11 +511,15 @@ impl Worksheet {
                                     let name = name.clone();
                                     Button::new(("entry", i))
                                         .ghost()
-                                        .label(if tables {
-                                            name.clone()
+                                        .w_full()
+                                        .accessibility_label(name.clone())
+                                        .tooltip(name.clone())
+                                        .icon(if tables {
+                                            IconName::Frame
                                         } else {
-                                            format!("›  {name}")
+                                            IconName::FolderClosed
                                         })
+                                        .child(div().flex_1().truncate().child(name.clone()))
                                         .disabled(
                                             this.loading || (tables && this.running.is_some()),
                                         )
@@ -472,7 +543,8 @@ impl Worksheet {
                             .collect::<Vec<_>>()
                     }),
                 )
-                .flex_1(),
+                .flex_1()
+                .px_2(),
             )
     }
 }
@@ -517,72 +589,111 @@ impl Render for Worksheet {
         if self.db.is_none() {
             return self.connection_view(cx).into_any_element();
         }
-        let result_bar = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .border_y_1()
-            .border_color(cx.theme().border)
-            .px_3()
-            .py_1()
-            .child(div().flex_1().text_sm().child(self.origin.clone()))
-            .child(
-                Button::new("copy")
-                    .ghost()
-                    .compact()
-                    .label("Copy cells")
-                    .disabled(self.table.is_none())
-                    .on_click(cx.listener(|this, _, _, cx| this.copy(false, cx))),
-            )
-            .child(
-                Button::new("copy-row")
-                    .ghost()
-                    .compact()
-                    .label("Copy row")
-                    .disabled(self.table.is_none())
-                    .on_click(cx.listener(|this, _, _, cx| this.copy(true, cx))),
-            );
-        let results = div()
-            .key_context("AditGrid")
-            .on_action(cx.listener(|this, _: &CopyCells, _, cx| this.copy(false, cx)))
-            .min_h_0()
-            .flex_1()
-            .when_some(self.table.as_ref(), |d, t| {
-                d.child(DataTable::new(t).stripe(true))
-            });
         div()
             .size_full()
             .flex()
+            .flex_col()
             .key_context("AditWorksheet")
             .on_action(cx.listener(|this, _: &RunSql, w, cx| this.run_editor(w, cx)))
-            .child(self.catalog(cx))
+            .child(self.toolbar(cx))
+            .child(
+                div().min_h_0().flex_1().child(
+                    v_resizable("worksheet-panes")
+                        .child(
+                            resizable_panel()
+                                .size(px(250.))
+                                .size_range(px(80.)..gpui_kit::Pixels::MAX)
+                                .child(
+                                    Editor::new(&self.editor)
+                                        .aria_label("SQL worksheet")
+                                        .h_full()
+                                        .appearance(false),
+                                ),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size_range(px(100.)..gpui_kit::Pixels::MAX)
+                                .child(self.results(cx)),
+                        ),
+                ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Worksheet {
+    fn results(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let bar = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(40.))
+            .px_3()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().sidebar)
+            .child(Icon::new(IconName::Frame).text_color(cx.theme().muted_foreground))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(self.toolbar(cx))
-                    .child(
-                        Editor::new(&self.editor)
-                            .aria_label("SQL worksheet")
-                            .h(px(185.))
-                            .bordered(false),
-                    )
-                    .child(result_bar)
-                    .child(results)
-                    .child(
-                        div()
-                            .id("query-status")
-                            .role(gpui_kit::Role::Status)
-                            .aria_label(self.status.clone())
-                            .px_3()
-                            .py_2()
-                            .text_xs()
-                            .child(self.status.clone()),
-                    ),
+                    .truncate()
+                    .text_sm()
+                    .font_semibold()
+                    .child(self.origin.clone()),
             )
-            .into_any_element()
+            .when(self.table.is_some(), |d| {
+                d.child(
+                    Button::new("copy")
+                        .ghost()
+                        .compact()
+                        .label("Copy cells")
+                        .on_click(cx.listener(|this, _, _, cx| this.copy(false, cx))),
+                )
+                .child(
+                    Button::new("copy-row")
+                        .ghost()
+                        .compact()
+                        .label("Copy row")
+                        .on_click(cx.listener(|this, _, _, cx| this.copy(true, cx))),
+                )
+            });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .key_context("AditGrid")
+            .on_action(cx.listener(|this, _: &CopyCells, _, cx| this.copy(false, cx)))
+            .child(bar)
+            .when(!self.status.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id("query-status")
+                        .role(gpui_kit::Role::Status)
+                        .aria_label(self.status.clone())
+                        .px_4()
+                        .py_1()
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
+                        .child(self.status.clone()),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .when_some(self.table.as_ref(), |d, t| {
+                        d.child(DataTable::new(t).bordered(false))
+                    })
+                    .when(self.table.is_none() && self.status.is_empty(), |d| {
+                        d.flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Run a query or select a table to preview rows.")
+                    }),
+            )
     }
 }
 

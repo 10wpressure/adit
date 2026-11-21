@@ -7,6 +7,8 @@ use gpui_kit::{
     App, Context, Focusable as _, IntoElement, MouseButton, Window, div, prelude::*, px,
 };
 
+use unicode_width::UnicodeWidthChar as _;
+
 type Cell = (usize, usize);
 
 pub(super) struct Grid {
@@ -20,6 +22,16 @@ impl Grid {
             data,
             selection: None,
         }
+    }
+
+    fn column_width(&self, ix: usize) -> f32 {
+        let cells = std::iter::once(&self.data.columns[ix].0)
+            .chain(self.data.rows.iter().take(32).filter_map(|row| row.get(ix)));
+        let width = cells
+            .map(|text| text.chars().take(48).filter_map(char::width).sum::<usize>())
+            .max()
+            .unwrap_or_default();
+        (f32::from(u16::try_from(width).unwrap_or(48)) * 8. + 28.).clamp(96., 410.)
     }
 
     /// Use raw cell text for one cell, and spreadsheet-compatible TSV for a range.
@@ -64,7 +76,8 @@ impl TableDelegate for Grid {
         self.data.columns.len()
     }
     fn column(&self, ix: usize, _: &App) -> Column {
-        Column::new(ix.to_string(), self.data.columns[ix].0.clone()).width(px(180.))
+        let title = &self.data.columns[ix].0;
+        Column::new(ix.to_string(), title.clone()).width(px(self.column_width(ix)))
     }
     fn cell_text(&self, row: usize, col: usize, _: &App) -> String {
         self.data
@@ -104,6 +117,8 @@ impl TableDelegate for Grid {
             .when(is_null, |d| {
                 d.italic().text_color(cx.theme().muted_foreground)
             })
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_sm()
             .child(value)
             .on_mouse_down(
                 MouseButton::Left,
@@ -136,6 +151,21 @@ impl TableDelegate for Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn column_width_fits_wide_characters_and_caps_long_values() {
+        let grid = Grid::new(QueryResult {
+            columns: ["a", "customer", "description"]
+                .map(|n| (n.into(), String::new()))
+                .into(),
+            rows: vec![vec!["1".into(), "東".repeat(8), "x".repeat(1000)]],
+            ..Default::default()
+        });
+        assert_eq!(
+            [0, 1, 2].map(|ix| px(grid.column_width(ix))),
+            [px(96.), px(156.), px(410.)]
+        );
+    }
+
     #[test]
     fn copies_reversed_rectangle_and_escapes_fields() {
         let mut grid = Grid::new(QueryResult {

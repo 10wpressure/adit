@@ -79,7 +79,9 @@ The GUI starts in dark mode. The theme button at the bottom of the connections
 sidebar switches between light and dark and remembers your choice.
 
 Choose a profile to connect. Each profile has its own read-only worksheet.
-Open a schema or database and click a table for a 200-row preview. **Run** or
+The sidebar groups profiles by environment and marks production profiles.
+Open a schema or database in the catalog and click a table for a 200-row preview.
+Drag the divider between the editor and results to adjust their height. **Run** or
 **⌘Enter** executes the selected SQL, or the whole editor when nothing is
 selected. Switching profiles preserves the editor and routes pending results
 to the worksheet that started the query. Drag across result cells or
