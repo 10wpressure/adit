@@ -14,7 +14,7 @@
 use super::{CH_URL, MY_URL, PG_URL, dev_config};
 use crate::query::{self, Args, Format, Source};
 use adit::config::{Backend, Config, Profile};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 /// A statement every engine rejects when the session is read-only, and
 /// accepts otherwise. Dropped again straight after, so a check leaves
@@ -51,6 +51,7 @@ const ENGINES: [Engine; 3] = [
 fn args(profile: &'static str, sql: &str, allow_writes: bool) -> Args {
     Args {
         profile: Some(profile.to_string()),
+        database: None,
         format: Format::Json,
         sql: Source::Literal(sql.to_string()),
         allow_writes,
@@ -70,6 +71,7 @@ pub async fn query_check() -> Result<()> {
     }
 
     report("batch", batch().await, &mut failures);
+    report("database", query_database().await, &mut failures);
     report("one conn", one_connection().await, &mut failures);
     report("TUI session", tui_sessions().await, &mut failures);
     report("routines", routines().await, &mut failures);
@@ -508,6 +510,70 @@ async fn second_database() -> Result<()> {
         );
     }
     Ok(())
+}
+
+async fn query_database() -> Result<String> {
+    for (profile, sql, database) in [
+        ("pg-dev", "SELECT current_database()", "postgres"),
+        ("my-dev", "SELECT DATABASE()", "information_schema"),
+        ("ch-dev", "SELECT currentDatabase()", "system"),
+    ] {
+        for (target, expected) in [(None, "adit_dev"), (Some(database), database)] {
+            let out = query::execute(
+                dev_config(),
+                Args {
+                    database: target.map(str::to_owned),
+                    ..args(profile, sql, false)
+                },
+            )
+            .await;
+            ensure!(out.code == query::OK, "{profile}: {}", out.data);
+            let data: serde_json::Value = serde_json::from_str(&out.data)?;
+            ensure!(data["rows"][0][0] == expected, "{profile}: {data}");
+        }
+
+        let out = query::execute(
+            dev_config(),
+            Args {
+                database: Some("missing_cli_database".into()),
+                ..args(profile, sql, false)
+            },
+        )
+        .await;
+        ensure!(
+            out.code == query::CANNOT_CONNECT && out.data.contains("missing_cli_database"),
+            "{profile} did not report a connection failure for the selected database: {}",
+            out.data
+        );
+    }
+
+    let mut cfg = dev_config();
+    cfg.profiles
+        .get_mut("pg-dev")
+        .context("missing pg-dev fixture profile")?
+        .database = "missing_cli_database".into();
+    let out = query::execute(
+        cfg,
+        Args {
+            database: Some("postgres".into()),
+            batch: true,
+            ..args(
+                "pg-dev",
+                "SELECT current_database(); SHOW transaction_read_only; SELECT current_database()",
+                false,
+            )
+        },
+    )
+    .await;
+    ensure!(out.code == query::OK, "batch: {}", out.data);
+    let data: serde_json::Value = serde_json::from_str(&out.data)?;
+    for (i, expected) in ["postgres", "on", "postgres"].into_iter().enumerate() {
+        ensure!(
+            data["statements"][i]["rows"][0][0] == expected,
+            "batch: {data}"
+        );
+    }
+    Ok("defaults and explicit targets on all three servers, read-only batch opens its target directly".into())
 }
 
 /// A read-write `ClickHouse` connection does no IO of its own until a

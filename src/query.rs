@@ -24,8 +24,8 @@
 //! everywhere else: adit's whole point is that a `Decimal(38, 18)` or a
 //! `UInt64` survives exactly, and JSON numbers are doubles.
 
-use adit::config::Config;
-use adit::conn::Registry;
+use adit::config::{Backend, Config};
+use adit::conn::{Registry, conn_key};
 use adit::db::QueryResult;
 
 /// 0 is success. The rest are split so a caller can tell a bad query from
@@ -38,12 +38,14 @@ pub const USAGE: i32 = 3;
 pub const HELP: &str = "\
 adit query — run one statement and print the result
 
-    adit query [-p PROFILE] [-g GROUP]... [-f json|csv] [--allow-writes] SQL
+    adit query [-p PROFILE] [-g GROUP]... [--database D] [-f json|csv] [--allow-writes] SQL
     adit query [-p PROFILE] [-f json|csv] --file PATH
     adit query ... --file -            read the statement from stdin
 
 Read-only unless --allow-writes is given, whatever the profile says.
 -g limits the run to profiles in that group; -p outside it is refused.
+--database selects a database on the profile's PostgreSQL, MySQL/MariaDB,
+or ClickHouse server for this invocation, including --batch.
 --batch runs several statements (from --file, usually) on one connection,
 resolving the password once: JSON only, one entry per statement, and a
 failure does not stop the rest. A transaction in it holds. Without it,
@@ -71,6 +73,7 @@ pub enum Format {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
     pub profile: Option<String>,
+    pub database: Option<String>,
     pub format: Format,
     pub sql: Source,
     /// Deliberately long. A machine-facing interface that can write by
@@ -107,6 +110,7 @@ pub fn parse(args: &[String]) -> Option<Result<Args, String>> {
 
 fn parse_rest(rest: &[String]) -> Result<Args, String> {
     let mut profile = None;
+    let mut database = None;
     let mut format = Format::Json;
     let mut file = None;
     let mut literal: Option<String> = None;
@@ -123,6 +127,10 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
             }
             "-g" | "--group" => {
                 groups.push(it.next().ok_or("--group needs a name")?.clone());
+            }
+            "--database" => {
+                let name = it.next().filter(|name| !name.is_empty());
+                database = Some(name.ok_or("--database needs a name")?.clone());
             }
             "-f" | "--format" => {
                 let f = it.next().ok_or("--format needs json or csv")?;
@@ -178,6 +186,7 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
 
     Ok(Args {
         profile,
+        database,
         format,
         sql,
         allow_writes,
@@ -460,14 +469,17 @@ async fn outcome(cfg: Config, args: Args) -> Outcome {
     {
         return Outcome::failed(USAGE, USAGE_FAILURE, format!("{n}; give -p"));
     }
-    let name = match cfg.select(args.profile.as_deref()) {
-        Ok((n, _)) => n.to_string(),
+    let (name, backend) = match cfg.select(args.profile.as_deref()) {
+        Ok((n, p)) => (n.to_string(), p.backend),
         Err(e) => return Outcome::failed(USAGE, USAGE_FAILURE, adit::ui::whole(&e)),
     };
-    let backend = cfg
-        .profiles
-        .get(&name)
-        .map_or(adit::config::Backend::Postgres, |p| p.backend);
+    if args.database.is_some() && backend == Backend::Sqlite {
+        return Outcome::failed(
+            USAGE,
+            USAGE_FAILURE,
+            "--database requires a server profile; SQLite uses the profile's file".into(),
+        );
+    }
     // before the count, which would only send a stored program to
     // `--batch` to be refused there
     if let Some(why) = crate::batch::unsplittable(&sql, backend) {
@@ -502,7 +514,8 @@ async fn outcome(cfg: Config, args: Args) -> Outcome {
     if args.allow_writes {
         notes.extend(still_read_only(&reg, &name, profile_says));
     }
-    let out = match reg.acquire(&name).await {
+    let key = conn_key(&name, args.database.as_deref());
+    let out = match reg.acquire(&key).await {
         Err(e) => Outcome::server(CANNOT_CONNECT, &e, args.format),
         Ok(db) if args.batch => {
             let out = run_batch(&db, &statements).await;
@@ -565,6 +578,7 @@ mod tests {
                 cfg.clone(),
                 Args {
                     profile: Some("maria".into()),
+                    database: None,
                     format: Format::Json,
                     sql: Source::Literal(sql.to_owned()),
                     allow_writes: writes,
@@ -659,7 +673,33 @@ mod tests {
     fn the_default_format_is_json_and_the_default_is_read_only() {
         let a = ok(&["SELECT 1"]);
         assert_eq!(a.format, Format::Json);
+        assert_eq!(a.database, None);
         assert!(!a.allow_writes, "writes must never be the default");
+    }
+
+    #[test]
+    fn database_override_requires_a_name() {
+        let a = ok(&["--database", "other db", "--batch", "--file", "-"]);
+        assert_eq!(a.database.as_deref(), Some("other db"));
+        assert!(err(&["SELECT 1", "--database"]).contains("--database needs a name"));
+        assert!(err(&["--database", "", "SELECT 1"]).contains("--database needs a name"));
+    }
+
+    #[tokio::test]
+    async fn database_override_is_refused_for_sqlite() {
+        let mut cfg = Config::default();
+        cfg.profiles.insert(
+            "local".into(),
+            adit::config::Profile {
+                backend: Backend::Sqlite,
+                url: "sqlite::memory:".into(),
+                ..adit::config::Profile::default()
+            },
+        );
+        let args = ok(&["-p", "local", "--database", "other", "SELECT 1"]);
+        let out = execute(cfg, args).await;
+        assert_eq!(out.code, USAGE);
+        assert!(out.data.contains("SQLite uses the profile's file"));
     }
 
     #[test]

@@ -208,6 +208,7 @@ fn sql(engine: &str, cases: &[(&str, Expect)]) -> String {
 fn run(profile: &str, sql: String, allow_writes: bool) -> Args {
     Args {
         profile: Some(profile.into()),
+        database: None,
         format: Format::Json,
         sql: Source::Literal(sql),
         allow_writes,

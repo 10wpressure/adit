@@ -231,6 +231,7 @@ and it is yours too.
 
 ```
 adit query -p pg-dev 'SELECT count(*) FROM orders'
+adit query -p pg-dev --database postgres 'SELECT current_database()'
 adit query -p ch-dev -f csv --file report.sql
 echo 'SELECT 1' | adit query --file -
 ```
@@ -287,6 +288,12 @@ sandbox does, though gpg words it as `No secret key`. The key is fine;
 rerun outside the sandbox. gpg's own lines are in `detail`. There is no
 `--password`: passing one would put it in your shell history and the
 process table, so adit refuses it and says where it should have gone.
+
+Use `--database NAME` to select another database on the profile's PostgreSQL,
+MySQL/MariaDB, or ClickHouse server for a single query or a batch. The profile's
+credentials and access rules apply. If the selected database cannot be opened,
+the query exits with code `2`. With the option omitted, adit uses the profile's
+default database. SQLite uses the file in the profile.
 
 `--batch` runs several statements in one call, resolving the password
 and connecting once — on a real stack that is a GPG decrypt and a TLS
