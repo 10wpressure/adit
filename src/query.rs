@@ -24,6 +24,8 @@
 //! everywhere else: adit's whole point is that a `Decimal(38, 18)` or a
 //! `UInt64` survives exactly, and JSON numbers are doubles.
 
+use std::io::{BufWriter, Write};
+
 use adit::config::{Backend, Config};
 use adit::conn::{Registry, conn_key};
 use adit::db::QueryResult;
@@ -254,36 +256,54 @@ pub fn result_json(r: &QueryResult) -> serde_json::Value {
 /// Every statement in turn on the one connection: each gets its own entry,
 /// and a failure is an entry, not the end — correcting a statement is the
 /// normal case, and the ones after it may not depend on it.
-async fn run_batch(db: &adit::db::Db, statements: &[String]) -> Outcome {
+async fn run_batch(
+    db: &adit::db::Db,
+    statements: &[String],
+    stdout: &mut impl Write,
+    note: &mut impl FnMut(&str),
+) -> Outcome {
     // one connection for all of them, so a transaction in the batch holds
     let mut session = match db.session().await {
         Ok(s) => s,
         Err(e) => return Outcome::server(CANNOT_CONNECT, &e, Format::Json),
     };
-    let mut entries = Vec::with_capacity(statements.len());
-    let mut notes = Vec::new();
+    let mut output = stdout.write_all(b"{\"statements\":[");
+    let mut failed = 0;
     for (i, sql) in statements.iter().enumerate() {
         let mut entry = match session.query(sql).await {
             Ok(r) => result_json(&r),
             Err(e) => {
                 let err = adit::db::ServerError::from_error(&e);
-                notes.push(format!("statement {}: {err}", i + 1));
+                failed += 1;
+                note(&format!("statement {}: {err}", i + 1));
                 err.to_json()
             }
         };
         entry["sql"] = serde_json::Value::String(sql.clone());
-        entries.push(entry);
+        // Keep running the batch if its output consumer goes away.
+        output = output.and_then(|()| {
+            stdout.write_all(if i == 0 { b"\n" } else { b",\n" })?;
+            serde_json::to_writer(&mut *stdout, &entry)?;
+            Ok(())
+        });
     }
-    let failed = notes.len();
+    drop(session);
+    let output = output
+        .and_then(|()| writeln!(stdout, "\n],\"failed\":{failed}}}"))
+        .and_then(|()| stdout.flush());
+    let code = match output {
+        Err(e) => {
+            note(&format!("writing batch JSON: {e}"));
+            QUERY_FAILED
+        }
+        Ok(()) if failed > 0 => QUERY_FAILED,
+        Ok(()) => OK,
+    };
     Outcome {
         failure: None,
-        code: if failed == 0 { OK } else { QUERY_FAILED },
-        data: serde_json::to_string_pretty(&serde_json::json!({
-            "statements": entries,
-            "failed": failed,
-        }))
-        .unwrap_or_default(),
-        notes,
+        code,
+        data: String::new(),
+        notes: Vec::new(),
     }
 }
 
@@ -384,7 +404,13 @@ impl Outcome {
 pub async fn run(args: Args) -> i32 {
     // No fallback here: an agent pointed at a machine with no config must
     // not quietly end up connected to whatever happens to be on loopback.
-    let out = run_at(&Config::path(), args).await;
+    let out = run_at(
+        &Config::path(),
+        args,
+        &mut BufWriter::new(std::io::stdout()),
+        &mut |note| eprintln!("adit: {note}"),
+    )
+    .await;
     for n in &out.notes {
         eprintln!("adit: {n}");
     }
@@ -394,27 +420,36 @@ pub async fn run(args: Args) -> i32 {
     out.code
 }
 
-/// The same run against a config the caller supplies, returning what would
-/// have gone to stdout.
-///
-/// Split out so `--query-check` can drive the real path against the dev
-/// stack without reading anybody's config — a check that reaches a real
-/// database is a check nobody can run safely.
-/// The run against the config at `path`, or the `adit:config` failure
-/// when it will not load — apart from `run` so a test can give it a
-/// broken file and see what stdout would carry.
-pub(crate) async fn run_at(path: &std::path::Path, args: Args) -> Outcome {
+/// Load an explicit config path so even a config failure can be checked in isolation.
+async fn run_at(
+    path: &std::path::Path,
+    args: Args,
+    stdout: &mut impl Write,
+    note: &mut impl FnMut(&str),
+) -> Outcome {
+    let format = args.format;
     match Config::load(path) {
-        Ok(cfg) => execute(cfg, args).await,
-        Err(e) => {
-            Outcome::failed(CANNOT_CONNECT, CONFIG_FAILURE, adit::ui::whole(&e)).finish(args.format)
-        }
+        Ok(cfg) => outcome(cfg, args, stdout, note).await,
+        Err(e) => Outcome::failed(CANNOT_CONNECT, CONFIG_FAILURE, adit::ui::whole(&e)),
     }
+    .finish(format)
 }
 
+/// Let `--query-check` capture the same output against a supplied fixture config.
 pub async fn execute(cfg: Config, args: Args) -> Outcome {
     let format = args.format;
-    outcome(cfg, args).await.finish(format)
+    let mut data = Vec::new();
+    let mut notes = Vec::new();
+    let mut capture_note = |note: &str| notes.push(note.to_owned());
+    let mut out = outcome(cfg, args, &mut data, &mut capture_note)
+        .await
+        .finish(format);
+    if !data.is_empty() {
+        data.pop(); // The CLI's trailing newline is outside Outcome::data.
+        out.data = String::from_utf8_lossy(&data).into_owned();
+    }
+    notes.append(&mut out.notes);
+    Outcome { notes, ..out }
 }
 
 /// Why `--allow-writes` left `name` read-only, if it did.
@@ -442,7 +477,12 @@ fn still_read_only(reg: &Registry, name: &str, profile_says: Option<bool>) -> Op
     ))
 }
 
-async fn outcome(cfg: Config, args: Args) -> Outcome {
+async fn outcome(
+    cfg: Config,
+    args: Args,
+    stdout: &mut impl Write,
+    note: &mut impl FnMut(&str),
+) -> Outcome {
     // on a blocking thread: stdin may stay open for as long as whoever
     // holds the pipe likes, and a read on this task would hold the runtime
     // with it — the signal that should end adit included
@@ -518,7 +558,8 @@ async fn outcome(cfg: Config, args: Args) -> Outcome {
     let out = match reg.acquire(&key).await {
         Err(e) => Outcome::server(CANNOT_CONNECT, &e, args.format),
         Ok(db) if args.batch => {
-            let out = run_batch(&db, &statements).await;
+            notes.drain(..).for_each(|warning| note(&warning));
+            let out = run_batch(&db, &statements, stdout, note).await;
             db.close().await;
             out
         }
@@ -1153,7 +1194,13 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         let path = dir.join("config.toml");
         std::fs::write(&path, "[profiles.x\n").expect("write");
-        let out = run_at(&path, ok(&["-p", "x", "SELECT 1"])).await;
+        let out = run_at(
+            &path,
+            ok(&["-p", "x", "SELECT 1"]),
+            &mut std::io::sink(),
+            &mut |_| {},
+        )
+        .await;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(out.code, CANNOT_CONNECT);
         assert_eq!(
