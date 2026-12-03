@@ -77,6 +77,7 @@ pub async fn query_check() -> Result<()> {
     report("routines", routines().await, &mut failures);
     report("bodies", bodies().await, &mut failures);
     report("catalog", catalog().await, &mut failures);
+    report("foreign keys", foreign_keys(MY_URL).await, &mut failures);
     report("index parts", index_parts().await, &mut failures);
     report("empty", empty().await, &mut failures);
     report("null", nulls().await, &mut failures);
@@ -1157,6 +1158,78 @@ async fn catalog() -> Result<String> {
         "--database postgres listed another database's tables"
     );
     Ok("profiles leak nothing; tables and describe on all three; pg --database reaches another database".into())
+}
+
+async fn foreign_keys(url: &str) -> Result<String> {
+    use adit::db::{Access, Db};
+    use serde_json::json;
+
+    let db = Db::mysql(url, super::dev_creds(), Access::ReadWrite).await?;
+    let cleanup = "DROP TABLE IF EXISTS adit_fk_child, adit_fk_parent";
+    db.query(cleanup).await?;
+    let checked = async {
+        db.query("CREATE TABLE adit_fk_parent (z INT, a INT, id INT UNIQUE, PRIMARY KEY (z, a))")
+            .await?;
+        db.query(
+            "CREATE TABLE adit_fk_child (buyer INT, seller INT, left_col INT, right_col INT, \
+                CONSTRAINT adit_fk_buyer FOREIGN KEY (buyer) REFERENCES adit_fk_parent(id), \
+                CONSTRAINT adit_fk_seller FOREIGN KEY (seller) REFERENCES adit_fk_parent(id), \
+                CONSTRAINT adit_fk_pair FOREIGN KEY (right_col, left_col) REFERENCES adit_fk_parent(z, a))",
+        )
+        .await?;
+        let mut cfg = Config::default();
+        let mut profile = super::profile(Backend::MySql, url);
+        profile.group = Some("fixture".into());
+        cfg.profiles.insert("local-fk".into(), profile);
+        let describe = |table: &str, foreign_keys| {
+            let mut args = vec!["adit", "describe", "-g", "fixture", "-p", "local-fk", table];
+            if foreign_keys {
+                args.push("--foreign-keys");
+            }
+            let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            let parsed = crate::catalog_cli::parse(&args).unwrap_or_else(|| Err("missing command".into()));
+            let cfg = cfg.clone();
+            async move {
+                let out = crate::catalog_cli::execute(cfg, parsed.map_err(anyhow::Error::msg)?).await;
+                ensure!(out.code == query::OK, "catalog query failed: {}", out.data);
+                Ok::<serde_json::Value, anyhow::Error>(serde_json::from_str(&out.data)?)
+            }
+        };
+        let child = "adit_dev.adit_fk_child";
+        let source = json!({ "database": "adit_dev", "table": "adit_fk_child" });
+        let referenced = json!({ "database": "adit_dev", "table": "adit_fk_parent" });
+        let key = |name, columns| json!({ "name": name, "source": source, "referenced": referenced, "columns": columns });
+        let out = describe(child, true).await?;
+        ensure!(out["foreign_keys"] == json!([
+            key("adit_fk_buyer", json!([{ "source": "buyer", "referenced": "id" }])),
+            key("adit_fk_pair", json!([
+                { "source": "right_col", "referenced": "z" },
+                { "source": "left_col", "referenced": "a" },
+            ])),
+            key("adit_fk_seller", json!([{ "source": "seller", "referenced": "id" }])),
+        ]), "unexpected foreign keys: {out}");
+        let parent = describe("adit_dev.adit_fk_parent", true).await?;
+        ensure!(parent["foreign_keys"] == json!([]), "expected no outgoing keys: {parent}");
+        let plain = describe(child, false).await?;
+        ensure!(
+            plain["columns"].is_array() && plain["indexes"].is_array() && plain.get("foreign_keys").is_none(),
+            "plain describe changed: {plain}"
+        );
+        anyhow::Ok(())
+    }.await;
+    let cleanup = db.query(cleanup).await;
+    db.close().await;
+    checked?;
+    cleanup?;
+    Ok("two separate references, one ordered composite key, no outgoing keys, plain describe unchanged".into())
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires the optional MariaDB fixture; mise run mariadb-check"]
+async fn mariadb_foreign_keys() -> Result<()> {
+    foreign_keys("mysql://adit:adit@127.0.0.1:13307/adit_dev?ssl-mode=DISABLED").await?;
+    Ok(())
 }
 
 /// `--batch` resolves the secret once for many statements — counted, not

@@ -16,10 +16,11 @@ use crate::query::{
     self, CANNOT_CONNECT, CONFIG_FAILURE, Format, NOT_FOUND, OK, Outcome, QUERY_FAILED, USAGE,
     USAGE_FAILURE,
 };
-use adit::config::Config;
+use adit::config::{Backend, Config};
 use adit::conn::{Registry, conn_key};
-use adit::db::{Access, Db, Kind, QueryResult, Relation};
+use adit::db::{Access, Db, Kind, MySqlDb, QueryResult, Relation};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub const HELP: &str = "\
@@ -28,11 +29,13 @@ adit profiles, tables, describe — the catalog without a terminal
     adit profiles [-g GROUP]... [-f json|csv]
     adit tables   [-g GROUP]... -p PROFILE [--database D] [--schema S] [-f json|csv]
     adit describe [-g GROUP]... -p PROFILE [--database D] [--schema S] TABLE [-f json|csv]
+    adit describe [-g GROUP]... -p PROFILE [--database D] TABLE --foreign-keys
 
 profiles lists names, group, engine, read-only and production — never a url,
 a user or a secret. tables lists names with their kind and whether this role
 can read them. describe is the tree's s and S: columns, then indexes (JSON
 only; CSV has room for the columns alone). TABLE may be schema.table.
+--foreign-keys lists outgoing declared keys on MySQL and MariaDB as JSON.
 
 Always read-only. Exit codes as adit query: 0 ok, 1 failed, 2 could not
 connect, 3 usage.";
@@ -42,6 +45,7 @@ pub enum Command {
     Profiles,
     Tables,
     Describe(String),
+    ForeignKeys(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +74,7 @@ fn parse_rest(command: &str, rest: &[String]) -> Result<Args, String> {
     let (mut profile, mut database, mut schema, mut table) = (None, None, None, None);
     let mut groups = Vec::new();
     let mut format = Format::Json;
+    let mut foreign_keys = false;
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         let mut value = |what: &str| it.next().cloned().ok_or(format!("{a} needs {what}"));
@@ -78,6 +83,7 @@ fn parse_rest(command: &str, rest: &[String]) -> Result<Args, String> {
             "-g" | "--group" => groups.push(value("a name")?),
             "--database" => database = Some(value("a name")?),
             "--schema" => schema = Some(value("a name")?),
+            "--foreign-keys" if command == "describe" => foreign_keys = true,
             "-f" | "--format" => {
                 format = match value("json or csv")?.as_str() {
                     "json" => Format::Json,
@@ -93,10 +99,20 @@ fn parse_rest(command: &str, rest: &[String]) -> Result<Args, String> {
             other => return Err(format!("unexpected {other:?}\n\n{HELP}")),
         }
     }
+    if foreign_keys && format != Format::Json {
+        return Err("--foreign-keys requires JSON output".into());
+    }
     let command = match command {
         "profiles" => Command::Profiles,
         "tables" => Command::Tables,
-        _ => Command::Describe(table.ok_or(format!("describe needs a table\n\n{HELP}"))?),
+        _ => {
+            let table = table.ok_or(format!("describe needs a table\n\n{HELP}"))?;
+            if foreign_keys {
+                Command::ForeignKeys(table)
+            } else {
+                Command::Describe(table)
+            }
+        }
     };
     if command != Command::Profiles && profile.is_none() {
         return Err(format!("give -p: which profile\n\n{HELP}"));
@@ -149,15 +165,19 @@ async fn outcome(cfg: Config, args: Args) -> Outcome {
     if args.command == Command::Profiles {
         return profiles(&cfg, args.format);
     }
-    let name = match cfg.select(args.profile.as_deref()) {
-        Ok((n, _)) => n.to_owned(),
+    let (name, profile) = match cfg.select(args.profile.as_deref()) {
+        Ok(selected) => selected,
         Err(e) => return Outcome::failed(USAGE, USAGE_FAILURE, adit::ui::whole(&e)),
     };
-    let home_database = cfg
-        .profiles
-        .get(&name)
-        .map(|p| p.database.clone())
-        .unwrap_or_default();
+    if matches!(args.command, Command::ForeignKeys(_)) && profile.backend != Backend::MySql {
+        return Outcome::failed(
+            QUERY_FAILED,
+            "adit:unsupported",
+            "--foreign-keys is supported on MySQL and MariaDB".into(),
+        );
+    }
+    let name = name.to_owned();
+    let home_database = profile.database.clone();
     // reading the catalog never needs to write, whatever the profile says
     let mut reg = Registry::new(cfg).read_only();
     if !args.groups.is_empty() {
@@ -180,7 +200,9 @@ async fn outcome(cfg: Config, args: Args) -> Outcome {
     };
     let out = match &args.command {
         Command::Tables => tables(&db, &args).await,
-        Command::Describe(table) => describe(&db, &args, table, &home_database).await,
+        Command::Describe(table) | Command::ForeignKeys(table) => {
+            describe(&db, &args, table, &home_database).await
+        }
         Command::Profiles => unreachable!("answered above without a connection"),
     };
     db.close().await;
@@ -319,6 +341,17 @@ async fn describe(db: &Arc<Db>, args: &Args, table: &str, home_database: &str) -
             }
         },
     };
+    if let (Command::ForeignKeys(_), Db::MySql(mysql)) = (&args.command, db.as_ref()) {
+        return match describe_foreign_keys(mysql, &qualifier, &table).await {
+            Ok(data) => Outcome {
+                failure: None,
+                code: OK,
+                data,
+                notes: Vec::new(),
+            },
+            Err(e) => Outcome::server(QUERY_FAILED, &e, args.format),
+        };
+    }
     let columns = match db.structure(&qualifier, &table).await {
         Ok(r) => r,
         Err(e) => return Outcome::server(QUERY_FAILED, &e, args.format),
@@ -354,6 +387,54 @@ async fn describe(db: &Arc<Db>, args: &Args, table: &str, home_database: &str) -
             notes: vec!["CSV holds the columns only; -f json has the indexes too".into()],
         },
     }
+}
+
+async fn describe_foreign_keys(
+    mysql: &MySqlDb,
+    qualifier: &str,
+    table: &str,
+) -> anyhow::Result<String> {
+    let result = mysql.foreign_key_columns(qualifier, table).await?;
+    anyhow::ensure!(
+        !result.truncated
+            && result.unreadable_columns().is_empty()
+            && result.nulls.iter().all(Vec::is_empty),
+        "foreign key metadata is incomplete"
+    );
+    let mut keys = BTreeMap::new();
+    for row in result.rows {
+        let [
+            database,
+            table,
+            name,
+            column,
+            ref_database,
+            ref_table,
+            ref_column,
+        ] = <[String; 7]>::try_from(row)
+            .map_err(|_| anyhow::anyhow!("invalid foreign key metadata"))?;
+        keys.entry((database, table, name, ref_database, ref_table))
+            .or_insert_with(Vec::new)
+            .push(json!({ "source": column, "referenced": ref_column }));
+    }
+    let foreign_keys: Vec<_> = keys
+        .into_iter()
+        .map(
+            |((database, table, name, ref_database, ref_table), columns)| {
+                json!({
+                    "name": name,
+                    "source": { "database": database, "table": table },
+                    "referenced": { "database": ref_database, "table": ref_table },
+                    "columns": columns,
+                })
+            },
+        )
+        .collect();
+    Ok(serde_json::to_string_pretty(&json!({
+        "qualifier": qualifier,
+        "table": table,
+        "foreign_keys": foreign_keys,
+    }))?)
 }
 
 /// A result as one object per row, keyed by its column names, with SQL
@@ -477,6 +558,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn foreign_keys_are_an_explicit_json_describe_mode() {
+        let a = run_args(&["describe", "-p", "mysql", "--foreign-keys", "db.child"]);
+        assert_eq!(a.command, Command::ForeignKeys("db.child".into()));
+        for args in [
+            &[
+                "describe",
+                "-p",
+                "mysql",
+                "child",
+                "--foreign-keys",
+                "-f",
+                "csv",
+            ][..],
+            &["tables", "-p", "mysql", "--foreign-keys"][..],
+        ] {
+            assert!(parse(&argv(args)).unwrap().is_err());
+        }
+    }
+
     /// Names, never what locates or unlocks a database.
     #[test]
     fn profiles_print_no_url_user_or_secret() {
@@ -585,6 +686,9 @@ mod tests {
             out.code, QUERY_FAILED,
             "a missing table must fail, not print nothing"
         );
+        let out = run(Command::ForeignKeys("orders".into())).await;
+        assert_eq!(out.code, QUERY_FAILED);
+        assert_eq!(error_code(&out).as_deref(), Some("adit:unsupported"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

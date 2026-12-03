@@ -354,6 +354,7 @@ config or write `information_schema` queries, differently for each engine:
 adit profiles -g dev                       name, group, backend, read_only, production
 adit tables -g dev -p pg-dev --schema public
 adit describe -g dev -p pg-dev orders      columns, then indexes
+adit describe -p my-dev --database adit_dev orders --foreign-keys
 ```
 
 `profiles` reads the config and prints no url, user or secret, and
@@ -366,6 +367,12 @@ tree uses. Same `-g`, `-p`, `-f` and exit codes as `adit query`, and
 always read-only — except that `tables` and `describe` need `-p` and do
 not fall back to `default_profile`. `describe -f csv` has room for the
 columns only; the indexes are in `-f json`.
+
+On MySQL and MariaDB, `describe --foreign-keys` returns the outgoing
+foreign keys visible to the profile in a JSON `foreign_keys` array.
+Each key includes its name, source and referenced tables, and column
+pairs in declared order. An empty array means no foreign keys were
+visible. Other engines return `adit:unsupported`.
 
 ## Keys
 

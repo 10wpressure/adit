@@ -391,6 +391,25 @@ impl MySqlDb {
             .await
     }
 
+    pub async fn foreign_key_columns(&self, database: &str, table: &str) -> Result<QueryResult> {
+        // Hex literals keep relation names as data under any MySQL SQL mode.
+        let database = super::hex_capped(database.as_bytes(), database.len());
+        let table = super::hex_capped(table.as_bytes(), table.len());
+        let sql = format!(
+            "SELECT table_schema, table_name, constraint_name, column_name, \
+                    referenced_table_schema, referenced_table_name, referenced_column_name \
+             FROM information_schema.key_column_usage \
+             WHERE table_schema = CONVERT(X'{}' USING utf8mb4) \
+               AND table_name = CONVERT(X'{}' USING utf8mb4) \
+               AND referenced_table_name IS NOT NULL \
+             ORDER BY table_schema, table_name, constraint_name, ordinal_position",
+            &database[2..],
+            &table[2..]
+        );
+        self.query_cancellable(&sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
+            .await
+    }
+
     pub async fn tables(&self, database: &str) -> Result<Vec<Relation>> {
         let sql = format!(
             "SELECT table_name, {KIND} FROM information_schema.tables \
