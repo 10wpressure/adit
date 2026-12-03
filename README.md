@@ -5,9 +5,9 @@ keys and read-only that the server enforces.
 
 > *adit* — a horizontal entrance to a mine. The way into the data.
 
-**Status: early.** It is used daily by its author and by nobody else. The
-behaviour below is covered by tests and by checks that run against real
-databases, but it has one week of real use behind it.
+**Status, December 2026.** Adit is in regular CLI and TUI use. Local
+tests cover the terminal and command-line workflows, and database checks
+exercise the adapters against fixtures.
 
 ## Why this, next to lazysql and harlequin
 
@@ -622,21 +622,27 @@ predictable:
 ## Development
 
 ```sh
-mise run check   # fmt, clippy, the unit tests — no Docker needed, seconds
+mise run check   # formatting, Clippy, unit and process tests without Docker
 mise run up      # the local ClickHouse/Postgres/MySQL stack
 mise run smoke   # the checks that need real servers
-mise run mariadb-check # start MariaDB and run its three ignored regression tests
+mise run mariadb-check # start MariaDB and run its ignored regression tests
 mise run full-check # check, smoke and mariadb-check in sequence (Docker required)
 ```
 
-`mise run hooks` installs that pre-commit hook. `mise run install-on-commit`
-is separate and opt-in: it adds a post-commit hook that reinstalls `adit`
-into `~/.cargo/bin` in the background, so the one on your PATH is always the
-last commit. The build log is `.git/adit-install.log`.
+`mise run hooks` installs the pre-commit hook. `mise run install-on-commit`
+adds an opt-in hook that attempts to reinstall `adit` in the background.
+Check `.git/adit-install.log` if the build is still running or failed.
+For a verified update from this checkout, install in the foreground and
+compare the installed executable with the build:
 
-`mise run check` is what the pre-commit hook runs, and it touches no
-database. The claims that need a server live in separate checks, which
-print wire-level detail rather than a pass/fail:
+```sh
+cargo install --path . --locked --force --bin adit --target-dir target
+cmp target/release/adit "$(mise which adit)"
+```
+
+`mise run check` and the pre-commit hook run the same fast gates. The tests
+use disposable SQLite files and loopback stubs without database servers.
+The fixture checks report the results of each assertion:
 
 | | |
 | --- | --- |
@@ -652,14 +658,16 @@ print wire-level detail rather than a pass/fail:
 | `--dump` | the catalog and a sample query, headless; `--expect-precision` fails without the fixture's exact decimals |
 | `--key-probe` | what your terminal reports per keypress, interactively — useful in a bug report |
 
-`mise run smoke` runs all of them but `--key-probe`, which needs you at
-the keyboard. `.github/workflows/ci.yml` runs the same list against the
-same compose stack, and a test fails when the two differ — but there is
-no remote yet, so CI has never run, and smoke is the gate today.
+`mise run smoke` runs the database checks in the table. The interactive
+`--key-probe` is run separately. The GitHub Actions workflow is configured
+to run the same fixture checks, with stable Rust for the fast checks and
+a separate build at the minimum supported Rust version (1.98).
+Local development uses the 1.99 series pinned by mise. This checkout has
+no remote, so validation runs locally.
 
 The CI database job also starts the optional MariaDB fixture and runs
-`cargo test --all-features mariadb_ -- --ignored`: adapter deadlines, the
-read-only compound-command guard and statement splitting. `mise run full-check`
+`cargo test --all-features mariadb_ -- --ignored`: adapter deadlines,
+read-only enforcement, statement splitting and foreign-key metadata. `mise run full-check`
 includes this gate locally; missing/unhealthy fixtures or failed assertions
 fail validation. Ordinary `cargo test` and the pre-commit hook keep these tests
 ignored so they remain usable without database servers.

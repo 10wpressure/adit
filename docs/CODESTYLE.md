@@ -18,6 +18,7 @@ Where adit is:
 src/
   main.rs         entry, argument handling, the --*-check dispatch
   lib.rs          what the binaries and the tests share
+  batch.rs        dialect-aware statement splitting for the CLI and TUI
   config.rs       profiles, groups, secret resolution, who may write it
   config_edit.rs  the profile form's writes, comments kept (toml_edit)
   conn.rs         the registry: open, reuse, close, access level
@@ -25,7 +26,6 @@ src/
   -- in the binary only (the `mod` lines in main.rs), not in lib.rs:
   query.rs        adit query
   catalog_cli.rs  adit profiles, tables, describe
-  batch.rs        splitting a file into statements
   demo.rs         the --demo database
   db/
     mod.rs        the Db enum, the shared cell model, redaction
@@ -46,6 +46,7 @@ src/
     tests/        the UI's tests, one file per behaviour
   checks/         the --*-check subcommands, against dev/compose.yaml (binary)
   bin/seed.rs     generated rows for the cross-engine check
+tests/            process and CLI integration tests
 ```
 
 Rules:
@@ -60,7 +61,9 @@ Rules:
   languages: tests sit next to the code and can see private items. The UI is
   the exception — its tests share one fixture, so they live in
   `src/ui/tests/`, a child module that can still see `ui`'s private items.
-  There is no `tests/` directory: what needs a server is a `--*-check`.
+  The top-level `tests/` directory exercises signals, batch output and
+  the standalone SQLite check through the executable. Server-backed
+  coverage runs through `mise run smoke` and `mise run mariadb-check`.
 
 ## 2. File length
 

@@ -170,12 +170,15 @@ On TUI exit, query cancellation and closing pools each get `SHUTDOWN_GRACE`
 (2s). Pools close concurrently under one deadline; connections still unclosed
 are named on stderr after the terminal is restored.
 
-Postgres sessions start with `statement_timeout` and MySQL sessions with
-`max_execution_time` equal to `QUERY_TIMEOUT` (30s), so the server also has a
+Postgres sessions start with `statement_timeout`, MySQL sessions with
+`max_execution_time` and MariaDB sessions with `max_statement_time` equal
+to `QUERY_TIMEOUT` (30s), so the server also has a
 deadline when the client disappears. MySQL applies this only to read-only
 `SELECT` statements outside stored programs. These are session defaults set
 when each connection opens; a user's later `SET` on that connection can override
-them.
+them. A custom CLI `--timeout` sets the client deadline per statement and
+updates the pinned session's server default. ClickHouse receives it as a
+request setting.
 
 Test server process disappearance for confirmed cancellation, denied/timeout
 cancellation, reconnect races, unreachable hosts, slow consumers and oversized
@@ -669,15 +672,16 @@ which drops and recreates the stack's tables, is built only with
 condition where TLS is mandatory but the server's auto-generated certificate
 is rejected by Rust and Go TLS stacks.
 
-**The database checks use that stack; `cargo test` does not.** Unit tests
-need no server — the UI is tested through an offline ClickHouse client and
-SQLite files — so `cargo test` works on a clean checkout. The `--*-check`
-subcommands against `dev/compose.yaml` run through `mise run smoke`; three
-ignored MariaDB regressions run through `mise run mariadb-check` and CI's
-database job. `mise run full-check` runs the fast gates, smoke and MariaDB
-regressions in sequence. Each check exits non-zero on any failure, and a
-phase that could not run is a failure, not a skip. Moving them to cargo tests
-that start their own containers (`testcontainers`) is planned, not done.
+**Fast checks use local fixtures without database servers.** `mise run check`
+runs formatting, Clippy, unit tests and process tests. The UI tests use an
+offline ClickHouse client and SQLite files. Process tests use temporary
+configurations, SQLite files and loopback listeners.
+
+`mise run smoke` runs the database checks against `dev/compose.yaml`.
+`mise run mariadb-check` starts the optional MariaDB service on port 13307
+and runs its ignored regressions. `mise run full-check` runs the fast gates,
+smoke and MariaDB checks in sequence. Fixture setup and assertion failures
+fail the relevant gate.
 
 Fixtures exist to make specific failures reproducible, not for realism:
 
@@ -691,9 +695,12 @@ Fixtures exist to make specific failures reproducible, not for realism:
 - PostgreSQL's `reporting` schema exercises the three-level catalog; it is
   the only target engine that has one.
 
-Tasks run through `mise` (`mise tasks` to list), which also pins the
-toolchain. Throwaway spikes live in `.scripts/`, which is git-ignored;
-anything worth keeping from a spike becomes a document here, not code there.
+Tasks run through `mise` (`mise tasks` to list), which pins Rust 1.99 for
+local development. GitHub Actions is configured for fast checks on stable,
+an all-features build at the minimum supported Rust version from
+`Cargo.toml`, and the Compose checks. Validation runs locally in this
+checkout, which has no remote. Throwaway spikes live in the git-ignored
+`.scripts/` directory.
 
 ## The headless CLI
 
@@ -740,7 +747,7 @@ connection is read-only for the same reasons in both.
   `WHILE` and `REPEAT` enter the same body counter; `BEGIN` alone remains a
   transaction. `mise run mariadb-check` tests the adapter and splitter against
   an optional MariaDB container; CI starts it explicitly and executes the same
-  three ignored tests. Fixture startup or assertion failures fail the gate.
+  ignored MariaDB tests. Fixture startup or assertion failures fail the gate.
 - Values are strings, SQL NULL is JSON `null`, and a value adit cannot read
   is `null` with a caveat naming its column — never a stand-in that reads
   as data.

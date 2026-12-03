@@ -19,8 +19,8 @@ jobs:
       # this job gets. They drift, and a new pedantic lint lands as a red
       # build rather than a surprise — which is the point, so neither is
       # changed to match the other.
-      # Unit tests only: everything here runs without a server. The claims
-      # that need one are in the `databases` job below.
+      # Unit and process tests here run without database servers.
+      # The `databases` job runs the server-backed checks.
       - run: cargo test --all-features
 
   msrv:

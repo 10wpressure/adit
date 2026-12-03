@@ -2,9 +2,7 @@
 # Opt-in: installed by `mise run install-on-commit`, never by `mise run hooks`,
 # because it writes to ~/.cargo/bin rather than checking anything.
 #
-# Keeps the adit on PATH at the last commit — the one that passed
-# pre-commit. In the background, so a release build does not hold up the
-# commit. A failed build leaves the previous binary in place, so the log is
-# where to look when the installed one seems stale.
+# Starts a background install. The previous binary remains available
+# until the build succeeds. Inspect the log if the installed binary is stale.
 log="$(git rev-parse --git-dir)/adit-install.log"
 nohup cargo install --path . --locked --quiet >"$log" 2>&1 &

@@ -1,8 +1,7 @@
 # Toolchain and task runner.  `mise tasks` to list, `mise run <task>`.
 #
-# `cargo test` needs no server and works on a clean checkout. The compose
-# stack here is for interactive development and for `mise run smoke`, whose
-# --*-check subcommands are the tests that need a real database.
+# Ordinary cargo tests need no database servers. The Compose stack supports
+# interactive development, fixture smoke checks and the optional MariaDB tests.
 
 [tools]
 rust = "1.99"
@@ -93,7 +92,7 @@ description = "Run unit and process tests without database servers"
 run = "cargo test --all-features"
 
 [tasks.mariadb-check]
-description = "Verify the adapter and block splitting against the optional MariaDB fixture"
+description = "Run the ignored regressions against the optional MariaDB fixture"
 run = [
   "docker compose -f dev/compose.yaml --profile mariadb up -d --wait mariadb",
   "cargo test --all-features mariadb_ -- --ignored",
@@ -112,7 +111,7 @@ description = "Install the git pre-commit hook (fmt + clippy + tests)"
 run = "ln -sf ../../dev/hooks/pre-commit .git/hooks/pre-commit && echo 'installed .git/hooks/pre-commit'"
 
 [tasks.install-on-commit]
-description = "Opt-in: reinstall adit into ~/.cargo/bin after every commit"
+description = "Opt-in: attempt a background adit reinstall after each commit"
 run = "ln -sf ../../dev/hooks/post-commit .git/hooks/post-commit && echo 'installed .git/hooks/post-commit; build log in .git/adit-install.log'"
 
 [tasks."fmt-check"]

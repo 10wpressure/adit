@@ -2,7 +2,7 @@
 name = "adit"
 version = "0.1.0"
 edition = "2024"
-# matches the toolchain mise pins; edition 2024 needs 1.85 at the least
+# Minimum supported Rust version. The local mise pin is maintained separately.
 rust-version = "1.98"
 description = "A terminal SQL client for ClickHouse, PostgreSQL and MySQL, with vim keys and read-only enforced by the server"
 authors = ["Boris Kuznetsov <66515502+10wpressure@users.noreply.github.com>"]
