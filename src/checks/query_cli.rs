@@ -52,6 +52,7 @@ fn args(profile: &'static str, sql: &str, allow_writes: bool) -> Args {
     Args {
         profile: Some(profile.to_string()),
         database: None,
+        timeout: adit::db::QUERY_TIMEOUT,
         format: Format::Json,
         sql: Source::Literal(sql.to_string()),
         allow_writes,
@@ -86,6 +87,7 @@ pub async fn query_check() -> Result<()> {
     report("types", super::types::types().await, &mut failures);
     report("connect", connect_failures().await, &mut failures);
     report("server limit", server_timeouts().await, &mut failures);
+    report("CLI timeout", statement_timeouts().await, &mut failures);
     report("exit codes", codes().await, &mut failures);
 
     ensure!(failures == 0, "{failures} check(s) failed");
@@ -1710,6 +1712,75 @@ async fn server_timeouts() -> Result<String> {
         db.close().await;
     }
     Ok("30s on all four connections per engine · a shorter SET wins with a server error · session still usable".into())
+}
+
+async fn statement_timeouts() -> Result<String> {
+    use std::time::Duration;
+
+    for (profile, sql, default, overridden) in [
+        ("pg-dev", "SHOW statement_timeout", "30s", "41s"),
+        ("my-dev", "SELECT @@max_execution_time", "30000", "41000"),
+        (
+            "ch-dev",
+            "SELECT getSetting('max_execution_time')",
+            "60",
+            "41",
+        ),
+    ] {
+        let out = query::execute(dev_config(), args(profile, sql, false)).await;
+        ensure!(out.code == query::OK, "{profile}: {}", out.data);
+        let data: serde_json::Value = serde_json::from_str(&out.data)?;
+        ensure!(data["rows"][0][0] == default, "{profile}: {data}");
+
+        for batch in [false, true] {
+            let out = query::execute(
+                dev_config(),
+                Args {
+                    timeout: Duration::from_secs(41),
+                    batch,
+                    ..args(profile, sql, false)
+                },
+            )
+            .await;
+            ensure!(out.code == query::OK, "{profile}: {}", out.data);
+            let data: serde_json::Value = serde_json::from_str(&out.data)?;
+            let result = if batch { &data["statements"][0] } else { &data };
+            ensure!(result["rows"][0][0] == overridden, "{profile}: {data}");
+        }
+    }
+
+    let per_statement = query::execute(
+        dev_config(),
+        Args {
+            timeout: Duration::from_secs(1),
+            batch: true,
+            ..args(
+                "pg-dev",
+                "SELECT pg_sleep(0.6); SELECT pg_sleep(0.6)",
+                false,
+            )
+        },
+    )
+    .await;
+    ensure!(per_statement.code == query::OK, "{}", per_statement.data);
+    let timed_out = query::execute(
+        dev_config(),
+        Args {
+            timeout: Duration::from_secs(1),
+            ..args("pg-dev", "SELECT pg_sleep(5)", false)
+        },
+    )
+    .await;
+    ensure!(
+        timed_out.code == query::QUERY_FAILED
+            && (timed_out.data.contains("57014") || timed_out.data.contains("timed out")),
+        "{}",
+        timed_out.data
+    );
+    Ok(
+        "server defaults and 41s overrides on all three engines; 1s applies per batch statement"
+            .into(),
+    )
 }
 
 async fn tui_sessions() -> Result<String> {

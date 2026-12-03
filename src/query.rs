@@ -25,11 +25,15 @@
 //! `UInt64` survives exactly, and JSON numbers are doubles.
 
 use std::io::{BufWriter, Write};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::Duration;
 
 use adit::batch;
 use adit::config::{Backend, Config};
 use adit::conn::{Registry, conn_key};
-use adit::db::QueryResult;
+use adit::db::{Db, QUERY_TIMEOUT, QueryResult, new_query_id};
+use tokio_util::sync::CancellationToken;
 
 /// 0 is success. The rest are split so a caller can tell a bad query from
 /// a bad tunnel without parsing a message.
@@ -38,10 +42,25 @@ pub const QUERY_FAILED: i32 = 1;
 pub const CANNOT_CONNECT: i32 = 2;
 pub const USAGE: i32 = 3;
 
+// PostgreSQL's statement_timeout is a signed 32-bit number of milliseconds.
+const MAX_TIMEOUT_SECS: u64 = i32::MAX as u64 / 1000;
+static ACTIVE_QUERY: OnceLock<CancellationToken> = OnceLock::new();
+static INTERRUPT_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(unix)]
+pub fn interrupt(signal: i32) -> bool {
+    let Some(cancel) = ACTIVE_QUERY.get() else {
+        return false;
+    };
+    INTERRUPT_SIGNAL.store(signal, Ordering::Release);
+    cancel.cancel();
+    true
+}
+
 pub const HELP: &str = "\
 adit query — run one statement and print the result
 
-    adit query [-p PROFILE] [-g GROUP]... [--database D] [-f json|csv] [--allow-writes] SQL
+    adit query [-p PROFILE] [-g GROUP]... [--database D] [--timeout SECONDS] [-f json|csv] [--allow-writes] SQL
     adit query [-p PROFILE] [-f json|csv] --file PATH
     adit query ... --file -            read the statement from stdin
 
@@ -49,6 +68,8 @@ Read-only unless --allow-writes is given, whatever the profile says.
 -g limits the run to profiles in that group; -p outside it is refused.
 --database selects a database on the profile's PostgreSQL, MySQL/MariaDB,
 or ClickHouse server for this invocation, including --batch.
+--timeout SECONDS sets the deadline per statement, including in --batch.
+The default is 30 seconds. Supply a whole number from 1 to 2147483.
 --batch runs several statements (from --file, usually) on one connection,
 resolving the password once: JSON only, one entry per statement, and a
 failure does not stop the rest. A transaction in it holds. Without it,
@@ -77,6 +98,7 @@ pub enum Format {
 pub struct Args {
     pub profile: Option<String>,
     pub database: Option<String>,
+    pub timeout: Duration,
     pub format: Format,
     pub sql: Source,
     /// Deliberately long. A machine-facing interface that can write by
@@ -114,6 +136,7 @@ pub fn parse(args: &[String]) -> Option<Result<Args, String>> {
 fn parse_rest(rest: &[String]) -> Result<Args, String> {
     let mut profile = None;
     let mut database = None;
+    let mut timeout = QUERY_TIMEOUT;
     let mut format = Format::Json;
     let mut file = None;
     let mut literal: Option<String> = None;
@@ -135,6 +158,7 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
                 let name = it.next().filter(|name| !name.is_empty());
                 database = Some(name.ok_or("--database needs a name")?.clone());
             }
+            "--timeout" => timeout = parse_timeout(it.next().map(String::as_str))?,
             "-f" | "--format" => {
                 let f = it.next().ok_or("--format needs json or csv")?;
                 format = match f.as_str() {
@@ -190,12 +214,23 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
     Ok(Args {
         profile,
         database,
+        timeout,
         format,
         sql,
         allow_writes,
         groups,
         batch,
     })
+}
+
+fn parse_timeout(value: Option<&str>) -> Result<Duration, String> {
+    value
+        .and_then(|seconds| seconds.parse::<u64>().ok())
+        .filter(|seconds| (1..=MAX_TIMEOUT_SECS).contains(seconds))
+        .map(Duration::from_secs)
+        .ok_or_else(|| {
+            format!("--timeout requires a whole number of seconds from 1 to {MAX_TIMEOUT_SECS}")
+        })
 }
 
 impl Source {
@@ -258,20 +293,28 @@ pub fn result_json(r: &QueryResult) -> serde_json::Value {
 /// and a failure is an entry, not the end — correcting a statement is the
 /// normal case, and the ones after it may not depend on it.
 async fn run_batch(
-    db: &adit::db::Db,
+    db: &Db,
     statements: &[String],
+    timeout: Duration,
+    cancel: &CancellationToken,
     stdout: &mut impl Write,
     note: &mut impl FnMut(&str),
 ) -> Outcome {
     // one connection for all of them, so a transaction in the batch holds
-    let mut session = match db.session().await {
+    let mut session = match open_session(db, timeout).await {
         Ok(s) => s,
         Err(e) => return Outcome::server(CANNOT_CONNECT, &e, Format::Json),
     };
     let mut output = stdout.write_all(b"{\"statements\":[");
     let mut failed = 0;
     for (i, sql) in statements.iter().enumerate() {
-        let mut entry = match session.query(sql).await {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let mut entry = match session
+            .query_cancellable(sql, &new_query_id(), cancel)
+            .await
+        {
             Ok(r) => result_json(&r),
             Err(e) => {
                 let err = adit::db::ServerError::from_error(&e);
@@ -305,6 +348,27 @@ async fn run_batch(
         code,
         data: String::new(),
         notes: Vec::new(),
+    }
+}
+
+async fn open_session(db: &Db, timeout: Duration) -> anyhow::Result<adit::db::Session<'_>> {
+    db.session().await?.with_statement_timeout(timeout).await
+}
+
+async fn run_single(
+    db: &Db,
+    sql: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> anyhow::Result<QueryResult> {
+    let id = new_query_id();
+    if timeout == QUERY_TIMEOUT && !matches!(db, Db::ClickHouse(_)) {
+        db.query_cancellable(sql, &id, cancel, timeout).await
+    } else {
+        open_session(db, timeout)
+            .await?
+            .query_cancellable(sql, &id, cancel)
+            .await
     }
 }
 
@@ -418,7 +482,8 @@ pub async fn run(args: Args) -> i32 {
     if !out.data.is_empty() {
         println!("{}", out.data);
     }
-    out.code
+    let signal = INTERRUPT_SIGNAL.load(Ordering::Acquire);
+    if signal == 0 { out.code } else { 128 + signal }
 }
 
 /// Load an explicit config path so even a config failure can be checked in isolation.
@@ -430,7 +495,7 @@ async fn run_at(
 ) -> Outcome {
     let format = args.format;
     match Config::load(path) {
-        Ok(cfg) => outcome(cfg, args, stdout, note).await,
+        Ok(cfg) => outcome(cfg, args, stdout, note, Some(&ACTIVE_QUERY)).await,
         Err(e) => Outcome::failed(CANNOT_CONNECT, CONFIG_FAILURE, adit::ui::whole(&e)),
     }
     .finish(format)
@@ -442,7 +507,7 @@ pub async fn execute(cfg: Config, args: Args) -> Outcome {
     let mut data = Vec::new();
     let mut notes = Vec::new();
     let mut capture_note = |note: &str| notes.push(note.to_owned());
-    let mut out = outcome(cfg, args, &mut data, &mut capture_note)
+    let mut out = outcome(cfg, args, &mut data, &mut capture_note, None)
         .await
         .finish(format);
     if !data.is_empty() {
@@ -483,6 +548,7 @@ async fn outcome(
     args: Args,
     stdout: &mut impl Write,
     note: &mut impl FnMut(&str),
+    interrupt: Option<&OnceLock<CancellationToken>>,
 ) -> Outcome {
     // on a blocking thread: stdin may stay open for as long as whoever
     // holds the pipe likes, and a read on this task would hold the runtime
@@ -556,40 +622,24 @@ async fn outcome(
         notes.extend(still_read_only(&reg, &name, profile_says));
     }
     let key = conn_key(&name, args.database.as_deref());
-    let out = match reg.acquire(&key).await {
+    let opened = reg.acquire(&key).await;
+    let cancel = interrupt
+        .filter(|_| opened.is_ok())
+        .map_or_else(CancellationToken::new, |active| {
+            active.get_or_init(CancellationToken::new).clone()
+        });
+    let out = match opened {
         Err(e) => Outcome::server(CANNOT_CONNECT, &e, args.format),
         Ok(db) if args.batch => {
             notes.drain(..).for_each(|warning| note(&warning));
-            let out = run_batch(&db, &statements, stdout, note).await;
+            let out = run_batch(&db, &statements, args.timeout, &cancel, stdout, note).await;
             db.close().await;
             out
         }
         Ok(db) => {
-            let out = db.query(&sql).await;
+            let out = run_single(&db, &sql, args.timeout, &cancel).await;
             db.close().await;
-            match out {
-                Ok(r) => Outcome {
-                    failure: None,
-                    code: OK,
-                    data: render(&r, args.format),
-                    // CSV has nowhere to put a caveat, so it is reported
-                    // beside the data rather than inside it — JSON carries
-                    // it as a field
-                    notes: match args.format {
-                        Format::Csv => {
-                            let mut n: Vec<String> = adit::ui::csv::caveats(&r);
-                            if let Some(null) = adit::ui::csv::null_caveat(&r) {
-                                n.push(format!(
-                                    "{null}; use -f json, where it is null, if the difference matters"
-                                ));
-                            }
-                            n
-                        }
-                        Format::Json => Vec::new(),
-                    },
-                },
-                Err(e) => Outcome::server(QUERY_FAILED, &e, args.format),
-            }
+            single_outcome(out, args.format)
         }
     };
     // what the config will not do as written goes first, then the outcome
@@ -597,9 +647,45 @@ async fn outcome(
     Outcome { notes, ..out }
 }
 
+fn single_outcome(result: anyhow::Result<QueryResult>, format: Format) -> Outcome {
+    let rows = match result {
+        Ok(rows) => rows,
+        Err(e) => return Outcome::server(QUERY_FAILED, &e, format),
+    };
+    // CSV reports caveats on stderr. JSON has its own fields for them.
+    let mut notes = Vec::new();
+    if format == Format::Csv {
+        notes = adit::ui::csv::caveats(&rows);
+        if let Some(null) = adit::ui::csv::null_caveat(&rows) {
+            notes.push(format!(
+                "{null}; use -f json, where it is null, if the difference matters"
+            ));
+        }
+    }
+    Outcome {
+        failure: None,
+        code: OK,
+        data: render(&rows, format),
+        notes,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_timeout_defaults_and_rejects_invalid_values() {
+        assert_eq!(ok(&["SELECT 1"]).timeout, QUERY_TIMEOUT);
+        assert_eq!(
+            ok(&["--batch", "--timeout", "45", "SELECT 1; SELECT 2"]).timeout,
+            Duration::from_secs(45)
+        );
+        for value in ["0", "-1", "1.5", "tomorrow", "2147484"] {
+            assert!(parse_rest(&["--timeout".into(), value.into(), "SELECT 1".into()]).is_err());
+        }
+        assert!(parse_rest(&["--timeout".into()]).is_err());
+    }
 
     #[tokio::test]
     #[ignore = "requires the optional MariaDB fixture; mise run mariadb-check"]
@@ -621,6 +707,7 @@ mod tests {
                 Args {
                     profile: Some("maria".into()),
                     database: None,
+                    timeout: QUERY_TIMEOUT,
                     format: Format::Json,
                     sql: Source::Literal(sql.to_owned()),
                     allow_writes: writes,

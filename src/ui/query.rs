@@ -2,7 +2,7 @@
 
 use super::{App, Msg, Origin, QueryReply, Work, complete, draw, reason, spawn_columns, tabs};
 use crate::config::Backend;
-use crate::db::{Db, QUERY_TIMEOUT, QueryResult, SHUTDOWN_GRACE};
+use crate::db::{Db, QUERY_TIMEOUT, QueryResult, SHUTDOWN_GRACE, new_query_id};
 use edtui::{EditorMode, EditorState, Index2, Lines};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -264,14 +264,6 @@ pub(super) fn step_history(app: &mut App, back: bool) {
         Some((n, of)) => format!("history {n}/{of}{where_from}"),
         None => format!("back to the draft{where_from}"),
     };
-}
-
-fn new_query_id() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    format!("adit-{n:x}")
 }
 
 impl App {

@@ -236,9 +236,15 @@ and it is yours too.
 ```
 adit query -p pg-dev 'SELECT count(*) FROM orders'
 adit query -p pg-dev --database postgres 'SELECT current_database()'
+adit query -p pg-dev --timeout 90 --file slow-report.sql
 adit query -p ch-dev -f csv --file report.sql
 echo 'SELECT 1' | adit query --file -
 ```
+
+`--timeout SECONDS` sets the client deadline for each statement, including
+in a batch. It takes positive whole seconds and defaults to 30. A custom
+deadline also sets the server limit on PostgreSQL, MySQL, MariaDB and
+ClickHouse. MySQL's server limit applies to read-only SELECT statements.
 
 One statement, no terminal. JSON by default, because the caller is most
 likely a program; `-f csv` for a spreadsheet. **Read-only unless

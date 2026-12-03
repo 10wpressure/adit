@@ -22,11 +22,15 @@ pub struct MySqlDb {
     pub(super) session: tokio::sync::Mutex<Option<super::SessionState>>,
 }
 
-async fn set_timeout(conn: &mut MySqlConnection, mariadb: bool) -> Result<(), sqlx::Error> {
+async fn set_timeout(
+    conn: &mut MySqlConnection,
+    mariadb: bool,
+    deadline: Duration,
+) -> Result<(), sqlx::Error> {
     let (variable, limit) = if mariadb {
-        ("max_statement_time", super::QUERY_TIMEOUT.as_secs())
+        ("max_statement_time", deadline.as_secs())
     } else {
-        ("max_execution_time", super::QUERY_TIMEOUT.as_secs() * 1000)
+        ("max_execution_time", deadline.as_secs() * 1000)
     };
     sqlx::query(AssertSqlSafe(format!("SET SESSION {variable} = {limit}")))
         .execute(conn)
@@ -35,13 +39,13 @@ async fn set_timeout(conn: &mut MySqlConnection, mariadb: bool) -> Result<(), sq
 }
 
 async fn server_deadline(conn: &mut MySqlConnection) -> Result<bool, sqlx::Error> {
-    match set_timeout(conn, false).await {
+    match set_timeout(conn, false, super::QUERY_TIMEOUT).await {
         Ok(()) => Ok(false),
         Err(sqlx::Error::Database(e))
             if e.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
                 .is_some_and(|e| e.number() == 1193) =>
         {
-            set_timeout(conn, true).await?;
+            set_timeout(conn, true, super::QUERY_TIMEOUT).await?;
             Ok(true)
         }
         Err(e) => Err(e),
@@ -106,7 +110,9 @@ impl MySqlDb {
         let pool = MySqlPoolOptions::new()
             .max_connections(4)
             .acquire_timeout(deadline)
-            .after_connect(move |conn, _| Box::pin(set_timeout(conn, mariadb)))
+            .after_connect(move |conn, _| {
+                Box::pin(set_timeout(conn, mariadb, super::QUERY_TIMEOUT))
+            })
             .connect_lazy_with(opts);
         Ok(Self {
             pool,
@@ -119,6 +125,15 @@ impl MySqlDb {
 
     pub fn access(&self) -> Access {
         self.access
+    }
+
+    pub(super) async fn set_statement_timeout(
+        &self,
+        conn: &mut MySqlConnection,
+        deadline: Duration,
+    ) -> Result<()> {
+        set_timeout(conn, self.mariadb, deadline).await?;
+        Ok(())
     }
 
     pub async fn close(&self) {

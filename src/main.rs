@@ -225,6 +225,11 @@ fn watch_signals() {
                 continue;
             }
             adit::config::end_secret_helpers();
+            if query::interrupt(signalled) {
+                // Give an executing statement time to send its server-side cancel.
+                tokio::time::sleep(adit::db::SHUTDOWN_GRACE + std::time::Duration::from_secs(1))
+                    .await;
+            }
             std::process::exit(128 + signalled);
         }
     });

@@ -119,9 +119,27 @@ impl ClickHouseDb {
         cancel: &CancellationToken,
         deadline: Duration,
     ) -> Result<QueryResult> {
-        tokio::time::timeout(deadline, self.run(sql, query_id, cancel))
+        tokio::time::timeout(deadline, self.run(sql, query_id, cancel, None))
             .await
             .map_err(|_| anyhow::anyhow!("timed out after {}s", deadline.as_secs()))?
+    }
+
+    pub(super) async fn query_with_statement_timeout(
+        &self,
+        sql: &str,
+        query_id: &str,
+        cancel: &CancellationToken,
+        deadline: Duration,
+    ) -> Result<QueryResult> {
+        let server_timeout = (deadline != QUERY_TIMEOUT).then_some(deadline);
+        let Ok(result) =
+            tokio::time::timeout(deadline, self.run(sql, query_id, cancel, server_timeout)).await
+        else {
+            let why = self.confirm_kill(query_id).await;
+            let detail = why.map_or_else(String::new, |why| format!("; {why}"));
+            bail!("timed out after {}s{detail}", deadline.as_secs());
+        };
+        result
     }
 
     async fn run(
@@ -129,10 +147,14 @@ impl ClickHouseDb {
         sql: &str,
         query_id: &str,
         cancel: &CancellationToken,
+        server_timeout: Option<Duration>,
     ) -> Result<QueryResult> {
         let mut q = self.client.query(&Self::escape(sql));
         if !query_id.is_empty() {
             q = q.with_setting("query_id", query_id);
+        }
+        if let Some(server_timeout) = server_timeout {
+            q = q.with_setting("max_execution_time", server_timeout.as_secs().to_string());
         }
         let mut cursor = q
             .fetch_bytes("JSONCompactEachRowWithNamesAndTypes")

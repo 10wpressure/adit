@@ -138,6 +138,14 @@ pub const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounded wait for cancelling queries or closing connections on exit.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
+pub fn new_query_id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let n = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("adit-{}-{n:x}", std::process::id())
+}
+
 /// Name and type of each column, as the grid and the CLI carry them.
 ///
 /// The sqlx engines take these from the first row when there is one, and
@@ -583,6 +591,47 @@ impl Session<'_> {
     #[must_use]
     pub fn with_deadline(self, deadline: Duration) -> Self {
         Self { deadline, ..self }
+    }
+
+    /// Set the client deadline and the server's default for this SQL session.
+    pub async fn with_statement_timeout(mut self, deadline: Duration) -> Result<Self> {
+        use anyhow::Context;
+        if deadline != QUERY_TIMEOUT {
+            tokio::time::timeout(QUERY_TIMEOUT, async {
+                match (self.db, &mut self.state.pinned) {
+                    (Db::Postgres(_), Pinned::Postgres(conn, _)) => {
+                        sqlx::query("SELECT set_config('statement_timeout', $1, false)")
+                            .bind(deadline.as_millis().to_string())
+                            .execute(&mut **conn)
+                            .await?;
+                    }
+                    (Db::MySql(mysql), Pinned::MySql(conn, _)) => {
+                        mysql.set_statement_timeout(conn, deadline).await?;
+                    }
+                    _ => {}
+                }
+                anyhow::Ok(())
+            })
+            .await
+            .context("timed out configuring the statement deadline")??;
+        }
+        Ok(self.with_deadline(deadline))
+    }
+
+    pub async fn query_cancellable(
+        &mut self,
+        sql: &str,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<QueryResult> {
+        if let Db::ClickHouse(db) = self.db {
+            return db
+                .query_with_statement_timeout(sql, id, cancel, self.deadline)
+                .await;
+        }
+        self.state
+            .query(self.db, sql, id, cancel, self.deadline)
+            .await
     }
 
     /// `sql` on the session's connection.

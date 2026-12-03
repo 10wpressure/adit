@@ -209,6 +209,7 @@ fn run(profile: &str, sql: String, allow_writes: bool) -> Args {
     Args {
         profile: Some(profile.into()),
         database: None,
+        timeout: adit::db::QUERY_TIMEOUT,
         format: Format::Json,
         sql: Source::Literal(sql),
         allow_writes,
