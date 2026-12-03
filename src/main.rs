@@ -2,7 +2,6 @@
 // assert, and the deny exists for the running application
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-mod batch;
 mod catalog_cli;
 mod checks;
 mod demo;

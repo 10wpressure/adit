@@ -287,6 +287,11 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
         return;
     }
 
+    if app.focus == Focus::Editor && k.code == KeyCode::Enter && k.modifiers == KeyModifiers::ALT {
+        super::query::run_at_cursor(app, tx);
+        return;
+    }
+
     // Completion owns these keys while SQL is being typed, and takes them
     // before the global chords: in insert mode `^N`/`^P` are the vim
     // spelling of "next/previous completion". Elsewhere `^P` is unbound.

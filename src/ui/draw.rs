@@ -1165,8 +1165,9 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             }
         },
         Focus::Editor => match app.editor.mode {
-            EditorMode::Insert => "esc normal  ⇥/⏎ accept completion  ^E run",
-            _ => "i insert  hjkl move  ^E run  ␣ menu  q quit",
+            EditorMode::Insert => "alt+⏎ run statement  ^E run buffer  ⇥/⏎ complete  esc normal",
+            EditorMode::Visual => "alt+⏎ run selection  ^E run buffer  esc normal",
+            _ => "alt+⏎ run statement  ^E run buffer  i insert  hjkl move  ␣ menu",
         },
         Focus::Results => "j/k row  h/l col  y/Y copy  e csv  w write  ␣ menu  q quit",
     };

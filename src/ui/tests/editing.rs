@@ -297,6 +297,37 @@ async fn running_a_query_is_what_records_it() {
     assert_eq!(a.sql(), "SELECT 41 + 1");
 }
 
+#[tokio::test]
+async fn alt_enter_runs_the_utf8_selection_and_ctrl_e_runs_the_buffer() {
+    let sql = "SELECT 'é';\nSELECT '東京';\nSELECT 3;";
+    let mut a = holding(sql);
+    let alt_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
+    press(&mut a, "j$v0");
+    assert_eq!(a.editor.mode, EditorMode::Visual);
+    press_keys(&mut a, &[alt_enter]);
+    assert_eq!(a.sql(), sql);
+    assert_eq!(a.history.back("", "ch-dev").unwrap().sql, "SELECT '東京'");
+
+    press_keys(&mut a, &[key('e', true)]);
+    assert_eq!(a.history.back("", "ch-dev").unwrap().sql, sql);
+}
+
+#[tokio::test]
+async fn alt_enter_refuses_multiple_selected_statements_and_runs_at_the_insert_cursor() {
+    let mut a = holding("SELECT 1;\nSELECT 2;");
+    let alt_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
+    press(&mut a, "vj$");
+    press_keys(&mut a, &[alt_enter]);
+    assert_eq!(a.status, "select one complete SQL statement");
+    assert!(a.history.is_empty() && a.running.is_none());
+
+    press(&mut a, "\u{1b}i");
+    assert_eq!(a.editor.mode, EditorMode::Insert);
+    press_keys(&mut a, &[alt_enter]);
+    assert_eq!(a.editor.mode, EditorMode::Insert);
+    assert_eq!(a.history.back("", "ch-dev").unwrap().sql, "SELECT 2");
+}
+
 /// The editor holding `text`, cursor at the start, in Normal mode.
 fn holding(text: &str) -> App {
     let mut a = app(Focus::Editor, EditorMode::Normal);

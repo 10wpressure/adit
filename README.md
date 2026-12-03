@@ -394,7 +394,13 @@ they reach any program running inside them.
 | `␣ w` | write the query to a `.sql` file beside you |
 | `␣ y` | copy the last message, for pasting into a bug report |
 | `␣ q`, `^C` | quit |
-| `^E` | run — from any pane, in any mode |
+| `^E` | run the whole buffer from any pane or mode |
+| `Alt+Enter` | run the current statement or one complete visual selection in the editor |
+
+A terminating semicolon belongs to the preceding statement. Whitespace
+between statements selects the next one. After the last statement, the
+cursor still selects that statement. Select one complete statement in
+Visual mode, with or without its terminating semicolon.
 
 Everything global is on the leader. `^E` is the one exception, because
 the leader is normal-mode only — in insert mode space is a character you

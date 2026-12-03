@@ -26,6 +26,7 @@
 
 use std::io::{BufWriter, Write};
 
+use adit::batch;
 use adit::config::{Backend, Config};
 use adit::conn::{Registry, conn_key};
 use adit::db::QueryResult;
@@ -522,10 +523,10 @@ async fn outcome(
     }
     // before the count, which would only send a stored program to
     // `--batch` to be refused there
-    if let Some(why) = crate::batch::unsplittable(&sql, backend) {
+    if let Some(why) = batch::unsplittable(&sql, backend) {
         return Outcome::failed(USAGE, USAGE_FAILURE, why);
     }
-    let statements = crate::batch::split(&sql, backend);
+    let statements = batch::split(&sql, backend);
     if !args.batch && statements.len() > 1 {
         return Outcome::failed(
             USAGE,

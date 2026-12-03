@@ -217,6 +217,9 @@ break the core loop — and `^C` quits from anywhere, asking first when a
 buffer holds SQL that was typed and is saved nowhere; a second `^C`
 answers yes. In insert mode `^N`/`^P` drive completion.
 
+In the editor, `Alt+Enter` uses the CLI batch splitter's source ranges
+to run one statement at the cursor or one complete visual selection.
+
 Chords were the first design and were removed, not kept as aliases: **tmux
 takes `^B` as its prefix and Zellij takes `^P`, `^T`, `^N`, `^S`, `^O`, `^G`
 and `^B`** as mode keys, so they never reached adit inside a multiplexer.

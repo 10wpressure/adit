@@ -70,12 +70,17 @@
 //!   a program miscounted and followed by more is refused whole; see
 //!   `unsplittable`. Measured against the server by `--query-check`.
 
-use adit::config::Backend;
+use crate::config::Backend;
+use std::ops::Range;
 
 /// The statements in `sql`, trimmed, without empty ones — so a trailing
 /// `;` or a comment on its own does not count as one.
 pub fn split(sql: &str, backend: Backend) -> Vec<String> {
-    pieces(sql, backend).into_iter().map(|p| p.sql).collect()
+    segments(sql, backend)
+        .0
+        .into_iter()
+        .map(|p| sql[p.span].trim().to_owned())
+        .collect()
 }
 
 /// Why `sql` cannot be split safely, before any of it runs: a MySQL stored
@@ -89,10 +94,10 @@ pub fn split(sql: &str, backend: Backend) -> Vec<String> {
 /// nowhere: the rest of the text is one statement, which the server
 /// refuses whole.
 pub fn unsplittable(sql: &str, backend: Backend) -> Option<String> {
-    let pieces = pieces(sql, backend);
+    let (pieces, _) = segments(sql, backend);
     let (_, before_last) = pieces.split_last()?;
     before_last.iter().find(|p| p.miscounted).map(|p| {
-        let head: String = p.sql.chars().take(60).collect();
+        let head: String = sql[p.span.clone()].trim().chars().take(60).collect();
         format!(
             "`{head}…` is a compound statement whose body adit cannot match up (an END or \
              THEN where none belongs, as adit reads it), so it cannot tell where the body \
@@ -102,31 +107,93 @@ pub fn unsplittable(sql: &str, backend: Backend) -> Option<String> {
 }
 
 struct Piece {
-    sql: String,
+    /// Byte positions in the original SQL, excluding the terminating semicolon.
+    span: Range<usize>,
+    code_start: usize,
     /// see `unsplittable`
     miscounted: bool,
 }
 
-fn pieces(sql: &str, backend: Backend) -> Vec<Piece> {
-    let backslash = matches!(backend, Backend::MySql | Backend::ClickHouse);
+/// One statement from a complete buffer. A selected range must contain the
+/// whole statement, so SQL inside a stored program cannot run on its own.
+pub(crate) fn at_cursor(
+    sql: &str,
+    backend: Backend,
+    cursor: usize,
+    selection: Option<Range<usize>>,
+) -> Result<Option<&str>, &'static str> {
+    let (pieces, split_in_comment) = segments(sql, backend);
+    if split_in_comment
+        || pieces.iter().any(|p| {
+            p.miscounted
+                || backend == Backend::MySql
+                    && sql[p.code_start..p.span.end]
+                        .split_ascii_whitespace()
+                        .next()
+                        .is_some_and(|word| word.eq_ignore_ascii_case("delimiter"))
+        })
+    {
+        return Err("cannot identify statement boundaries in this buffer");
+    }
+
+    let Some(selection) = selection.filter(|range| !range.is_empty()) else {
+        let piece = pieces
+            .iter()
+            .find(|p| cursor <= p.span.end)
+            .or(pieces.last());
+        return Ok(piece.map(|p| sql[p.span.clone()].trim()));
+    };
+
+    let selected = &sql[selection.clone()];
+    let start = selection.end - selected.trim_start().len();
+    let end = selection.start + selected.trim_end().len();
+    if start >= end {
+        return Ok(None);
+    }
+    let mut matching = pieces
+        .iter()
+        .filter(|p| p.code_start < end && start < p.span.end);
+    let Some(piece) = matching.next() else {
+        return Ok(None);
+    };
+    let statement = &sql[piece.span.clone()];
+    let statement_start = piece.span.end - statement.trim_start().len();
+    let statement_end = piece.span.start + statement.trim_end().len();
+    let includes_semicolon =
+        sql.as_bytes().get(piece.span.end) == Some(&b';') && end == piece.span.end + 1;
+    if matching.next().is_some()
+        || (start != statement_start && start != piece.code_start)
+        || (end != statement_end && !includes_semicolon)
+    {
+        return Err("select one complete SQL statement");
+    }
+    Ok(Some(&sql[start..statement_end]))
+}
+
+fn segments(sql: &str, backend: Backend) -> (Vec<Piece>, bool) {
     let mysql = backend == Backend::MySql;
     let dollar = backend == Backend::Postgres;
     let nesting = matches!(backend, Backend::Postgres | Backend::ClickHouse);
-    let brackets = backend == Backend::Sqlite;
-    let c: Vec<char> = sql.chars().collect();
+    let (offsets, c): (Vec<usize>, Vec<char>) = sql.char_indices().unzip();
+    let byte = |i| offsets.get(i).copied().unwrap_or(sql.len());
     let mut keys = Keywords::new(backend);
     let mut out = Vec::new();
     let (mut start, mut i) = (0, 0);
     // whether this segment has anything but whitespace and comments, so a
     // trailing `;` or a comment on its own is not sent as a statement
-    let mut code = false;
+    let mut code_start = None;
     // inside a MySQL `/*! … */`, whose `*/` closes it and is not an operator
     let mut versioned = false;
-    let piece = |from: usize, to: usize, keys: &mut Keywords| Piece {
-        sql: c[from..to].iter().collect::<String>().trim().to_string(),
+    // The batch splitter keeps its mysql-client semantics. The cursor action
+    // refuses buffers where splitting can expose part of an executable comment.
+    let mut ambiguous_comment = false;
+    let piece = |from, to, code_start, keys: &mut Keywords| Piece {
+        span: byte(from)..byte(to),
+        code_start: byte(code_start),
         miscounted: keys.take_miscounted(),
     };
     while i < c.len() {
+        let token_start = i;
         match c[i] {
             '-' if c.get(i + 1) == Some(&'-')
                 && (!mysql
@@ -146,47 +213,43 @@ fn pieces(sql: &str, backend: Backend) -> Vec<Piece> {
                     i += 1;
                 }
                 versioned = true;
-                code = true;
+                code_start.get_or_insert(token_start);
             }
             '*' if versioned && c.get(i + 1) == Some(&'/') => {
                 i += 2;
                 versioned = false;
             }
-            '/' if c.get(i + 1) == Some(&'*') => i = comment_end(&c, i, nesting),
-            '[' if brackets => {
+            '/' if c.get(i + 1) == Some(&'*') => {
+                ambiguous_comment |= mysql && c[i..].starts_with(&['/', '*', 'M', '!']);
+                i = comment_end(&c, i, nesting);
+            }
+            '[' if backend == Backend::Sqlite => {
                 i = c[i..]
                     .iter()
                     .position(|&n| n == ']')
                     .map_or(c.len(), |j| i + j + 1);
                 keys.other('[');
-                code = true;
+                code_start.get_or_insert(token_start);
             }
             q @ ('\'' | '"' | '`') => {
-                // E'…' is Postgres's escape-string syntax; the E is a word
-                // of its own, not the end of one
-                let e_string = dollar
-                    && q == '\''
-                    && i > 0
-                    && matches!(c[i - 1], 'E' | 'e')
-                    && (i < 2 || !is_word(c[i - 2]));
-                i = quoted_end(&c, i, q, backslash || e_string);
+                i = quoted_end(&c, i, q, backend);
                 keys.other(q);
-                code = true;
+                code_start.get_or_insert(token_start);
             }
             '$' if dollar => {
                 i = dollar_end(&c, i);
                 keys.other('$');
-                code = true;
+                code_start.get_or_insert(token_start);
             }
             ';' => {
                 let ends = keys.semicolon();
                 i += 1;
                 if ends {
-                    if code {
-                        out.push(piece(start, i - 1, &mut keys));
+                    ambiguous_comment |= versioned;
+                    if let Some(first) = code_start.take() {
+                        out.push(piece(start, i - 1, first, &mut keys));
                     }
                     start = i;
-                    code = false;
                 }
             }
             ch if ch.is_alphabetic() || ch == '_' => {
@@ -200,21 +263,21 @@ fn pieces(sql: &str, backend: Backend) -> Vec<Piece> {
                 } else {
                     keys.word(&c[from..i].iter().collect::<String>());
                 }
-                code = true;
+                code_start.get_or_insert(token_start);
             }
             ch => {
                 if !ch.is_whitespace() {
                     keys.other(ch);
-                    code = true;
+                    code_start.get_or_insert(token_start);
                 }
                 i += 1;
             }
         }
     }
-    if code {
-        out.push(piece(start, c.len(), &mut keys));
+    if let Some(first) = code_start {
+        out.push(piece(start, c.len(), first, &mut keys));
     }
-    out
+    (out, ambiguous_comment || versioned)
 }
 
 /// What may follow the first letter of a word. `$` is in it on Postgres
@@ -729,7 +792,14 @@ fn comment_end(c: &[char], i: usize, nesting: bool) -> usize {
 }
 
 /// Past the closing quote of the string or name opening at `i`.
-fn quoted_end(c: &[char], i: usize, q: char, backslash: bool) -> usize {
+fn quoted_end(c: &[char], i: usize, q: char, backend: Backend) -> usize {
+    // E'…' is Postgres's escape-string syntax; the E is a word of its own.
+    let e_string = backend == Backend::Postgres
+        && q == '\''
+        && i > 0
+        && matches!(c[i - 1], 'E' | 'e')
+        && (i < 2 || !is_word(c[i - 2]));
+    let backslash = matches!(backend, Backend::MySql | Backend::ClickHouse) || e_string;
     let mut j = i + 1;
     while j < c.len() {
         if backslash && c[j] == '\\' {
@@ -772,6 +842,68 @@ fn dollar_end(c: &[char], i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_statement_boundaries_and_whole_selections() {
+        let sql = "SELECT 'é;';\n\n-- next\nSELECT '東京';\n";
+        let backend = Backend::Postgres;
+        let first = "SELECT 'é;'";
+        let next = "-- next\nSELECT '東京'";
+        for (cursor, expected) in [
+            (0, first),
+            (first.len(), first),
+            (first.len() + 1, next),
+            (sql.len(), next),
+        ] {
+            assert_eq!(at_cursor(sql, backend, cursor, None), Ok(Some(expected)));
+        }
+        let start = sql.find("SELECT '東京'").unwrap();
+        assert_eq!(
+            at_cursor(sql, backend, 0, Some(start..sql.len())),
+            Ok(Some("SELECT '東京'"))
+        );
+        assert!(at_cursor(sql, backend, 0, Some(0..sql.len())).is_err());
+        assert_eq!(
+            at_cursor(sql, backend, 0, Some(sql.find("--").unwrap()..start)),
+            Ok(None)
+        );
+        assert_eq!(at_cursor("-- comment;\n ;", backend, 0, None), Ok(None));
+    }
+
+    #[test]
+    fn cursor_runs_a_compound_as_one_statement_and_refuses_a_selected_fragment() {
+        for (backend, body) in [
+            (
+                Backend::Postgres,
+                "DO $$ BEGIN PERFORM 1; PERFORM 2; END $$",
+            ),
+            (
+                Backend::Sqlite,
+                "CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT 1; SELECT 2; END",
+            ),
+            (Backend::MySql, "BEGIN NOT ATOMIC SELECT 1; SELECT 2; END"),
+        ] {
+            let sql = format!("{body}; SELECT 3;");
+            let inside = sql.find("; ").unwrap() + 2;
+            assert_eq!(at_cursor(&sql, backend, inside, None), Ok(Some(body)));
+            assert!(at_cursor(&sql, backend, 0, Some(inside..inside + 8)).is_err());
+            assert_eq!(
+                at_cursor(&sql, backend, sql.len(), None),
+                Ok(Some("SELECT 3"))
+            );
+        }
+        for sql in [
+            "BEGIN NOT ATOMIC END IF; DELETE FROM t",
+            "/*! SELECT 1; DELETE FROM t */",
+            "/*M! DELETE FROM t */; SELECT 1",
+            "DELIMITER //\nSELECT 1; SELECT 2//",
+        ] {
+            assert!(
+                at_cursor(sql, Backend::MySql, sql.len(), None).is_err(),
+                "{sql}"
+            );
+        }
+    }
 
     fn pg(s: &str) -> Vec<String> {
         split(s, Backend::Postgres)

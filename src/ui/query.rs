@@ -1,8 +1,9 @@
 //! Query editing, execution, cancellation and result delivery.
 
 use super::{App, Msg, Origin, QueryReply, Work, complete, draw, reason, spawn_columns, tabs};
+use crate::config::Backend;
 use crate::db::{Db, QUERY_TIMEOUT, QueryResult, SHUTDOWN_GRACE};
-use edtui::{EditorState, Lines};
+use edtui::{EditorMode, EditorState, Index2, Lines};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -151,6 +152,54 @@ pub(super) fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
     app.busy = true;
     app.status = "running… (esc cancels)".into();
     spawn_query(&db, tx, sql, id, tab, cancel, app.origin(&app.active));
+}
+
+pub(super) fn run_at_cursor(app: &mut App, tx: &mpsc::Sender<Msg>) {
+    let Some(db) = app.db() else {
+        app.status = "not connected · ⏎ a connection in the tree to open it".into();
+        return;
+    };
+    let backend = match db.as_ref() {
+        Db::ClickHouse(_) => Backend::ClickHouse,
+        Db::Postgres(_) => Backend::Postgres,
+        Db::MySql(_) => Backend::MySql,
+        Db::Sqlite(_) => Backend::Sqlite,
+    };
+    let sql = app.sql();
+    let selection = app.editor.selection.as_ref().and_then(|sel| {
+        if app.editor.mode != EditorMode::Visual {
+            return None;
+        }
+        let mut start = sel.start();
+        let mut end = sel.end();
+        if sel.line_mode {
+            start.col = 0;
+            end.col = usize::MAX;
+        } else {
+            // edtui includes the character at the end of a selection.
+            end.col = end.col.saturating_add(1);
+        }
+        Some(byte_at(&sql, start)..byte_at(&sql, end))
+    });
+    match crate::batch::at_cursor(&sql, backend, byte_at(&sql, app.editor.cursor), selection) {
+        Ok(Some(statement)) => start_query(app, tx, statement.to_owned()),
+        Ok(None) => app.status = "nothing to run".into(),
+        Err(why) => app.status = why.into(),
+    }
+}
+
+fn byte_at(sql: &str, index: Index2) -> usize {
+    let row_start = sql
+        .split_inclusive('\n')
+        .take(index.row)
+        .map(str::len)
+        .sum();
+    let row = sql[row_start..].split('\n').next().unwrap_or_default();
+    row_start
+        + row
+            .char_indices()
+            .nth(index.col)
+            .map_or(row.len(), |(byte, _)| byte)
 }
 
 /// A query's reply, to the request that sent it.
