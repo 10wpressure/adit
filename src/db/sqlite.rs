@@ -18,7 +18,7 @@
 //! "schema" is what the other engines call a database.
 
 use super::access::Access;
-use super::{QueryResult, ROW_CAP, Relation};
+use super::{QueryResult, ROW_CAP, Relation, SHUTDOWN_GRACE};
 use anyhow::{Context, Result};
 use sqlx::{
     AssertSqlSafe, Executor, Row, SqlSafeStr, Sqlite, SqliteConnection, Statement,
@@ -26,6 +26,7 @@ use sqlx::{
     sqlite::SqliteRow,
 };
 use std::time::Duration;
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 pub struct SqliteDb {
@@ -103,17 +104,16 @@ impl SqliteDb {
         cancel: &CancellationToken,
         deadline: Duration,
     ) -> Result<QueryResult> {
-        if cancel.is_cancelled() {
-            return Ok(QueryResult {
-                cancelled: true,
-                ..Default::default()
-            });
-        }
+        let end = Instant::now() + deadline;
         // one connection for the statement and for describing it after: a
         // pooled one each would put the description on a connection that
         // never saw the session's temp tables or ATTACHes
-        let mut conn = self.acquire().await?;
-        self.query_on(&mut conn, sql, cancel, deadline).await
+        let mut conn = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(cancelled()),
+            r = timeout_at(end, self.acquire()) => r.context("timed out opening the SQLite file")??,
+        };
+        Self::query_until(&mut conn, sql, cancel, end).await
     }
 
     /// A connection of the pool's own, for statements that must all run on
@@ -130,35 +130,77 @@ impl SqliteDb {
         cancel: &CancellationToken,
         deadline: Duration,
     ) -> Result<QueryResult> {
+        Self::query_until(conn, sql, cancel, Instant::now() + deadline).await
+    }
+
+    async fn query_until(
+        conn: &mut SqliteConnection,
+        sql: &str,
+        cancel: &CancellationToken,
+        end: Instant,
+    ) -> Result<QueryResult> {
+        let stop = cancel.child_token();
+        let _stop_on_drop = stop.clone().drop_guard();
+        {
+            let mut handle = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(cancelled()),
+                () = sleep_until(end) => anyhow::bail!("timed out waiting for the SQLite worker"),
+                r = conn.lock_handle() => r.context("locking the SQLite handle")?,
+            };
+            let stop = stop.clone();
+            handle
+                .set_progress_handler(1_000, move || !stop.is_cancelled() && Instant::now() < end);
+        }
+
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Ok(cancelled()),
+            () = sleep_until(end) => Err(anyhow::anyhow!("SQLite statement timed out")),
+            r = Self::read_statement(conn, sql) => {
+                // The worker can observe cancellation or expiry before the select does.
+                if cancel.is_cancelled() {
+                    Ok(cancelled())
+                } else if Instant::now() >= end {
+                    Err(anyhow::anyhow!("SQLite statement timed out"))
+                } else {
+                    r
+                }
+            },
+        };
+        // A dropped row stream can leave sqlite3_step running. Let the
+        // callback stop it and use the worker's handle handoff to confirm it.
+        stop.cancel();
+        let cleanup = timeout(SHUTDOWN_GRACE, conn.lock_handle()).await;
+        let cleanup = match cleanup {
+            Ok(Ok(mut handle)) => {
+                handle.remove_progress_handler();
+                Ok(())
+            }
+            Ok(Err(err)) => Err(err.into()),
+            Err(_) => Err(anyhow::anyhow!("the SQLite worker did not become idle")),
+        };
+        match (result, cleanup) {
+            (result, Ok(())) => result,
+            (Ok(mut out), Err(err)) if out.cancelled => {
+                out.cancel_error = Some(err.to_string());
+                Ok(out)
+            }
+            (Err(err), Err(cleanup)) => Err(anyhow::anyhow!(
+                "{err}; could not confirm the SQLite worker stopped: {cleanup}"
+            )),
+            (Ok(_), Err(err)) => {
+                Err(err.context("waiting for the SQLite worker after the statement"))
+            }
+        }
+    }
+
+    async fn read_statement(conn: &mut SqliteConnection, sql: &str) -> Result<QueryResult> {
         let mut rows = sqlx::query(AssertSqlSafe(sql.to_owned())).fetch(&mut *conn);
         // Rows nothing will keep are simply not stepped for, whatever the
         // access: SQLite makes every change of a statement with RETURNING
         // on its first step, so there is no write left to finish.
-        let read = super::take_rows(&mut rows, |r, i, _| cell(r, i), is_null);
-        let taken = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                // There is nothing to kill: SQLite runs in this process and
-                // sqlx gives no handle to interrupt a statement in flight.
-                // `Capabilities::can_cancel` is false for exactly this
-                // reason, and saying so is better than a cancel that
-                // silently waits.
-                return Ok(QueryResult {
-                    cancelled: true,
-                    cancel_error: Some(
-                        "sqlite runs in this process and the statement cannot be \
-                         interrupted; it finished or will finish on its own".into(),
-                    ),
-                    ..Default::default()
-                });
-            }
-            r = tokio::time::timeout(deadline, read) => {
-                let Ok(taken) = r else {
-                    anyhow::bail!("timed out after {}s", deadline.as_secs())
-                };
-                taken?
-            },
-        };
+        let taken = super::take_rows(&mut rows, |r, i, _| cell(r, i), is_null).await?;
         drop(rows);
 
         let mut out = taken.out;
@@ -176,7 +218,7 @@ impl SqliteDb {
         Ok(out)
     }
 
-    /// Nothing to kill: see `query_cancellable`.
+    /// Cancellation is driven by the query token on the SQLite worker.
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn kill(&self, _query_id: &str) -> Result<()> {
         Ok(())
@@ -299,6 +341,13 @@ impl SqliteDb {
     }
 }
 
+fn cancelled() -> QueryResult {
+    QueryResult {
+        cancelled: true,
+        ..Default::default()
+    }
+}
+
 /// A path, or a `sqlite:`/`file:` URI. A bare path is the common case and
 /// the one people type, so it is understood rather than rejected.
 fn options(url: &str) -> Result<SqliteConnectOptions> {
@@ -412,6 +461,64 @@ fn cell(row: &SqliteRow, i: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::Connection;
+
+    #[tokio::test]
+    async fn cancellation_timeout_and_drop_stop_the_same_sqlite_worker() -> Result<()> {
+        let db = SqliteDb::connect(
+            "sqlite::memory:",
+            super::super::QUERY_TIMEOUT,
+            Access::ReadOnly,
+        )
+        .await?;
+        let mut conn = db.acquire().await?;
+        let slow = format!("SELECT sum(i) FROM ({})", series(50_000_000));
+        let cancel = CancellationToken::new();
+        let prompt = Duration::from_secs(1);
+        {
+            let pending = db.query_on(&mut conn, &slow, &cancel, super::super::QUERY_TIMEOUT);
+            tokio::pin!(pending);
+            tokio::select! {
+                r = &mut pending => panic!("finished before cancellation: {r:?}"),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+            cancel.cancel();
+            let out = timeout(prompt, pending).await??;
+            assert!(out.cancelled && out.cancel_error.is_none());
+        }
+
+        let never_cancel = CancellationToken::new();
+        let err = timeout(
+            prompt,
+            db.query_on(&mut conn, &slow, &never_cancel, Duration::from_millis(50)),
+        )
+        .await?
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(
+            timeout(
+                Duration::from_millis(50),
+                db.query_on(&mut conn, &slow, &never_cancel, super::super::QUERY_TIMEOUT),
+            )
+            .await
+            .is_err(),
+            "the query finished before its future was dropped"
+        );
+
+        // SQLx queues ping behind sqlite3_step on this exact connection.
+        timeout(prompt, conn.ping()).await??;
+        assert!(!never_cancel.is_cancelled());
+        assert_eq!(
+            timeout(
+                prompt,
+                db.query_on(&mut conn, "SELECT 42", &never_cancel, prompt)
+            )
+            .await??
+            .rows[0][0],
+            "42"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn startup_verification_rejects_query_only_off() -> Result<()> {

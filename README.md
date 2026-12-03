@@ -32,9 +32,13 @@ blocking the UI while it runs.
 
 Then the ordinary things: a query buffer per connection, so switching
 databases does not eat what you were writing; bounded retention, so a
-`SELECT *` on a wide table cannot take the process out; cancellation that
-is confirmed gone server-side rather than the client merely hanging up;
-and non-Latin keyboard layouts that do not silently break every binding.
+`SELECT *` on a wide table cannot take the process out; and non-Latin
+keyboard layouts that do not silently break every binding.
+
+Cancellation can stop work in the database engine. On SQLite, the VM
+checks for cancellation and timeouts while it executes SQL. Lock waits
+and blocking I/O can delay those checks. Adit reports when it cannot
+confirm that the SQLite worker stopped.
 
 On writable PostgreSQL, MySQL and SQLite profiles, TUI executions share one
 SQL session per open connection (per database on PostgreSQL). Tabs share that

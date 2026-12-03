@@ -564,6 +564,11 @@ An unconfirmed cancel reaches the status bar through `QueryResult::cancel_error`
 rather than `stderr`, which goes nowhere while the TUI owns the screen. A
 missing cancel privilege would otherwise be indistinguishable from success.
 
+SQLite installs a progress handler on the executing connection. The handler
+checks the query token and deadline inside the VM. After a cancel or timeout,
+the adapter waits up to the shutdown grace period for the same worker to release
+the handle. Lock waits and blocking I/O can delay that handoff.
+
 TLS verification is the default; support custom CAs. An explicit per-profile
 skip-verification option needs a visible warning and must never be an automatic
 fallback. Verify compatibility against the selected endpoint and driver rather

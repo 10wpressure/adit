@@ -383,7 +383,7 @@ impl QueryResult {
 pub struct Capabilities {
     /// postgres has database → schema → table; the others have two levels
     pub has_schemas: bool,
-    /// whether a running query can be stopped server-side
+    /// whether a running query can be stopped inside the database engine
     pub can_cancel: bool,
 }
 
@@ -651,7 +651,22 @@ impl SessionState {
                 m.run(c, sql, id, cancel, deadline, Some(*conn_id)).await
             }
             (Db::MySql(m), Pinned::MySql(c, _)) => m.query_on(c, sql, id, cancel, deadline).await,
-            (Db::Sqlite(s), Pinned::Sqlite(c)) => s.query_on(c, sql, cancel, deadline).await,
+            (Db::Sqlite(s), Pinned::Sqlite(_)) => {
+                // If this future is dropped, close the active connection and
+                // refuse to resume the transaction on another one.
+                let mut active = Self {
+                    pinned: std::mem::replace(&mut self.pinned, Pinned::Nothing),
+                    lost: None,
+                };
+                self.lost = Some("the SQLite statement was abandoned; start a new session".into());
+                let Pinned::Sqlite(conn) = &mut active.pinned else {
+                    unreachable!();
+                };
+                let result = s.query_on(conn, sql, cancel, deadline).await;
+                self.pinned = std::mem::replace(&mut active.pinned, Pinned::Nothing);
+                self.lost = None;
+                result
+            }
             (db, _) => db.query_cancellable(sql, id, cancel, deadline).await,
         };
         let uncertain = match &r {
@@ -1004,12 +1019,9 @@ impl Db {
                 has_schemas: false,
                 can_cancel: true,
             },
-            // SQLite runs in this process and sqlx offers no way to
-            // interrupt a statement in flight. Saying so is better than a
-            // cancel key that silently waits.
             Db::Sqlite(_) => Capabilities {
                 has_schemas: false,
-                can_cancel: false,
+                can_cancel: true,
             },
         }
     }
@@ -1357,6 +1369,41 @@ mod tests {
             .unwrap_err();
         assert!(error.downcast_ref::<NotRun>().is_some());
         db.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_sqlite_execution_discards_the_writable_session() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("adit-drop-{}.db", std::process::id()));
+        std::fs::File::create_new(&path)?;
+        let db = Db::sqlite(path.to_str().unwrap(), Access::ReadWrite).await?;
+        let cancel = CancellationToken::new();
+        let run = |sql| db.query_session_cancellable(sql, "", &cancel, QUERY_TIMEOUT);
+        run("CREATE TABLE probe (value int)").await?;
+        run("BEGIN").await?;
+        run("INSERT INTO probe VALUES (1)").await?;
+
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                run(
+                    "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<50000000)
+                     SELECT sum(i) FROM s"
+                )
+            )
+            .await
+            .is_err()
+        );
+        assert!(run("COMMIT").await.unwrap_err().is::<NotRun>());
+        // A new connection can write promptly once the old transaction rolls back.
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            db.query("INSERT INTO probe VALUES (2)"),
+        )
+        .await??;
+        assert_eq!(db.query("SELECT value FROM probe").await?.rows, [["2"]]);
+        db.close().await;
+        std::fs::remove_file(path)?;
         Ok(())
     }
 
