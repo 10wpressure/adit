@@ -722,6 +722,24 @@ mod tests {
         )
         .await;
         assert_eq!(setup.code, OK, "{}", setup.data);
+        let show = run("SHOW TABLES", false).await;
+        assert_eq!(show.code, QUERY_FAILED, "{}", show.data);
+        let data: serde_json::Value = serde_json::from_str(&show.data).unwrap();
+        let error = &data["statements"][0]["error"];
+        assert_eq!(error["code"], "42000");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("read-only preflight")
+        );
+        assert!(error["detail"].as_str().unwrap().contains("SHOW TABLES"));
+        assert!(
+            show.notes
+                .iter()
+                .any(|note| note.contains("read-only preflight"))
+        );
+        assert_eq!(run("SHOW TABLES", true).await.code, OK);
         for sql in [
             "INSERT INTO adit_maria_probe VALUES (1)",
             "UPDATE adit_maria_probe SET a = 2",
@@ -749,6 +767,17 @@ mod tests {
             json["statements"].as_array().unwrap().last().unwrap()["rows"][0][0],
             "1"
         );
+        let ordinary = run(
+            "SELECT 9223372036854775807 + a FROM adit_maria_probe",
+            false,
+        )
+        .await;
+        assert_eq!(ordinary.code, QUERY_FAILED, "{}", ordinary.data);
+        let data: serde_json::Value = serde_json::from_str(&ordinary.data).unwrap();
+        let error = &data["statements"][0]["error"];
+        assert_eq!(error["code"], "22003");
+        assert!(!error["message"].as_str().unwrap().contains("preflight"));
+        assert!(error["detail"].is_null());
         let stopped = run("LOOP SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'stop'; DELETE FROM adit_maria_probe; END LOOP; SELECT count(*) FROM adit_maria_probe", true).await;
         assert_eq!(stopped.code, QUERY_FAILED, "{}", stopped.data);
         let json: serde_json::Value = serde_json::from_str(&stopped.data).unwrap();

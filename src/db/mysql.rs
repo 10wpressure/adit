@@ -262,7 +262,8 @@ impl MySqlDb {
             if self.mariadb && self.access.is_read_only() {
                 // MariaDB prepares compound commands that can COMMIT and lift the guard.
                 conn.prepare(AssertSqlSafe(format!("EXPLAIN {sql}")).into_sql_str())
-                    .await.context("MariaDB read-only queries must be explainable; control and compound commands require read-write access")?;
+                    .await
+                    .context(super::error::MariaDbReadOnlyPreflight)?;
             }
             let prepared = {
                 let mut rows = sqlx::query(AssertSqlSafe(sql.to_owned())).fetch(&mut *conn);

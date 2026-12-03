@@ -36,6 +36,15 @@ impl fmt::Display for NotRun {
 
 impl std::error::Error for NotRun {}
 
+#[derive(Debug)]
+pub(super) struct MariaDbReadOnlyPreflight;
+
+impl fmt::Display for MariaDbReadOnlyPreflight {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("checking MariaDB's read-only policy")
+    }
+}
+
 /// Whether the server answered `e` itself — an error it sent, after which
 /// the connection is as usable as after any statement. Anything else, a
 /// timeout or a broken socket, is not.
@@ -106,7 +115,16 @@ impl ServerError {
                 return found.clone();
             }
             if let Some(sqlx::Error::Database(d)) = cause.downcast_ref::<sqlx::Error>() {
-                return Self::from_database(d.as_ref());
+                let mut found = Self::from_database(d.as_ref());
+                if e.is::<MariaDbReadOnlyPreflight>() {
+                    found.detail = Some(found.message);
+                    found.message =
+                        "MariaDB read-only preflight failed. Adit requires the statement to support EXPLAIN."
+                            .into();
+                    found.hint =
+                        Some("Use an explainable SELECT or an Adit catalog command.".into());
+                }
+                return found;
             }
             if let Some(found) = clickhouse_exception(&cause.to_string()) {
                 return found;
