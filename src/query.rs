@@ -271,6 +271,11 @@ pub fn result_json(r: &QueryResult) -> serde_json::Value {
         .iter()
         .map(|(name, kind)| serde_json::json!({"name": name, "type": kind}))
         .collect();
+    let unreadable_cells: Vec<_> = r
+        .unreadable
+        .iter()
+        .filter(|&&(row, _)| row < r.rows.len())
+        .collect();
     serde_json::json!({
         "columns": columns,
         // strings, always: a Decimal(38, 18) does not survive a JSON
@@ -282,6 +287,8 @@ pub fn result_json(r: &QueryResult) -> serde_json::Value {
         "rows": json_rows(r),
         "row_count": r.rows.len(),
         "truncated": r.truncated,
+        "truncated_cells": r.truncated_cells,
+        "unreadable_cells": unreadable_cells,
         "cancelled": r.cancelled,
         "cancel_error": r.cancel_error,
         // present even when empty, so a caller can check one field rather
@@ -1142,13 +1149,19 @@ mod tests {
     #[test]
     fn an_unreadable_value_is_null_in_json_and_named() {
         let mut r = result();
+        r.columns[1].0 = r.columns[0].0.clone();
         r.mark_unreadable(0);
-        r.push_row(vec![String::new(), "2".into()], Vec::new());
+        r.push_row(vec![String::new(), "NULL".into()], vec![1]);
         r.push_row(vec!["3".into(), "3".into()], Vec::new());
+        r.truncated_cells.push((2, 0));
+        r.mark_unreadable(1); // this row never reached the result
         let v: serde_json::Value = serde_json::from_str(&render(&r, Format::Json)).expect("json");
         assert_eq!(v["rows"][0][0], "1", "{v}");
-        assert!(v["rows"][1][0].is_null(), "{v}");
+        assert_eq!(v["rows"][1], serde_json::json!([null, null]), "{v}");
         assert_eq!(v["rows"][2][0], "3", "{v}");
+        assert_eq!(v["unreadable_cells"], serde_json::json!([[1, 0]]));
+        assert_eq!(v["truncated_cells"], serde_json::json!([[2, 0]]));
+        assert_eq!(v["truncated"], false);
         let caveats = v["caveats"].to_string();
         assert!(caveats.contains("1 value of id"), "{caveats}");
         assert!(!r.is_null(1, 0), "an unreadable cell was made SQL NULL");

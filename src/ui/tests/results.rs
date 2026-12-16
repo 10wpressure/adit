@@ -204,7 +204,8 @@ fn one_row(cells: &[&str]) -> App {
 #[test]
 fn a_copied_row_with_a_cut_cell_in_the_middle_says_so() {
     let cut = format!("long{}", crate::db::ELIDED);
-    let a = one_row(&["a", &cut, "z"]);
+    let mut a = one_row(&["a", &cut, "z"]);
+    a.result.truncated_cells.push((0, 1));
     let (text, n) = selected_row(&a).expect("a row");
     assert_eq!(n, 1);
     let said = crate::ui::clip::describe_row(&text, n);
@@ -433,7 +434,7 @@ fn a_failed_query_replaces_the_last_result() {
         "the old rows survived:\n{screen}"
     );
     // y takes the whole message, not whatever the pane had room for
-    assert_eq!(yank_target(&a), Some(("error", why.to_string())));
+    assert_eq!(yank_target(&a), Some(("error", why.to_string(), false)));
 }
 
 /// The error stands in for a result, so the next result replaces it.
@@ -456,7 +457,7 @@ fn the_next_result_clears_a_failure() {
         a.result_error.is_none(),
         "a success still shows the old failure"
     );
-    assert_eq!(yank_target(&a).map(|(w, _)| w), Some("cell"));
+    assert_eq!(yank_target(&a).map(|(w, _, _)| w), Some("cell"));
 }
 
 /// Catalog listings share the formatting, so a failed schema or table

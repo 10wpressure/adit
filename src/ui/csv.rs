@@ -27,7 +27,7 @@
 //! user will read them. Silently handing over a truncated export is the
 //! same lie as a display that truncates without saying so.
 
-use crate::db::{ELIDED, QueryResult};
+use crate::db::QueryResult;
 
 /// The whole result — every row retained and every column, not the window
 /// currently on screen. An export is not a screenshot.
@@ -91,7 +91,7 @@ pub fn caveats(r: &QueryResult) -> Vec<String> {
     if r.cancelled {
         out.push("cancelled — this is a prefix".into());
     }
-    if r.rows.iter().flatten().any(|c| c.ends_with(ELIDED)) {
+    if !r.truncated_cells.is_empty() {
         out.push("some cells were cut by the size cap".into());
     }
     for (col, n) in r.unreadable_columns() {
@@ -148,12 +148,7 @@ mod tests {
                 .iter()
                 .map(|r| r.iter().map(|c| (*c).to_string()).collect())
                 .collect(),
-            truncated: false,
-            cancelled: false,
-            cancel_error: None,
-            nulls: Vec::new(),
-            unreadable: Vec::new(),
-            not_text: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -212,7 +207,10 @@ mod tests {
         cancelled.cancelled = true;
         assert_eq!(caveats(&cancelled).len(), 1);
 
-        let cut = result(&["a"], &[&[&format!("long{ELIDED}")]]);
+        let marker = format!("long{}", crate::db::ELIDED);
+        let mut cut = result(&["a"], &[&[&marker]]);
+        assert_eq!(caveats(&cut), [] as [String; 0]);
+        cut.truncated_cells.push((0, 0));
         assert_eq!(caveats(&cut).len(), 1);
 
         let mut all = cut;

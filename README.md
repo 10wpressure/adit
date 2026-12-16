@@ -279,6 +279,16 @@ carries its own caveats — `truncated`, `cancelled` and a `caveats` array
 that is always present — because an agent handed a capped result silently
 will reason over it confidently.
 
+Every successful JSON result includes `truncated_cells` and
+`unreadable_cells` as arrays of zero-based `[row, column]` pairs. Use the
+positions even when column names repeat. A JSON `null` at a position in
+`unreadable_cells` means decoding failed. Elsewhere it represents SQL
+NULL. Positions in `truncated_cells` contain text cut by a size limit.
+These fields also appear on successful statements in `--batch`.
+Before relying on a result, check that both arrays and `caveats` are empty
+and that `truncated` and `cancelled` are false. The `truncated` flag
+indicates omitted rows.
+
 stdout is data and nothing else. Exit codes are `0` ok, `1` the query
 failed, `2` could not connect or the config would not load, `3` usage —
 so a caller can tell a bad query from a bad tunnel without parsing a

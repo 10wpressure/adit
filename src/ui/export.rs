@@ -1,15 +1,21 @@
 //! Copying results and writing explicit CSV or SQL exports.
 
 use super::{App, clip, csv, whole};
-use crate::db::{ELIDED, QueryResult};
+use crate::db::QueryResult;
 use std::borrow::Cow;
 
 /// What `y` in the results pane copies: the failure when there is one,
 /// in full, since the pane may have wrapped or cut it; otherwise the cell.
-pub(super) fn yank_target(app: &App) -> Option<(&'static str, String)> {
+pub(super) fn yank_target(app: &App) -> Option<(&'static str, String, bool)> {
     match &app.result_error {
-        Some(why) => Some(("error", why.clone())),
-        None => selected_cell(app).map(|c| ("cell", c.to_owned())),
+        Some(why) => Some(("error", why.clone(), false)),
+        None => selected_cell(app).map(|c| {
+            let cut = app
+                .result
+                .truncated_cells
+                .contains(&(app.row, app.col_offset));
+            ("cell", c.to_owned(), cut)
+        }),
     }
 }
 
@@ -27,7 +33,12 @@ pub(super) fn selected_cell(app: &App) -> Option<&str> {
 /// read a pasted one, so it stays one cell rather than becoming two.
 pub(super) fn selected_row(app: &App) -> Option<(String, usize)> {
     let row = app.result.rows.get(app.row)?;
-    let cut = row.iter().filter(|c| c.ends_with(ELIDED)).count();
+    let cut = app
+        .result
+        .truncated_cells
+        .iter()
+        .filter(|&&(row, _)| row == app.row)
+        .count();
     let cells: Vec<Cow<str>> = row.iter().map(|c| tsv_field(c)).collect();
     Some((cells.join("\t"), cut))
 }
@@ -57,9 +68,9 @@ pub(super) fn copy_row(app: &mut App) {
 
 /// Copy, and say what happened either way. A silent copy is indistinguishable
 /// from a failed one.
-pub(super) fn copy_to_clipboard(app: &mut App, what: &str, text: &str) {
+pub(super) fn copy_to_clipboard(app: &mut App, what: &str, text: &str, cut: bool) {
     app.status = match clip::copy(text) {
-        Ok(()) => clip::describe(what, text),
+        Ok(()) => clip::describe(what, text, cut),
         Err(e) => format!("could not copy: {}", whole(&e)),
     };
 }

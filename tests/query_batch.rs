@@ -33,7 +33,7 @@ fn batch_reports_an_error_and_keeps_running_on_the_same_session() -> anyhow::Res
         "CREATE TABLE batch_probe (value text)",
         "INSERT INTO batch_probe VALUES ('é\"value')",
         "SELECT missing FROM batch_probe",
-        "SELECT value, NULL FROM batch_probe",
+        "SELECT value, NULL, zeroblob(32768) FROM batch_probe",
     ];
     let batch = run(&["--batch", "--allow-writes", &statements.join("; ")]);
     let after = run(&["SELECT count(*) FROM sqlite_schema WHERE name = 'batch_probe'"]);
@@ -51,7 +51,16 @@ fn batch_reports_an_error_and_keeps_running_on_the_same_session() -> anyhow::Res
     }
     assert!(entries[3]["error"]["message"].is_string());
     assert!(String::from_utf8_lossy(&batch.stderr).contains("adit: statement 4:"));
-    assert_eq!(entries[4]["rows"], json!([["é\"value", null]]));
+    assert_eq!(entries[4]["rows"][0][0], "é\"value");
+    assert!(entries[4]["rows"][0][1].is_null());
+    assert!(
+        entries[4]["rows"][0][2]
+            .as_str()
+            .is_some_and(|s| s.starts_with("0x"))
+    );
+    assert_eq!(entries[4]["truncated_cells"], json!([[0, 2]]));
+    assert_eq!(entries[4]["unreadable_cells"], json!([]));
+    assert_eq!(entries[4]["truncated"], false);
 
     assert!(after.status.success());
     let after: Value = serde_json::from_slice(&after.stdout)?;

@@ -106,13 +106,14 @@ impl Budget {
     /// Trim the row to the per-cell and per-row caps and take it, or refuse
     /// it because the result is already as large as it may get. A refusal
     /// means the caller should stop and mark the result truncated.
-    pub fn accept(&mut self, row: &mut [String]) -> bool {
+    pub fn accept(&mut self, row: &mut [String], out: &mut QueryResult) -> bool {
         if self.bytes >= TOTAL_BYTES_CAP {
             return false;
         }
         let mut row_bytes = 0usize;
-        for cell in row.iter_mut() {
-            if cell.len() > CELL_CAP {
+        for (col, cell) in row.iter_mut().enumerate() {
+            let cell_cut = cell.len() > CELL_CAP;
+            if cell_cut {
                 // on a char boundary, or the String is invalid
                 let mut end = CELL_CAP;
                 while end > 0 && !cell.is_char_boundary(end) {
@@ -121,9 +122,13 @@ impl Budget {
                 cell.truncate(end);
                 cell.push_str(ELIDED);
             }
-            if row_bytes + cell.len() > ROW_BYTES_CAP {
+            let row_cut = row_bytes + cell.len() > ROW_BYTES_CAP;
+            if row_cut {
                 cell.clear();
                 cell.push_str(ELIDED);
+            }
+            if cell_cut || row_cut {
+                out.truncated_cells.push((out.rows.len(), col));
             }
             row_bytes += cell.len();
         }
@@ -214,7 +219,7 @@ where
                 })
             })
             .collect();
-        if !budget.accept(&mut cells) {
+        if !budget.accept(&mut cells, &mut out) {
             out.truncated = true;
             return Ok(Taken {
                 out,
@@ -265,6 +270,7 @@ pub fn hex_capped(b: &[u8], limit: usize) -> String {
 /// A binary value as a cell: `0x` and uppercase hex, capped at what a
 /// cell can hold.
 pub(crate) fn hex(b: &[u8]) -> String {
+    // The mark takes a capped value over CELL_CAP, so Budget records the cut.
     hex_capped(b, (CELL_CAP - 2) / 2)
 }
 
@@ -304,6 +310,8 @@ pub struct QueryResult {
     pub rows: Vec<Vec<String>>,
     /// true when the row cap stopped us short of the full result
     pub truncated: bool,
+    /// Zero-based (row, column) pairs of retained cells cut by a size limit.
+    pub truncated_cells: Vec<(usize, usize)>,
     /// true when the caller cancelled mid-stream
     pub cancelled: bool,
     /// why a cancel could not be confirmed, when it could not. The statement
@@ -1735,9 +1743,11 @@ mod budget_tests {
     #[test]
     fn an_ordinary_row_passes_through_unchanged() {
         let mut b = Budget::default();
+        let mut out = QueryResult::default();
         let mut r = row(&["1", "alpha", "NULL"]);
-        assert!(b.accept(&mut r));
+        assert!(b.accept(&mut r, &mut out));
         assert_eq!(r, ["1", "alpha", "NULL"]);
+        assert_eq!(out.truncated_cells, [] as [(usize, usize); 0]);
     }
 
     /// `torture` carries a five-thousand-character cell; a wide table of
@@ -1745,21 +1755,32 @@ mod budget_tests {
     #[test]
     fn an_oversized_cell_is_cut_and_says_so() {
         let mut b = Budget::default();
-        let mut r = row(&["x".repeat(CELL_CAP * 2).as_str()]);
-        assert!(b.accept(&mut r));
-        assert!(r[0].len() <= CELL_CAP + ELIDED.len());
-        assert!(r[0].ends_with(ELIDED), "the cut is invisible");
+        let mut out = QueryResult::default();
+        out.push_row(row(&["1"]), Vec::new());
+        let mut r = vec![
+            "x".repeat(CELL_CAP),
+            "x".repeat(CELL_CAP + 1),
+            hex(&vec![0xab; (CELL_CAP - 2) / 2 + 1]),
+            format!("literal{ELIDED}"),
+        ];
+        assert!(b.accept(&mut r, &mut out));
+        assert_eq!(out.truncated_cells, [(1, 1), (1, 2)]);
+        assert_eq!(r[0].len(), CELL_CAP);
+        assert!(r[1].ends_with(ELIDED), "the cut is invisible");
+        assert_eq!(r[2].len(), CELL_CAP + ELIDED.len());
+        assert_eq!(r[3], format!("literal{ELIDED}"));
     }
 
     /// Cutting mid-codepoint would panic or produce mojibake.
     #[test]
     fn a_cut_lands_on_a_character_boundary() {
         let mut b = Budget::default();
+        let mut out = QueryResult::default();
         // one byte short of the cap, so the cut falls inside the next 3-byte char
         let mut s = "a".repeat(CELL_CAP - 1);
         s.push_str(&"日".repeat(10));
         let mut r = row(&[s.as_str()]);
-        assert!(b.accept(&mut r));
+        assert!(b.accept(&mut r, &mut out));
         assert!(r[0].ends_with(ELIDED));
         // the String is still valid utf8 by construction; assert the prefix survived
         assert!(r[0].starts_with("aaa"));
@@ -1768,11 +1789,12 @@ mod budget_tests {
     #[test]
     fn a_result_stops_growing_at_the_total_cap() {
         let mut b = Budget::default();
+        let mut out = QueryResult::default();
         let big = "y".repeat(CELL_CAP);
         let mut taken = 0;
         for _ in 0..10_000 {
             let mut r = row(&[big.as_str()]);
-            if !b.accept(&mut r) {
+            if !b.accept(&mut r, &mut out) {
                 break;
             }
             taken += 1;
@@ -1787,9 +1809,12 @@ mod budget_tests {
     #[test]
     fn a_single_enormous_row_is_bounded_too() {
         let mut b = Budget::default();
+        let mut out = QueryResult::default();
         let cell = "z".repeat(CELL_CAP);
         let mut r: Vec<String> = (0..200).map(|_| cell.clone()).collect();
-        assert!(b.accept(&mut r));
+        assert!(b.accept(&mut r, &mut out));
+        assert_eq!(out.truncated_cells.len(), 200 - ROW_BYTES_CAP / CELL_CAP);
+        assert_eq!(out.truncated_cells[0], (0, ROW_BYTES_CAP / CELL_CAP));
         let total: usize = r.iter().map(String::len).sum();
         assert!(
             total <= ROW_BYTES_CAP + 200 * ELIDED.len(),

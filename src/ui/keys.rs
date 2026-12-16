@@ -335,7 +335,7 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
             // y and Y where vim puts them; the editor keeps its own, since
             // edtui owns yank in that pane
             KeyCode::Char('y') => match yank_target(app) {
-                Some((what, text)) => copy_to_clipboard(app, what, &text),
+                Some((what, text, cut)) => copy_to_clipboard(app, what, &text, cut),
                 None => app.status = "no cell selected".into(),
             },
             KeyCode::Char('Y') => copy_row(app),
@@ -493,7 +493,7 @@ fn run_leader(
         Cmd::NextPane => app.focus = next_focus(app.focus),
         Cmd::CopyMessage => {
             let status = app.status.clone();
-            copy_to_clipboard(app, "message", &status);
+            copy_to_clipboard(app, "message", &status, false);
         }
         Cmd::HistoryBack => step_history(app, true),
         Cmd::HistoryForward => step_history(app, false),
@@ -720,7 +720,7 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
         // bug report needs whole
         KeyCode::Char('y') if failed_here(app).is_some() => {
             if let Some(why) = failed_here(app) {
-                copy_to_clipboard(app, "error", &why);
+                copy_to_clipboard(app, "error", &why, false);
             }
         }
         KeyCode::Char('y') => {
@@ -740,7 +740,7 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
                 }
             });
             match name {
-                Some(n) => copy_to_clipboard(app, "name", &n),
+                Some(n) => copy_to_clipboard(app, "name", &n, false),
                 None => app.status = "nothing selected".into(),
             }
         }

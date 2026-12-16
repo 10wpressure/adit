@@ -83,6 +83,7 @@ pub async fn query_check() -> Result<()> {
     report("empty", empty().await, &mut failures);
     report("CH format", clickhouse_output_format().await, &mut failures);
     report("null", nulls().await, &mut failures);
+    report("cell loss", incomplete_cells().await, &mut failures);
     report("-g", scope().await, &mut failures);
     report("group", read_only_group().await, &mut failures);
     report("types", super::types::types().await, &mut failures);
@@ -514,6 +515,58 @@ async fn second_database() -> Result<()> {
         );
     }
     Ok(())
+}
+
+async fn incomplete_cells() -> Result<String> {
+    let cap = adit::db::CELL_CAP;
+    let marker = adit::db::ELIDED;
+    for e in ENGINES {
+        let sql = format!(
+            "SELECT repeat('x', {cap}) AS exact_size, repeat('x', {}) AS oversized, \
+             'literal{marker}' AS marker",
+            cap + 1
+        );
+        let out = query::execute(dev_config(), args(e.profile, &sql, false)).await;
+        ensure!(out.code == query::OK, "{}: {:?}", e.profile, out.notes);
+        let data: serde_json::Value = serde_json::from_str(&out.data)?;
+        ensure!(
+            data["truncated"] == false
+                && data["truncated_cells"] == serde_json::json!([[0, 1]])
+                && data["unreadable_cells"] == serde_json::json!([])
+                && data["rows"][0][0].as_str().is_some_and(|s| s.len() == cap)
+                && data["rows"][0][1]
+                    .as_str()
+                    .is_some_and(|s| s.ends_with(marker))
+                && data["rows"][0][2] == format!("literal{marker}"),
+            "{}: wrong cell metadata or changed control values",
+            e.profile
+        );
+    }
+
+    let out = query::execute(
+        dev_config(),
+        Args {
+            batch: true,
+            ..args(
+                "pg-dev",
+                "SELECT NULL::tsvector AS v, to_tsvector('simple', 'alpha') AS v; SELECT 42",
+                false,
+            )
+        },
+    )
+    .await;
+    ensure!(out.code == query::OK, "{:?}", out.notes);
+    let data: serde_json::Value = serde_json::from_str(&out.data)?;
+    let entries = &data["statements"];
+    ensure!(
+        entries[0]["rows"] == serde_json::json!([[null, null]])
+            && entries[0]["columns"][0]["name"] == "v"
+            && entries[0]["columns"][1]["name"] == "v"
+            && entries[0]["unreadable_cells"] == serde_json::json!([[0, 1]])
+            && entries[1]["unreadable_cells"] == serde_json::json!([]),
+        "{data}"
+    );
+    Ok("cell limits on all three servers and unreadable cells beside SQL NULL in a batch".into())
 }
 
 async fn clickhouse_output_format() -> Result<String> {

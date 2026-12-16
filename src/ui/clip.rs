@@ -29,8 +29,7 @@ pub fn copy(text: &str) -> Result<()> {
 /// What to say afterwards. The byte count is there because a cell can have
 /// been cut by the retention budget, and a copy that silently hands over a
 /// prefix is the same lie as a display that does.
-pub fn describe(what: &str, text: &str) -> String {
-    let truncated = text.ends_with(crate::db::ELIDED);
+pub fn describe(what: &str, text: &str, truncated: bool) -> String {
     format!(
         "copied {what} · {} bytes{}",
         text.len(),
@@ -59,7 +58,7 @@ mod tests {
 
     #[test]
     fn a_copy_reports_its_size() {
-        assert_eq!(describe("cell", "abc"), "copied cell · 3 bytes");
+        assert_eq!(describe("cell", "abc", false), "copied cell · 3 bytes");
     }
 
     /// The budget cuts long cells. Handing over the prefix without saying so
@@ -67,6 +66,7 @@ mod tests {
     #[test]
     fn a_cut_value_says_it_is_incomplete() {
         let cut = format!("{}{}", "x".repeat(10), crate::db::ELIDED);
-        assert!(describe("cell", &cut).contains("not the whole value"));
+        assert!(describe("cell", &cut, true).contains("not the whole value"));
+        assert!(!describe("cell", &cut, false).contains("not the whole value"));
     }
 }

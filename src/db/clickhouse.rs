@@ -278,7 +278,7 @@ impl ClickHouseDb {
                         let vals: Vec<serde_json::Value> =
                             serde_json::from_str(line).context("parsing result row")?;
                         let mut cells: Vec<String> = vals.iter().map(render_cell).collect();
-                        if !budget.accept(&mut cells) {
+                        if !budget.accept(&mut cells, &mut out) {
                             out.truncated = true;
                             break;
                         }
