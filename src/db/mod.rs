@@ -717,7 +717,9 @@ impl SessionState {
             (db, _) => db.query_cancellable(sql, id, cancel, deadline).await,
         };
         let uncertain = match &r {
-            Err(e) if !error::server_answered(e) => Some(ServerError::from_error(e).message),
+            Err(e) if !error::server_answered(e) && !e.is::<clickhouse::UnsupportedFormat>() => {
+                Some(ServerError::from_error(e).message)
+            }
             Ok(r) if r.cancelled || r.cancel_error.is_some() => {
                 Some("the statement was cancelled".into())
             }

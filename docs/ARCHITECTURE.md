@@ -61,10 +61,11 @@ Complex types report faithfully: `Map(String, UInt8)`, `Tuple(UInt8, String)`,
 Late errors surface as stream errors and are distinguishable from clean
 completion.
 
-**Unresolved: explicit FORMAT in editor text.** A user writing
-`SELECT 1 FORMAT JSON` overrides our format and the output no longer matches
-the parser. Needs a policy — detect and reject, or strip and warn. Do not
-append blindly.
+**Explicit output FORMAT.** Adit asks ClickHouse's `formatQuery` to parse
+statements containing the word `FORMAT`. It checks the output clause in
+the formatted SQL before sending the original statement. Only
+`JSONCompactEachRowWithNamesAndTypes` is compatible with the result parser.
+A rejected statement was never sent, so a batch can continue.
 
 Rejected: `klickhouse` (dynamic values, but 274k downloads against 13.7M and a
 second protocol implementation to trust) and hand-rolled HTTP (no advantage

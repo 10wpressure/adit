@@ -81,6 +81,7 @@ pub async fn query_check() -> Result<()> {
     report("foreign keys", foreign_keys(MY_URL).await, &mut failures);
     report("index parts", index_parts().await, &mut failures);
     report("empty", empty().await, &mut failures);
+    report("CH format", clickhouse_output_format().await, &mut failures);
     report("null", nulls().await, &mut failures);
     report("-g", scope().await, &mut failures);
     report("group", read_only_group().await, &mut failures);
@@ -513,6 +514,52 @@ async fn second_database() -> Result<()> {
         );
     }
     Ok(())
+}
+
+async fn clickhouse_output_format() -> Result<String> {
+    let run = |sql, batch| {
+        query::execute(
+            dev_config(),
+            Args {
+                batch,
+                ..args("ch-dev", sql, false)
+            },
+        )
+    };
+    let incompatible = "SELECT 'alpha' AS v FORMAT JSONCompactEachRow";
+    for sql in [
+        incompatible,
+        "SELECT 1 FORMAT Null",
+        "SELECT 1 foRMAt /* comment */ \"CSV\" SETTINGS max_threads=1",
+    ] {
+        let out = run(sql, false).await;
+        ensure!(out.code == query::QUERY_FAILED, "{sql}: {}", out.data);
+        let result: serde_json::Value = serde_json::from_str(&out.data)?;
+        ensure!(
+            result["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("incompatible with Adit")),
+            "{sql}: {result}"
+        );
+    }
+
+    let sql = format!(
+        "{incompatible}; \
+         SELECT 'FORMAT CSV' AS format /* FORMAT JSON */; \
+         SELECT 'alpha' AS v WHERE 0 FORMAT JSONCompactEachRowWithNamesAndTypes"
+    );
+    let out = run(&sql, true).await;
+    ensure!(out.code == query::QUERY_FAILED, "{}", out.data);
+    let result: serde_json::Value = serde_json::from_str(&out.data)?;
+    let entries = &result["statements"];
+    ensure!(result["failed"] == 1, "{result}");
+    ensure!(
+        entries[1]["rows"] == serde_json::json!([["FORMAT CSV"]])
+            && entries[2]["row_count"] == 0
+            && entries[2]["columns"] == serde_json::json!([{"name": "v", "type": "String"}]),
+        "{result}"
+    );
+    Ok("rejects incompatible output formats and keeps valid results in the batch".into())
 }
 
 async fn query_database() -> Result<String> {

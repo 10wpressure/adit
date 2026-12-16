@@ -246,6 +246,10 @@ in a batch. It takes positive whole seconds and defaults to 30. A custom
 deadline also sets the server limit on PostgreSQL, MySQL, MariaDB and
 ClickHouse. MySQL's server limit applies to read-only SELECT statements.
 
+ClickHouse queries use `JSONCompactEachRowWithNamesAndTypes` for results.
+Omit the SQL output `FORMAT` clause or specify that format. Use Adit's
+`-f json` or `-f csv` to choose the CLI output.
+
 One statement, no terminal. JSON by default, because the caller is most
 likely a program; `-f csv` for a spreadsheet. **Read-only unless
 `--allow-writes`**, whatever the profile says — and read-only here is not

@@ -13,6 +13,50 @@ pub struct ClickHouseDb {
     access: Access,
 }
 
+const RESULT_FORMAT: &str = "JSONCompactEachRowWithNamesAndTypes";
+
+#[derive(Debug)]
+pub(super) struct UnsupportedFormat(String);
+
+impl std::fmt::Display for UnsupportedFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ClickHouse output FORMAT {} is incompatible with Adit. Remove the FORMAT clause or use {RESULT_FORMAT}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedFormat {}
+
+async fn check_output_format(client: &Client, sql: &str) -> Result<()> {
+    if !sql
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| word.eq_ignore_ascii_case("FORMAT"))
+    {
+        return Ok(());
+    }
+    let formatted = client
+        .query("SELECT formatQuery(?)")
+        .bind(sql)
+        .fetch_all::<String>()
+        .await
+        .context("checking the ClickHouse output format")?;
+    let [formatted] = formatted.as_slice() else {
+        bail!("ClickHouse formatQuery returned an unexpected result");
+    };
+    // shortcut: relies on formatQuery's layout, check response headers when the driver exposes them.
+    if let Some(format) = formatted
+        .lines()
+        .filter_map(|line| line.strip_prefix("FORMAT "))
+        .find(|format| !format.trim_matches('`').eq_ignore_ascii_case(RESULT_FORMAT))
+    {
+        return Err(UnsupportedFormat(format.to_owned()).into());
+    }
+    Ok(())
+}
+
 /// Longer than `QUERY_TIMEOUT` so the client normally kills first; this only
 /// matters when nothing client-side is left running, such as after a crash.
 const MAX_EXECUTION_TIME: &str = "60";
@@ -142,6 +186,27 @@ impl ClickHouseDb {
         result
     }
 
+    async fn submit(
+        &self,
+        sql: &str,
+        query_id: &str,
+        server_timeout: Option<Duration>,
+    ) -> Result<clickhouse::query::BytesCursor> {
+        let mut client = self.client.clone();
+        if !query_id.is_empty() {
+            client = client.with_setting("query_id", query_id);
+        }
+        if let Some(server_timeout) = server_timeout {
+            client =
+                client.with_setting("max_execution_time", server_timeout.as_secs().to_string());
+        }
+        check_output_format(&client, sql).await?;
+        client
+            .query(&Self::escape(sql))
+            .fetch_bytes(RESULT_FORMAT)
+            .context("submitting query")
+    }
+
     async fn run(
         &self,
         sql: &str,
@@ -149,16 +214,15 @@ impl ClickHouseDb {
         cancel: &CancellationToken,
         server_timeout: Option<Duration>,
     ) -> Result<QueryResult> {
-        let mut q = self.client.query(&Self::escape(sql));
-        if !query_id.is_empty() {
-            q = q.with_setting("query_id", query_id);
-        }
-        if let Some(server_timeout) = server_timeout {
-            q = q.with_setting("max_execution_time", server_timeout.as_secs().to_string());
-        }
-        let mut cursor = q
-            .fetch_bytes("JSONCompactEachRowWithNamesAndTypes")
-            .context("submitting query")?;
+        let mut cursor = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(QueryResult {
+                cancelled: true,
+                cancel_error: self.confirm_kill(query_id).await,
+                ..Default::default()
+            }),
+            r = self.submit(sql, query_id, server_timeout) => r?,
+        };
 
         let mut out = QueryResult::default();
         let mut budget = super::Budget::default();
