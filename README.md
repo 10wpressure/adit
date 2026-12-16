@@ -639,8 +639,8 @@ For a verified update from this checkout, install in the foreground and
 compare the installed executable with the build:
 
 ```sh
-cargo install --path . --locked --force --bin adit --target-dir target
-cmp target/release/adit "$(mise which adit)"
+cargo install --path . --locked --force --bin adit --target-dir target &&
+  cmp target/release/adit "$(mise which adit)"
 ```
 
 `mise run check` and the pre-commit hook run the same fast gates. The tests
