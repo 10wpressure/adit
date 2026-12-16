@@ -18,7 +18,7 @@
 //! "schema" is what the other engines call a database.
 
 use super::access::Access;
-use super::{QueryResult, ROW_CAP, Relation, SHUTDOWN_GRACE};
+use super::{QueryResult, Relation, SHUTDOWN_GRACE};
 use anyhow::{Context, Result};
 use sqlx::{
     AssertSqlSafe, Executor, Row, SqlSafeStr, Sqlite, SqliteConnection, Statement,
@@ -241,7 +241,7 @@ impl SqliteDb {
             .collect())
     }
 
-    pub async fn tables(&self, database: &str) -> Result<Vec<Relation>> {
+    pub async fn tables(&self, database: &str) -> Result<(Vec<Relation>, bool)> {
         let sql = format!(
             "SELECT name, type FROM {}.sqlite_master \
              WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
@@ -259,8 +259,8 @@ impl SqliteDb {
         let mut out = Vec::new();
         let mut truncated = false;
         for db in self.databases().await? {
-            let tables = self.tables(&db).await?;
-            truncated |= tables.len() >= ROW_CAP;
+            let (tables, cut) = self.tables(&db).await?;
+            truncated |= cut;
             out.extend(tables.into_iter().map(|t| (db.clone(), t)));
         }
         Ok((out, truncated))
@@ -461,6 +461,7 @@ fn cell(row: &SqliteRow, i: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::ROW_CAP;
     use sqlx::Connection;
 
     #[tokio::test]

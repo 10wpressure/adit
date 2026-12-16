@@ -388,7 +388,7 @@ impl ClickHouseDb {
         self.query(&sql).await
     }
 
-    pub async fn tables(&self, database: &str) -> Result<Vec<Relation>> {
+    pub async fn tables(&self, database: &str) -> Result<(Vec<Relation>, bool)> {
         let sql = format!(
             "SELECT name, {KIND} FROM system.tables \
              WHERE database = '{}' AND {NOT_INNER} ORDER BY name",

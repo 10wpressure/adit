@@ -249,18 +249,20 @@ async fn tables(db: &Arc<Db>, args: &Args) -> Outcome {
     }
     let listed: anyhow::Result<Listing> = match (&args.schema, &args.database) {
         // one level, the way the tree lists it
-        (Some(schema), _) => db.tables(schema).await.map(|rs| {
+        (Some(schema), _) => db.tables_with_truncation(schema).await.map(|(rows, cut)| {
             (
-                rs.into_iter()
+                rows.into_iter()
                     .map(|r| (database_of(db, args), schema.clone(), r))
                     .collect(),
-                false,
+                cut,
             )
         }),
-        (None, Some(d)) if !has_schemas => db.tables(d).await.map(|rs| {
+        (None, Some(d)) if !has_schemas => db.tables_with_truncation(d).await.map(|(rows, cut)| {
             (
-                rs.into_iter().map(|r| (d.clone(), d.clone(), r)).collect(),
-                false,
+                rows.into_iter()
+                    .map(|r| (d.clone(), d.clone(), r))
+                    .collect(),
+                cut,
             )
         }),
         // everything this connection can see, the way the picker lists it
@@ -300,10 +302,7 @@ async fn tables(db: &Arc<Db>, args: &Args) -> Outcome {
     ];
     let mut notes = Vec::new();
     if truncated {
-        notes.push(
-            "the list hit the row cap and is incomplete; narrow it with --database or --schema"
-                .into(),
-        );
+        notes.push("the table list reached a size limit and is incomplete".into());
     }
     Outcome {
         failure: None,
@@ -734,6 +733,58 @@ mod tests {
             },
         );
         (cfg, dir)
+    }
+
+    #[tokio::test]
+    async fn sqlite_catalog_marks_only_lists_with_omitted_rows() -> anyhow::Result<()> {
+        use adit::db::ROW_CAP;
+        use sqlx::sqlite::SqliteConnectOptions;
+        use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
+        use std::fmt::Write;
+
+        let (cfg, dir) = lite("cap").await;
+        let mut conn = SqliteConnectOptions::new()
+            .filename(dir.join("l.db"))
+            .connect()
+            .await?;
+        let checked = async {
+            let mut ddl = String::from("BEGIN;\n");
+            for i in 1..ROW_CAP {
+                writeln!(&mut ddl, "CREATE VIEW v_{i} AS SELECT 1;")?;
+            }
+            ddl.push_str("COMMIT;");
+            sqlx::raw_sql(AssertSqlSafe(ddl)).execute(&mut conn).await?;
+
+            for cut in [false, true] {
+                if cut {
+                    sqlx::raw_sql("CREATE VIEW z_extra AS SELECT 1")
+                        .execute(&mut conn)
+                        .await?;
+                }
+                for database in [None, Some("main".into())] {
+                    let mut args = run_args(&["tables", "-p", "lite"]);
+                    args.database = database;
+                    let json = execute(cfg.clone(), args.clone()).await;
+                    args.format = Format::Csv;
+                    let csv = execute(cfg.clone(), args).await;
+                    let data: Value = serde_json::from_str(&json.data)?;
+                    assert_eq!((json.code, csv.code), (OK, OK));
+                    assert_eq!(data["tables"].as_array().map(Vec::len), Some(ROW_CAP));
+                    assert_eq!(data["truncated"], cut);
+                    assert_eq!(csv.data.lines().count(), ROW_CAP + 1);
+                    assert_eq!(csv.notes, json.notes);
+                    assert_eq!(
+                        csv.notes.iter().any(|note| note.contains("incomplete")),
+                        cut
+                    );
+                }
+            }
+            anyhow::Ok(())
+        }
+        .await;
+        conn.close().await?;
+        std::fs::remove_dir_all(dir)?;
+        checked
     }
 
     /// The catalog commands write the error object too: `describe` of a

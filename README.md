@@ -393,6 +393,11 @@ always read-only — except that `tables` and `describe` need `-p` and do
 not fall back to `default_profile`. `describe -f csv` has room for the
 columns only; the indexes are in `-f json`.
 
+When a size limit leaves out tables, `tables` sets `truncated: true`
+in JSON and warns on stderr for both JSON and CSV. This also applies
+when filtering by database or schema. A complete list can contain
+exactly 10,000 objects.
+
 On MySQL and MariaDB, `describe --foreign-keys` returns the outgoing
 foreign keys visible to the profile in a JSON `foreign_keys` array.
 Each key includes its name, source and referenced tables, and column

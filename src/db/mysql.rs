@@ -426,7 +426,7 @@ impl MySqlDb {
             .await
     }
 
-    pub async fn tables(&self, database: &str) -> Result<Vec<Relation>> {
+    pub async fn tables(&self, database: &str) -> Result<(Vec<Relation>, bool)> {
         let sql = format!(
             "SELECT table_name, {KIND} FROM information_schema.tables \
              WHERE table_schema = '{}' ORDER BY table_name",

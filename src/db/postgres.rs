@@ -382,7 +382,7 @@ impl PgDb {
     /// so a table partitioned by month buried the schema in
     /// `events_2026_01`… rows. Partitions are left out here and counted on
     /// their parent instead.
-    pub async fn tables(&self, schema: &str) -> Result<Vec<Relation>> {
+    pub async fn tables(&self, schema: &str) -> Result<(Vec<Relation>, bool)> {
         let sql = format!(
             "SELECT {RELATION} {FROM_RELATIONS} AND n.nspname = '{}' ORDER BY c.relname",
             schema.replace('\'', "''")

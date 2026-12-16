@@ -532,11 +532,13 @@ impl From<&str> for Relation {
 }
 
 /// Rows of `(name, kind[, parts[, readable]])` from a listing query.
-pub(crate) fn relations(r: QueryResult) -> Vec<Relation> {
-    r.rows
+pub(crate) fn relations(r: QueryResult) -> (Vec<Relation>, bool) {
+    let rows = r
+        .rows
         .into_iter()
         .filter_map(|row| relation(&row))
-        .collect()
+        .collect();
+    (rows, r.truncated)
 }
 
 fn relation(cells: &[String]) -> Option<Relation> {
@@ -1240,6 +1242,12 @@ impl Db {
     }
 
     pub async fn tables(&self, database: &str) -> Result<Vec<Relation>> {
+        self.tables_with_truncation(database)
+            .await
+            .map(|(rows, _)| rows)
+    }
+
+    pub async fn tables_with_truncation(&self, database: &str) -> Result<(Vec<Relation>, bool)> {
         match self {
             Db::ClickHouse(c) => c.tables(database).await,
             Db::Postgres(p) => p.tables(database).await,
@@ -1509,7 +1517,7 @@ mod tests {
 
     #[test]
     fn every_engine_spelling_becomes_a_kind() {
-        let got = relations(rows(&[
+        let (got, truncated) = relations(rows(&[
             &["orders", "table", "0"],
             &["recent", "view"],
             &["counts", "mview"],
@@ -1518,6 +1526,7 @@ mod tests {
             &["odd", "something new"],
             &["short"],
         ]));
+        assert!(!truncated);
         let kinds: Vec<(&str, Kind)> = got.iter().map(|r| (r.name.as_str(), r.kind)).collect();
         assert_eq!(
             kinds,
@@ -1538,7 +1547,7 @@ mod tests {
     /// errs towards offering, and engines that cannot say send nothing.
     #[test]
     fn a_privilege_is_closed_only_when_the_server_says_false() {
-        let got = relations(rows(&[
+        let (got, _) = relations(rows(&[
             &["mine", "table", "0", "true"],
             &["theirs", "table", "0", "false"],
             &["unknown", "view"],

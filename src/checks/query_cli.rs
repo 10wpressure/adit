@@ -79,6 +79,7 @@ pub async fn query_check() -> Result<()> {
     report("bodies", bodies().await, &mut failures);
     report("catalog", catalog().await, &mut failures);
     report("catalog db", catalog_database().await, &mut failures);
+    report("catalog cap", catalog_cap().await, &mut failures);
     report("foreign keys", foreign_keys(MY_URL).await, &mut failures);
     report("index parts", index_parts().await, &mut failures);
     report("empty", empty().await, &mut failures);
@@ -1348,6 +1349,68 @@ async fn catalog_database() -> Result<String> {
         "explicit target opened directly on all three servers with one credential resolution"
             .into(),
     )
+}
+
+async fn catalog_cap() -> Result<String> {
+    use crate::catalog_cli::{Args as CArgs, Command, execute};
+    use adit::db::{Access, Creds, Db, ROW_CAP};
+    let admin = Db::postgres(PG_URL, super::dev_creds(), Access::ReadWrite).await?;
+    let database = format!("adit_catalog_cap_{}", std::process::id());
+    admin.query(&format!("CREATE DATABASE {database}")).await?;
+    let checked = async {
+        let creds = Creds {
+            database: &database,
+            ..super::dev_creds()
+        };
+        let db = Db::postgres(PG_URL, creds, Access::ReadWrite).await?;
+        // Bound the number of locks held by any one fixture transaction.
+        for start in (1..=ROW_CAP).step_by(1_000) {
+            let end = (start + 999).min(ROW_CAP);
+            db.query(&format!(
+                "DO $$ BEGIN FOR i IN {start}..{end} LOOP \
+                 EXECUTE format('CREATE VIEW public.%I AS SELECT 1', 'v_' || i); \
+                 END LOOP; END $$"
+            ))
+            .await?;
+        }
+        for cut in [false, true] {
+            if cut {
+                db.query("CREATE VIEW public.z_extra AS SELECT 1").await?;
+            }
+            let out = execute(
+                dev_config(),
+                CArgs {
+                    command: Command::Tables,
+                    profile: Some("pg-dev".into()),
+                    groups: Vec::new(),
+                    database: Some(database.clone()),
+                    schema: Some("public".into()),
+                    format: Format::Json,
+                },
+            )
+            .await;
+            ensure!(out.code == query::OK, "{:?}", out.notes);
+            let data: serde_json::Value = serde_json::from_str(&out.data)?;
+            ensure!(
+                data["tables"].as_array().map(Vec::len) == Some(ROW_CAP)
+                    && data["truncated"] == cut
+                    && out.notes.iter().any(|note| note.contains("incomplete")) == cut,
+                "PostgreSQL schema expected truncated={cut}, got {} and {:?}",
+                data["truncated"],
+                out.notes
+            );
+        }
+        db.close().await;
+        anyhow::Ok(())
+    }
+    .await;
+    let cleanup = admin
+        .query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+        .await;
+    admin.close().await;
+    checked?;
+    cleanup?;
+    Ok("PostgreSQL schema lists exactly the cap and flags one more".into())
 }
 
 async fn foreign_keys(url: &str) -> Result<String> {
