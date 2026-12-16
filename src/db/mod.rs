@@ -566,7 +566,7 @@ pub(crate) fn render_cell(v: &serde_json::Value) -> String {
     }
 }
 
-/// Statements on one connection, in order; see `Db::session`.
+/// Statements in order, sharing a connection where supported. See `Db::session`.
 pub struct Session<'a> {
     db: &'a Db,
     state: SessionState,
@@ -624,11 +624,6 @@ impl Session<'_> {
         id: &str,
         cancel: &CancellationToken,
     ) -> Result<QueryResult> {
-        if let Db::ClickHouse(db) = self.db {
-            return db
-                .query_with_statement_timeout(sql, id, cancel, self.deadline)
-                .await;
-        }
         self.state
             .query(self.db, sql, id, cancel, self.deadline)
             .await
@@ -643,8 +638,7 @@ impl Session<'_> {
     /// [`NotRun`]. Running them on a fresh connection instead would put
     /// the second half of a transaction outside it.
     pub async fn query(&mut self, sql: &str) -> Result<QueryResult> {
-        self.state
-            .query(self.db, sql, "", &CancellationToken::new(), self.deadline)
+        self.query_cancellable(sql, &new_query_id(), &CancellationToken::new())
             .await
     }
 }
@@ -690,6 +684,10 @@ impl SessionState {
             });
         }
         let r = match (db, &mut self.pinned) {
+            (Db::ClickHouse(ch), Pinned::Nothing) => {
+                ch.query_with_statement_timeout(sql, id, cancel, deadline)
+                    .await
+            }
             (Db::Postgres(p), Pinned::Postgres(c, pid)) if !p.access().is_read_only() => {
                 p.run(c, sql, id, cancel, deadline, Some(*pid)).await
             }
@@ -725,13 +723,15 @@ impl SessionState {
             }
             _ => None,
         };
-        if let Some(why) = uncertain
-            && !matches!(self.pinned, Pinned::Nothing)
-        {
-            self.lost = Some(format!(
-                "the SQL session was lost ({why}); its connection was closed and uncommitted \
-                 work cannot be continued. Start a new session to continue"
-            ));
+        if let Some(why) = uncertain {
+            self.lost = Some(if matches!(db, Db::ClickHouse(_)) {
+                format!("the previous ClickHouse request has an unknown outcome ({why})")
+            } else {
+                format!(
+                    "the SQL session was lost ({why}); its connection was closed and uncommitted \
+                     work cannot be continued. Start a new session to continue"
+                )
+            });
             self.close();
         }
         r

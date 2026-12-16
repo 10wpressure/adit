@@ -70,10 +70,12 @@ Read-only unless --allow-writes is given, whatever the profile says.
 or ClickHouse server for this invocation, including --batch.
 --timeout SECONDS sets the deadline per statement, including in --batch.
 The default is 30 seconds. Supply a whole number from 1 to 2147483.
---batch runs several statements (from --file, usually) on one connection,
-resolving the password once: JSON only, one entry per statement, and a
-failure does not stop the rest. A transaction in it holds. Without it,
-more than one is refused.
+--batch runs several statements in order, resolving the password once.
+It produces one JSON entry per statement. SQL errors allow the next
+statement to run. A client timeout or lost connection skips the rest.
+PostgreSQL, MySQL/MariaDB and SQLite share one connection for explicit
+writable transactions. ClickHouse sends separate HTTP requests without
+a shared transaction. Without --batch, only one statement is allowed.
 
 Exit codes: 0 ok · 1 the query failed · 2 could not connect, or the config
 would not load · 3 usage · 128 + the signal when interrupted (130 for ^C)
@@ -82,8 +84,7 @@ A failure prints its code and message on stderr, and with -f json also
 {\"error\": {\"code\", \"message\", \"detail\", \"hint\"}} on stdout: the
 server's SQLSTATE or number, or one of adit's own — adit:usage (exit 3),
 adit:config (exit 2), adit:not-found (exit 1, describe of a missing table),
-adit:not-run (exit 1, a --batch statement after one that timed out or lost
-its connection, which was then closed),
+adit:not-run (exit 1, a batch statement skipped after an uncertain outcome),
 adit:gpg-blocked (exit 2: GPG could not reach ~/.gnupg or its agent, as in
 a sandbox; the key is fine, rerun outside it). Only a command line adit
 cannot parse is stderr alone: until it is read there is no -f to honour.";
@@ -109,7 +110,7 @@ pub struct Args {
     /// agent this is the whole boundary in one flag — run against dev, it
     /// cannot reach prod however its `-p` is spelled.
     pub groups: Vec<String>,
-    /// `--batch`: several statements, one secret, one connection, one
+    /// `--batch`: several statements, one secret, one
     /// JSON entry each. Explicit, because it changes the output's shape.
     pub batch: bool,
 }
@@ -289,9 +290,7 @@ pub fn result_json(r: &QueryResult) -> serde_json::Value {
     })
 }
 
-/// Every statement in turn on the one connection: each gets its own entry,
-/// and a failure is an entry, not the end — correcting a statement is the
-/// normal case, and the ones after it may not depend on it.
+/// Keep an entry for every statement, including those the session skipped.
 async fn run_batch(
     db: &Db,
     statements: &[String],
@@ -300,7 +299,6 @@ async fn run_batch(
     stdout: &mut impl Write,
     note: &mut impl FnMut(&str),
 ) -> Outcome {
-    // one connection for all of them, so a transaction in the batch holds
     let mut session = match open_session(db, timeout).await {
         Ok(s) => s,
         Err(e) => return Outcome::server(CANNOT_CONNECT, &e, Format::Json),
@@ -598,7 +596,7 @@ async fn outcome(
             USAGE,
             USAGE_FAILURE,
             format!(
-                "{} statements — add --batch to run them on one connection, or give one",
+                "{} statements — add --batch to run them in order, or give one",
                 statements.len()
             ),
         );
@@ -685,6 +683,91 @@ mod tests {
             assert!(parse_rest(&["--timeout".into(), value.into(), "SELECT 1".into()]).is_err());
         }
         assert!(parse_rest(&["--timeout".into()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn clickhouse_batch_stops_only_after_an_uncertain_failure() -> anyhow::Result<()> {
+        use adit::db::{Access, ClickHouseDb, Creds, NotRun};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let db = Db::ClickHouse(Box::new(ClickHouseDb::connect(
+            &format!("http://{}", listener.local_addr()?),
+            Creds::default(),
+            Access::ReadOnly,
+        )?));
+        for stop in ["SELECT slow", "SELECT disconnect", "SELECT gateway"] {
+            let sql = ["SELECT missing", stop, "SELECT 3", "SELECT 4"].map(String::from);
+            let mut output = Vec::new();
+            let cancel = CancellationToken::new();
+            let mut requests = Vec::new();
+            let serve = async {
+                let mut held = Vec::new();
+                loop {
+                    let (socket, _) = listener.accept().await?;
+                    let mut conn = BufReader::new(socket);
+                    let mut length = None;
+                    loop {
+                        let mut line = String::new();
+                        anyhow::ensure!(conn.read_line(&mut line).await? > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            length = Some(n.trim().parse()?);
+                        }
+                    }
+                    let mut body = vec![0; length.unwrap()];
+                    conn.read_exact(&mut body).await?;
+                    requests.push(String::from_utf8(body)?);
+                    let reply = match requests.last().unwrap().as_str() {
+                        "SELECT missing" => "Code: 47. DB::Exception: Unknown identifier",
+                        "SELECT slow" => {
+                            held.push(conn);
+                            continue;
+                        }
+                        "SELECT disconnect" => continue,
+                        "SELECT gateway" => "Code: 502. Bad Gateway",
+                        kill if kill.starts_with("KILL QUERY WHERE query_id = 'adit-") => {
+                            "Code: 497. DB::Exception: KILL denied"
+                        }
+                        other => panic!("unexpected request: {other}"),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 500 Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    conn.write_all(response.as_bytes()).await?;
+                }
+            };
+            let mut note = |_: &str| {};
+            let outcome = tokio::select! {
+                out = run_batch(&db, &sql, Duration::from_secs(1), &cancel, &mut output, &mut note) => out,
+                result = serve => return result,
+                () = tokio::time::sleep(Duration::from_secs(6)) => panic!("batch hung"),
+            };
+            assert_eq!(outcome.code, QUERY_FAILED);
+            let doc: serde_json::Value = serde_json::from_slice(&output)?;
+            assert_eq!(doc["failed"], 4);
+            let entries = doc["statements"].as_array().unwrap();
+            assert_eq!(entries.len(), sql.len());
+            assert_eq!(entries[0]["error"]["code"], "47");
+            assert_eq!(requests[..2], sql[..2]);
+            assert_eq!(requests.len(), if stop == "SELECT slow" { 3 } else { 2 });
+            if stop == "SELECT slow" {
+                let why = entries[1]["error"]["message"].as_str().unwrap();
+                assert!(entries[1]["error"]["code"].is_null(), "{why}");
+                assert!(
+                    why.contains("timed out") && why.contains("KILL denied"),
+                    "{why}"
+                );
+            }
+            for i in 2..4 {
+                assert_eq!(entries[i]["sql"], sql[i]);
+                assert_eq!(entries[i]["error"]["code"], NotRun::CODE);
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

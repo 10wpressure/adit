@@ -305,9 +305,7 @@ credentials and access rules apply. If the selected database cannot be opened,
 the query exits with code `2`. With the option omitted, adit uses the profile's
 default database. SQLite uses the file in the profile.
 
-`--batch` runs several statements in one call, resolving the password
-and connecting once — on a real stack that is a GPG decrypt and a TLS
-handshake saved per statement:
+`--batch` runs several statements in order and resolves the password once.
 
 ```
 adit query -g dev -p pg-dev --batch --file checks.sql
@@ -316,11 +314,16 @@ adit query -g dev -p pg-dev --batch --file checks.sql
 JSON only: `{"statements": [...], "failed": n}`, one entry per statement
 in the shape a single result has (or its `error` object), each with its
 `sql`. Adit writes results as the batch runs and closes the JSON document
-at the end. A failure does not stop the statements after it; the exit code is
-`1` if any failed. The statements share one connection, so a transaction
-written into the batch holds, and one left open at the end is rolled back.
-A statement that times out or loses the connection takes the connection
-with it: those after it are not run, each with the code `adit:not-run`.
+at the end. After a SQL error from the server, Adit continues with the next
+statement. If the client times out or loses the connection, Adit skips the
+remaining statements and reports each as `adit:not-run`. Failed and skipped
+statements both count toward `failed` and cause exit code `1`.
+
+PostgreSQL, MySQL/MariaDB and SQLite use one connection for the batch.
+On a writable connection an explicit transaction can span statements.
+Closing the connection rolls back any open transaction. ClickHouse sends
+each statement as a separate HTTP request without a shared transaction.
+
 Statements end at a `;` outside strings, quoted names, comments and Postgres `$$` bodies, by each engine's own rules — and, as
 `sqlite3` and psql count them, not inside a SQLite `CREATE TRIGGER … BEGIN
 … END`, a Postgres `BEGIN ATOMIC` body, or Postgres parentheses — nor,

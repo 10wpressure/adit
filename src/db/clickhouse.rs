@@ -257,7 +257,8 @@ impl ClickHouseDb {
                 .last()
                 .and_then(|r| exception(r, out.columns.len()))
         {
-            bail!("the query failed after {} rows: {why}", out.rows.len() - 1);
+            return Err(clickhouse::error::Error::BadResponse(why.to_owned()))
+                .with_context(|| format!("the query failed after {} rows", out.rows.len() - 1));
         }
 
         Ok(out)
@@ -279,7 +280,8 @@ impl ClickHouseDb {
         // will not confirm is reported, not waited out with esc pressed.
         match tokio::time::timeout(KILL_GRACE, Box::pin(self.kill(query_id))).await {
             Ok(Ok(())) => None,
-            Ok(Err(e)) => Some(format!("{e:#}")),
+            // A KILL exception belongs to cancellation, not the original query.
+            Ok(Err(e)) => Some(super::ServerError::from_error(&e).to_string()),
             Err(_) => Some(format!(
                 "the server did not confirm the kill within {}s; the query may still be running",
                 KILL_GRACE.as_secs()

@@ -53,6 +53,11 @@ pub fn server_answered(e: &anyhow::Error) -> bool {
         matches!(
             c.downcast_ref::<sqlx::Error>(),
             Some(sqlx::Error::Database(_))
+        ) || matches!(
+            c.downcast_ref::<clickhouse::error::Error>(),
+            // A proxy can return a numbered HTTP error without a ClickHouse exception.
+            Some(clickhouse::error::Error::BadResponse(body))
+                if body.contains(". DB::") && clickhouse_exception(body).is_some()
         )
     })
 }
