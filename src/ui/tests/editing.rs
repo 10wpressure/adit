@@ -298,6 +298,30 @@ async fn running_a_query_is_what_records_it() {
 }
 
 #[tokio::test]
+async fn alt_enter_skips_blank_and_comment_only_visual_selections() {
+    let alt_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
+    for sql in [
+        "SELECT 1;\n\nSELECT 2;",
+        "SELECT 1;\n\n",
+        "SELECT 1;\n \nSELECT 2;",
+        "SELECT 1;\n-- comment\nSELECT 2;",
+    ] {
+        for (visual, modifiers) in [('v', KeyModifiers::NONE), ('V', KeyModifiers::SHIFT)] {
+            let mut a = holding(sql);
+            press(&mut a, "j");
+            assert_eq!(a.editor.cursor.row, 1, "{sql:?}");
+            press_keys(&mut a, &[KeyEvent::new(KeyCode::Char(visual), modifiers)]);
+            assert_eq!(a.editor.mode, EditorMode::Visual, "{visual}");
+            assert!(a.editor.selection.is_some(), "{visual}");
+
+            press_keys(&mut a, &[alt_enter]);
+            assert_eq!(a.status, "nothing to run", "{visual} on {sql:?}");
+            assert!(a.history.is_empty() && a.running.is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn alt_enter_runs_the_utf8_selection_and_ctrl_e_runs_the_buffer() {
     let sql = "SELECT 'é';\nSELECT '東京';\nSELECT 3;";
     let mut a = holding(sql);

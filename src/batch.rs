@@ -136,7 +136,7 @@ pub(crate) fn at_cursor(
         return Err("cannot identify statement boundaries in this buffer");
     }
 
-    let Some(selection) = selection.filter(|range| !range.is_empty()) else {
+    let Some(selection) = selection else {
         let piece = pieces
             .iter()
             .find(|p| cursor <= p.span.end)

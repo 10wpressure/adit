@@ -417,6 +417,7 @@ A terminating semicolon belongs to the preceding statement. Whitespace
 between statements selects the next one. After the last statement, the
 cursor still selects that statement. Select one complete statement in
 Visual mode, with or without its terminating semicolon.
+Empty, whitespace-only and comment-only selections run no SQL.
 
 Everything global is on the leader. `^E` is the one exception, because
 the leader is normal-mode only — in insert mode space is a character you
