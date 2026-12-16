@@ -78,6 +78,7 @@ pub async fn query_check() -> Result<()> {
     report("routines", routines().await, &mut failures);
     report("bodies", bodies().await, &mut failures);
     report("catalog", catalog().await, &mut failures);
+    report("catalog db", catalog_database().await, &mut failures);
     report("foreign keys", foreign_keys(MY_URL).await, &mut failures);
     report("index parts", index_parts().await, &mut failures);
     report("empty", empty().await, &mut failures);
@@ -1260,6 +1261,93 @@ async fn catalog() -> Result<String> {
         "--database postgres listed another database's tables"
     );
     Ok("profiles leak nothing; tables and describe on all three; pg --database reaches another database".into())
+}
+
+async fn catalog_database() -> Result<String> {
+    use crate::catalog_cli::{Args as CArgs, Command, execute};
+    let counter = std::env::temp_dir().join(format!("catalog-{}", adit::db::new_query_id()));
+    let counter_arg = counter.to_string_lossy().replace('\'', "'\\''");
+    let absent = "missing_catalog_target";
+    for e in ENGINES {
+        for (command, database, expected) in [
+            (Command::Tables, "adit_dev", query::OK),
+            (Command::Describe("orders".into()), "adit_dev", query::OK),
+            (
+                Command::Describe("missing_catalog_table".into()),
+                "adit_dev",
+                query::QUERY_FAILED,
+            ),
+            (Command::Tables, absent, query::CANNOT_CONNECT),
+            (
+                Command::Describe("orders".into()),
+                absent,
+                query::CANNOT_CONNECT,
+            ),
+        ] {
+            let mut cfg = dev_config();
+            let profile = cfg
+                .profiles
+                .get_mut(e.profile)
+                .context("missing fixture profile")?;
+            let pg = profile.backend == Backend::Postgres;
+            profile.group = Some("catalog".into());
+            if database == "adit_dev" {
+                profile.database = "missing_catalog_default".into();
+            }
+            profile.password_command = Some(format!("echo x >> '{counter_arg}'; printf adit"));
+            let out = execute(
+                cfg,
+                CArgs {
+                    command: command.clone(),
+                    profile: Some(e.profile.into()),
+                    groups: vec!["catalog".into()],
+                    database: Some(database.into()),
+                    schema: pg.then(|| "public".into()),
+                    format: Format::Json,
+                },
+            )
+            .await;
+            let calls = std::fs::read_to_string(&counter)?;
+            std::fs::remove_file(&counter)?;
+            ensure!(
+                calls.lines().count() == 1,
+                "{}: {command:?} resolved credentials multiple times",
+                e.profile
+            );
+            ensure!(
+                out.code == expected,
+                "{}: {command:?} --database {database}: {:?}",
+                e.profile,
+                out.notes
+            );
+            let data: serde_json::Value = serde_json::from_str(&out.data)?;
+            match (command, expected) {
+                (_, query::CANNOT_CONNECT) => ensure!(out.data.contains(absent), "{data}"),
+                (_, query::QUERY_FAILED) => {
+                    ensure!(data["error"]["code"] == "adit:not-found", "{data}");
+                }
+                (Command::Tables, _) => ensure!(
+                    data["tables"]
+                        .as_array()
+                        .is_some_and(|tables| tables.iter().any(|t| {
+                            t["database"] == database
+                                && t["name"] == "orders"
+                                && (!pg || t["schema"] == "public")
+                        })),
+                    "{data}"
+                ),
+                _ => ensure!(
+                    data["columns"][0]["name"] == "id"
+                        && data["qualifier"] == if pg { "public" } else { database },
+                    "{data}"
+                ),
+            }
+        }
+    }
+    Ok(
+        "explicit target opened directly on all three servers with one credential resolution"
+            .into(),
+    )
 }
 
 async fn foreign_keys(url: &str) -> Result<String> {

@@ -36,6 +36,8 @@ a user or a secret. tables lists names with their kind and whether this role
 can read them. describe is the tree's s and S: columns, then indexes (JSON
 only; CSV has room for the columns alone). TABLE may be schema.table.
 --foreign-keys lists outgoing declared keys on MySQL and MariaDB as JSON.
+--database opens that database on the profile's server. For SQLite it
+selects a name such as main within the profile's file.
 
 Always read-only. Exit codes as adit query: 0 ok, 1 failed, 2 could not
 connect, 3 usage.";
@@ -81,7 +83,13 @@ fn parse_rest(command: &str, rest: &[String]) -> Result<Args, String> {
         match a.as_str() {
             "-p" | "--profile" => profile = Some(value("a name")?),
             "-g" | "--group" => groups.push(value("a name")?),
-            "--database" => database = Some(value("a name")?),
+            "--database" => {
+                let name = value("a name")?;
+                if name.is_empty() {
+                    return Err("--database needs a name".into());
+                }
+                database = Some(name);
+            }
             "--schema" => schema = Some(value("a name")?),
             "--foreign-keys" if command == "describe" => foreign_keys = true,
             "-f" | "--format" => {
@@ -176,27 +184,22 @@ async fn outcome(cfg: Config, args: Args) -> Outcome {
             "--foreign-keys is supported on MySQL and MariaDB".into(),
         );
     }
-    let name = name.to_owned();
     let home_database = profile.database.clone();
+    // For SQLite this flag is a catalog qualifier within the profile's file.
+    let database = if profile.backend == Backend::Sqlite {
+        None
+    } else {
+        args.database.as_deref()
+    };
+    let key = conn_key(name, database);
     // reading the catalog never needs to write, whatever the profile says
     let mut reg = Registry::new(cfg).read_only();
     if !args.groups.is_empty() {
         reg = reg.scope(args.groups.clone());
     }
-    let db = match reg.acquire(&name).await {
+    let db = match reg.acquire(&key).await {
         Ok(db) => db,
         Err(e) => return Outcome::server(CANNOT_CONNECT, &e, args.format),
-    };
-    // On Postgres another database is another connection, opened the way
-    // the tree opens one, so the access level carries over by construction.
-    let db = match (&args.database, db.connected_database()) {
-        (Some(d), Some(bound)) if d != bound => {
-            match reg.acquire(&conn_key(&name, Some(d))).await {
-                Ok(other) => other,
-                Err(e) => return Outcome::server(CANNOT_CONNECT, &e, args.format),
-            }
-        }
-        _ => db,
     };
     let out = match &args.command {
         Command::Tables => tables(&db, &args).await,
@@ -551,6 +554,11 @@ mod tests {
         assert!(
             parse(&argv(&["tables"])).expect("tables").is_err(),
             "tables without -p"
+        );
+        assert!(
+            parse(&argv(&["tables", "-p", "pg", "--database", ""]))
+                .unwrap()
+                .is_err()
         );
         assert!(
             parse(&argv(&["profiles"])).expect("profiles").is_ok(),
