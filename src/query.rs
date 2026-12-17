@@ -422,6 +422,18 @@ pub const CONFIG_FAILURE: &str = "adit:config";
 pub const NOT_FOUND: &str = "adit:not-found";
 
 impl Outcome {
+    pub(crate) fn print(&self, format: Format) {
+        for note in &self.notes {
+            eprintln!("adit: {note}");
+        }
+        if !self.data.is_empty() {
+            match format {
+                Format::Json => println!("{}", self.data),
+                Format::Csv => print!("{}", self.data),
+            }
+        }
+    }
+
     pub(crate) fn failed(code: i32, failure: &'static str, note: String) -> Self {
         Self {
             code,
@@ -474,6 +486,7 @@ impl Outcome {
 pub async fn run(args: Args) -> i32 {
     // No fallback here: an agent pointed at a machine with no config must
     // not quietly end up connected to whatever happens to be on loopback.
+    let format = args.format;
     let out = run_at(
         &Config::path(),
         args,
@@ -481,12 +494,7 @@ pub async fn run(args: Args) -> i32 {
         &mut |note| eprintln!("adit: {note}"),
     )
     .await;
-    for n in &out.notes {
-        eprintln!("adit: {n}");
-    }
-    if !out.data.is_empty() {
-        println!("{}", out.data);
-    }
+    out.print(format);
     let signal = INTERRUPT_SIGNAL.load(Ordering::Acquire);
     if signal == 0 { out.code } else { 128 + signal }
 }

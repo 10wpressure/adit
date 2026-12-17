@@ -5,9 +5,8 @@ use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 use anyhow::Context;
 use serde_json::{Value, json};
 
-#[test]
-fn batch_reports_an_error_and_keeps_running_on_the_same_session() -> anyhow::Result<()> {
-    let dir = std::env::temp_dir().join(format!("adit-query-batch-{}", std::process::id()));
+fn fixture(tag: &str) -> anyhow::Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("adit-query-{tag}-{}", std::process::id()));
     fs::create_dir_all(dir.join("adit"))?;
     let database = dir.join("fixture.db");
     fs::File::create(&database)?;
@@ -20,14 +19,19 @@ fn batch_reports_an_error_and_keeps_running_on_the_same_session() -> anyhow::Res
         ),
     )?;
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    Ok(dir)
+}
 
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_adit"))
-            .args(["query", "-p", "fixture"])
-            .args(args)
-            .env("XDG_CONFIG_HOME", &dir)
-            .output()
-    };
+fn run(dir: &std::path::Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new(env!("CARGO_BIN_EXE_adit"))
+        .args(args)
+        .env("XDG_CONFIG_HOME", dir)
+        .output()
+}
+
+#[test]
+fn batch_reports_an_error_and_keeps_running_on_the_same_session() -> anyhow::Result<()> {
+    let dir = fixture("batch")?;
     let statements = [
         "BEGIN",
         "CREATE TABLE batch_probe (value text)",
@@ -35,13 +39,32 @@ fn batch_reports_an_error_and_keeps_running_on_the_same_session() -> anyhow::Res
         "SELECT missing FROM batch_probe",
         "SELECT value, NULL, zeroblob(32768) FROM batch_probe",
     ];
-    let batch = run(&["--batch", "--allow-writes", &statements.join("; ")]);
-    let after = run(&["SELECT count(*) FROM sqlite_schema WHERE name = 'batch_probe'"]);
+    let batch = run(
+        &dir,
+        &[
+            "query",
+            "-p",
+            "fixture",
+            "--batch",
+            "--allow-writes",
+            &statements.join("; "),
+        ],
+    );
+    let after = run(
+        &dir,
+        &[
+            "query",
+            "-p",
+            "fixture",
+            "SELECT count(*) FROM sqlite_schema WHERE name = 'batch_probe'",
+        ],
+    );
     fs::remove_dir_all(&dir)?;
     let batch = batch?;
     let after = after?;
 
     assert_eq!(batch.status.code(), Some(1));
+    assert!(batch.stdout.ends_with(b"}\n"));
     let doc: Value = serde_json::from_slice(&batch.stdout)?;
     assert_eq!(doc["failed"], 1);
     let entries = doc["statements"].as_array().context("statements array")?;
@@ -65,5 +88,74 @@ fn batch_reports_an_error_and_keeps_running_on_the_same_session() -> anyhow::Res
     assert!(after.status.success());
     let after: Value = serde_json::from_slice(&after.stdout)?;
     assert_eq!(after["rows"], json!([["0"]]));
+    Ok(())
+}
+
+#[test]
+fn csv_stdout_has_only_the_encoded_records() -> anyhow::Result<()> {
+    let dir = fixture("csv")?;
+    let cases: &[(&[&str], &[u8])] = &[
+        (
+            &[
+                "query",
+                "-p",
+                "fixture",
+                "-f",
+                "csv",
+                "SELECT 42 AS v WHERE 0",
+            ],
+            b"v\n",
+        ),
+        (
+            &["query", "-p", "fixture", "-f", "csv", "SELECT 42 AS v"],
+            b"v\n42\n",
+        ),
+        (
+            &["query", "-p", "fixture", "-f", "csv", "SELECT '' AS v"],
+            b"v\n\"\"\n",
+        ),
+        (
+            &[
+                "query",
+                "-p",
+                "fixture",
+                "-f",
+                "csv",
+                "SELECT 'first\nlast' AS v",
+            ],
+            b"v\n\"first\nlast\"\n",
+        ),
+        (
+            &["tables", "-p", "fixture", "-f", "csv"],
+            b"database,schema,name,kind,partitions,readable\n",
+        ),
+        (
+            &["profiles", "-f", "csv"],
+            b"name,group,backend,read_only,production\nfixture,,sqlite,false,false\n",
+        ),
+    ];
+    let outputs = cases
+        .iter()
+        .map(|(args, _)| run(&dir, args))
+        .collect::<Vec<_>>();
+    let json = run(&dir, &["query", "-p", "fixture", "SELECT 42 AS v"]);
+    fs::remove_dir_all(dir)?;
+
+    for ((args, expected), output) in cases.iter().zip(outputs) {
+        let output = output?;
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, *expected, "{args:?}");
+    }
+    let json = json?;
+    assert!(json.status.success());
+    assert!(json.stdout.ends_with(b"}\n"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&json.stdout)?["rows"],
+        json!([["42"]])
+    );
     Ok(())
 }

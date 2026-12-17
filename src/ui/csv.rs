@@ -42,12 +42,18 @@ pub fn encode(r: &QueryResult) -> String {
 }
 
 fn push_row<'a>(out: &mut String, cells: impl Iterator<Item = &'a str>) {
-    let mut first = true;
+    let mut cells = cells.peekable();
+    let Some(first) = cells.next() else {
+        return;
+    };
+    // A single empty field must survive readers that skip blank lines.
+    if first.is_empty() && cells.peek().is_none() {
+        out.push_str("\"\"");
+    } else {
+        push_field(out, first);
+    }
     for cell in cells {
-        if !first {
-            out.push(',');
-        }
-        first = false;
+        out.push(',');
         push_field(out, cell);
     }
     out.push('\n');
@@ -190,6 +196,7 @@ mod tests {
     fn an_empty_result_is_still_a_header() {
         let r = result(&["id"], &[]);
         assert_eq!(encode(&r), "id\n");
+        assert_eq!(encode(&QueryResult::default()), "");
     }
 
     /// Every way the export can be less than the truth has to announce

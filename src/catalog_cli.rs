@@ -137,13 +137,9 @@ fn parse_rest(command: &str, rest: &[String]) -> Result<Args, String> {
 
 /// Against the user's config, printing as `adit query` does.
 pub async fn run(args: Args) -> i32 {
+    let format = args.format;
     let out = run_at(&Config::path(), args).await;
-    for n in &out.notes {
-        eprintln!("adit: {n}");
-    }
-    if !out.data.is_empty() {
-        println!("{}", out.data);
-    }
+    out.print(format);
     out.code
 }
 
