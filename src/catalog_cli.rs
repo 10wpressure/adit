@@ -624,7 +624,9 @@ mod tests {
                 .await
                 .expect("open");
             for s in [
-                "CREATE TABLE orders (id INTEGER PRIMARY KEY, note TEXT)",
+                "CREATE TABLE orders (id INTEGER PRIMARY KEY, \
+                 is_large INTEGER GENERATED ALWAYS AS (id >= 10) VIRTUAL, \
+                 note TEXT, note_length INTEGER GENERATED ALWAYS AS (length(note)) STORED)",
                 "CREATE VIEW recent AS SELECT id FROM orders",
                 "CREATE INDEX orders_note ON orders (note)",
             ] {
@@ -683,7 +685,13 @@ mod tests {
             assert_eq!(out.code, OK, "{:?}", out.notes);
             let v: Value = serde_json::from_str(&out.data).expect("json");
             assert_eq!(v["qualifier"], "main");
-            assert_eq!(v["columns"][0]["name"], "id");
+            let column_names: Vec<_> = v["columns"]
+                .as_array()
+                .expect("columns")
+                .iter()
+                .map(|c| c["name"].as_str().expect("column name"))
+                .collect();
+            assert_eq!(column_names, ["id", "is_large", "note", "note_length"]);
             assert!(
                 v["indexes"]
                     .as_array()

@@ -322,17 +322,15 @@ impl SqliteDb {
         Ok(r)
     }
 
-    /// The same five columns every other engine answers with, from
-    /// `PRAGMA table_info`: cid, name, type, notnull, `dflt_value`, pk.
+    /// Visible columns in declaration order, including generated columns.
     pub async fn structure(&self, database: &str, table: &str) -> Result<QueryResult> {
-        // named in the query, like every other engine, so the five
-        // columns the view reads by position carry the same headers
+        // table_xinfo reports hidden = 1 for virtual-table implementation columns.
         let sql = format!(
             "SELECT name AS \"name\", type AS \"type\", \
              CASE \"notnull\" WHEN 1 THEN 'NO' ELSE 'YES' END AS \"nullable\", \
              CASE pk WHEN 0 THEN '' ELSE 'PK' END AS \"key\", \
              COALESCE(dflt_value, '') AS \"default\" \
-             FROM pragma_table_info({}, {})",
+             FROM pragma_table_xinfo({}, {}) WHERE hidden <> 1 ORDER BY cid",
             literal(table),
             literal(database)
         );
