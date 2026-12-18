@@ -78,10 +78,10 @@ binary, so adding one will not compile until every match arm handles it —
 worth more here than extensibility nobody is asking for. A trait becomes the
 right answer only if out-of-tree backends ever do.
 
-Engine differences live in `Capabilities` so no UI code branches on engine:
-Postgres has schemas, the others do not; all three servers can cancel a
-statement, and SQLite cannot, because it runs in this process and there is
-no handle to interrupt it.
+Engine differences live in `Capabilities` so no UI code branches on engine.
+Postgres has schemas. All four backends support statement cancellation.
+Postgres, MySQL and ClickHouse send a cancellation request to the server.
+SQLite interrupts its local VM through a progress handler.
 
 The enum earned itself on the third backend: adding `MySql` failed to
 compile until every match arm handled it, and one had been missed.
@@ -131,22 +131,23 @@ buffers.
 Initial preview defaults: 10,000 rows, 16 MiB of retained cell data and 1 MiB
 per decoded row. Bound decompressed input/chunks too, and record allocations
 inside the chosen driver that precede application limits. On the first limit,
-stop collection, display truncation and request server cancellation. Render
-only visible cells from the retained preview. Disk spooling, unlimited result
-collection and automatic OFFSET rewriting are deferred. Do not silently rerun
-SQL for paging or reconnect recovery.
+stop collection and display truncation. Render only visible cells from the
+retained preview. Disk spooling, unlimited result collection and automatic
+OFFSET rewriting are deferred. Do not silently rerun SQL for paging or
+reconnect recovery.
 
-All four engines read rows as they arrive and stop at the first limit; the
-sqlx ones used to collect the whole result first, and a result a hundred
-times the cap took a hundred times the memory (`--stream-check` compares the
-peak memory of a process given twice the cap with one given a hundred times
-it). What happens to the rows left unread depends on the connection. A
-read-only statement is stopped on the server (`pg_cancel_backend`, `KILL
-QUERY`; SQLite is simply not stepped further), so an error it would have hit
-after the cap is never seen and the result reads as truncated, as on
-ClickHouse. A writable one on Postgres or MySQL is read to its end, keeping
-nothing: a write inside `WITH … RETURNING` commits only when the statement
-ends, and abandoning it was measured to lose the whole write.
+All four engines read rows as they arrive and stop collecting at the first
+limit. The sqlx ones used to collect the whole result first, and a result a
+hundred times the cap took a hundred times the memory (`--stream-check`
+compares the peak memory of a process given twice the cap with one given a
+hundred times it). At the cap, SQLite drops the row stream and uses the
+progress handler to stop any SQLite step still running. Postgres and MySQL
+request server cancellation for read-only statements, and ClickHouse closes
+the response and requests a kill. The result is marked truncated, and an
+error in unread rows may go unseen. Writable statements on Postgres or MySQL
+are read to the end without retaining more rows. A write inside `WITH …
+RETURNING` commits only when the statement ends, and abandoning it was
+measured to lose the whole write.
 
 Each run carries a unique query ID and profile generation. Discard stale query
 and catalog events after reconnect/profile switching. Rows followed by an error
@@ -154,7 +155,8 @@ remain partial/error; they are not a successful result.
 
 ## Cancellation and lifecycle
 
-A local cancellation token stops waiting; it does not prove server termination.
+For remote queries, the cancellation token can stop the client from waiting.
+Confirming termination requires a response from the server.
 The ClickHouse module uses independent bounded control IO and targets the exact
 query ID on the same server/coordinator. Verify own-query permissions using the
 same restricted identity. Do not require administrator credentials or broad
@@ -201,6 +203,11 @@ bounded by itself (2s). Past that, the cancel reports that the kill was not
 confirmed, rather than reporting a clean cancel. `race-finish` aims 40 cancels
 a millisecond apart, so that some land mid-stream, and fails any cancel the
 server did not confirm.
+
+SQLite installs a progress handler on the executing connection. The handler
+checks the query token and deadline inside the VM. After a cancel or timeout,
+the adapter waits up to the shutdown grace period for the same worker to release
+the handle. Lock waits and blocking I/O can delay that handoff.
 
 ## Keys
 
@@ -570,11 +577,6 @@ into a pass. All three negative controls were run, not reasoned about.
 An unconfirmed cancel reaches the status bar through `QueryResult::cancel_error`
 rather than `stderr`, which goes nowhere while the TUI owns the screen. A
 missing cancel privilege would otherwise be indistinguishable from success.
-
-SQLite installs a progress handler on the executing connection. The handler
-checks the query token and deadline inside the VM. After a cancel or timeout,
-the adapter waits up to the shutdown grace period for the same worker to release
-the handle. Lock waits and blocking I/O can delay that handoff.
 
 TLS verification is the default; support custom CAs. An explicit per-profile
 skip-verification option needs a visible warning and must never be an automatic
