@@ -387,7 +387,8 @@ whether this role can read it. `describe` is the tree's `s` and `S` — the
 same calls — as JSON; `schema.table` works too. With `--database`,
 `tables` and `describe` open the requested PostgreSQL, MySQL/MariaDB or
 ClickHouse database directly. An unavailable target gives exit code `2`.
-On SQLite, `--database main` selects a name within the profile's file.
+On SQLite, `--database main` selects a qualifier within the profile's file.
+`describe` defaults to `main` when the command and profile leave it unset.
 Same `-g`, `-p`, `-f` and exit codes as `adit query`, and
 always read-only — except that `tables` and `describe` need `-p` and do
 not fall back to `default_profile`. `describe -f csv` has room for the

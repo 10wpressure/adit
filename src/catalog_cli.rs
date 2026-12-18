@@ -37,7 +37,8 @@ can read them. describe is the tree's s and S: columns, then indexes (JSON
 only; CSV has room for the columns alone). TABLE may be schema.table.
 --foreign-keys lists outgoing declared keys on MySQL and MariaDB as JSON.
 --database opens that database on the profile's server. For SQLite it
-selects a name such as main within the profile's file.
+selects a qualifier within the profile's file. SQLite describe defaults
+to main if neither the command nor the profile supplies a qualifier.
 
 Always read-only. Exit codes as adit query: 0 ok, 1 failed, 2 could not
 connect, 3 usage.";
@@ -328,6 +329,7 @@ async fn describe(db: &Arc<Db>, args: &Args, table: &str, home_database: &str) -
             .as_deref()
             .filter(|d| !d.is_empty())
             .or(Some(home_database).filter(|d| !d.is_empty()))
+            .or(matches!(db.as_ref(), Db::Sqlite(_)).then_some("main"))
         {
             Some(d) => (d.to_owned(), table.to_owned()),
             None => {
@@ -635,21 +637,21 @@ mod tests {
             path.display()
         ))
         .expect("parse");
-        let run = |cmd: Command| {
+        let run = |cmd: Command, database: Option<&str>| {
             execute(
                 cfg.clone(),
                 Args {
                     command: cmd,
                     profile: Some("lite".into()),
                     groups: Vec::new(),
-                    database: Some("main".into()),
+                    database: database.map(str::to_owned),
                     schema: None,
                     format: Format::Json,
                 },
             )
         };
 
-        let out = run(Command::Tables).await;
+        let out = run(Command::Tables, Some("main")).await;
         assert_eq!(out.code, OK, "{:?}", out.notes);
         let v: Value = serde_json::from_str(&out.data).expect("json");
         let kinds: Vec<(String, String)> = v["tables"]
@@ -672,24 +674,32 @@ mod tests {
             "{kinds:?}"
         );
 
-        let out = run(Command::Describe("orders".into())).await;
-        assert_eq!(out.code, OK, "{:?}", out.notes);
-        let v: Value = serde_json::from_str(&out.data).expect("json");
-        assert_eq!(v["columns"][0]["name"], "id");
-        assert!(
-            v["indexes"]
-                .as_array()
-                .is_some_and(|i| i.iter().any(|x| x["name"] == "orders_note")),
-            "{}",
-            v["indexes"]
-        );
+        for (table, database) in [
+            ("orders", None),
+            ("orders", Some("main")),
+            ("main.orders", None),
+        ] {
+            let out = run(Command::Describe(table.into()), database).await;
+            assert_eq!(out.code, OK, "{:?}", out.notes);
+            let v: Value = serde_json::from_str(&out.data).expect("json");
+            assert_eq!(v["qualifier"], "main");
+            assert_eq!(v["columns"][0]["name"], "id");
+            assert!(
+                v["indexes"]
+                    .as_array()
+                    .is_some_and(|i| i.iter().any(|x| x["name"] == "orders_note")),
+                "{}",
+                v["indexes"]
+            );
+        }
 
-        let out = run(Command::Describe("missing".into())).await;
+        let out = run(Command::Describe("missing".into()), None).await;
         assert_eq!(
             out.code, QUERY_FAILED,
             "a missing table must fail, not print nothing"
         );
-        let out = run(Command::ForeignKeys("orders".into())).await;
+        assert_eq!(error_code(&out).as_deref(), Some(NOT_FOUND));
+        let out = run(Command::ForeignKeys("orders".into()), None).await;
         assert_eq!(out.code, QUERY_FAILED);
         assert_eq!(error_code(&out).as_deref(), Some("adit:unsupported"));
         let _ = std::fs::remove_dir_all(&dir);
