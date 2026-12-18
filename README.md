@@ -320,6 +320,8 @@ the query exits with code `2`. With the option omitted, adit uses the profile's
 default database. SQLite uses the file in the profile.
 
 `--batch` runs several statements in order and resolves the password once.
+A batch containing only comments and separators exits with `adit:usage`
+(code `3`) before connecting.
 
 ```
 adit query -g dev -p pg-dev --batch --file checks.sql

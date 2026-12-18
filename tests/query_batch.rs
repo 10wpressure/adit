@@ -30,6 +30,32 @@ fn run(dir: &std::path::Path, args: &[&str]) -> std::io::Result<std::process::Ou
 }
 
 #[test]
+fn empty_batch_is_a_usage_error_before_connecting() -> anyhow::Result<()> {
+    let dir = fixture("empty-batch")?;
+    let sql = dir.join("empty.sql");
+    fs::write(&sql, "-- a comment\n; /* another comment */ ;\n")?;
+    let args = [
+        "query",
+        "-p",
+        "fixture",
+        "--batch",
+        "--file",
+        sql.to_str().context("SQL file path")?,
+    ];
+    let with_database = run(&dir, &args);
+    fs::remove_file(dir.join("fixture.db"))?;
+    let without_database = run(&dir, &args);
+    fs::remove_dir_all(&dir)?;
+
+    for output in [with_database?, without_database?] {
+        let doc: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(output.status.code(), Some(3), "{doc}");
+        assert_eq!(doc["error"]["code"], "adit:usage");
+    }
+    Ok(())
+}
+
+#[test]
 fn batch_reports_an_error_and_keeps_running_on_the_same_session() -> anyhow::Result<()> {
     let dir = fixture("batch")?;
     let statements = [
