@@ -233,6 +233,7 @@ impl Workspace {
     ) {
         let mut rows = Vec::new();
         let mut labels = Vec::new();
+        let filtering = self.filter.as_ref().is_some_and(|f| !f.is_empty());
         // groups in `group_order` first, then the rest by name; profiles in
         // no group after every group
         let mut ordered: Vec<&ProfileRow> = profiles.iter().collect();
@@ -263,9 +264,10 @@ impl Workspace {
                 });
                 labels.push(g.name.clone());
             }
-            if group
-                .as_deref()
-                .is_some_and(|g| self.collapsed_groups.contains(g))
+            if !filtering
+                && group
+                    .as_deref()
+                    .is_some_and(|g| self.collapsed_groups.contains(g))
             {
                 continue;
             }
@@ -315,6 +317,14 @@ impl Workspace {
 
         let before = std::mem::take(&mut self.rows);
         self.narrow(&rows, &labels);
+        if filtering {
+            // A match inside a folded group must still keep its heading visible.
+            self.rows.retain(|row| {
+                row.group
+                    .as_ref()
+                    .is_none_or(|group| !self.collapsed_groups.contains(group))
+            });
+        }
         self.follow(&before);
     }
 

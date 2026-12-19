@@ -2,7 +2,7 @@
 //! frame: ratatui's layout solver is superlinear, and 40 `Min` constraints
 //! never completed a single frame.
 
-use super::App;
+use super::{App, TabAction};
 use crate::db::{Access, QueryResult};
 use crate::ui::catalog::{self, Node};
 use crate::ui::keys::Focus;
@@ -631,21 +631,32 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
 fn tab_title(app: &mut App, mode: &str, area: Rect) -> Line<'static> {
     app.mouse.tabs.clear();
     let (at, of) = app.tab_position();
-    if of <= 1 {
+    let mouse = app.mouse.enabled;
+    if of <= 1 && !mouse {
         return Line::from(format!(" query · {mode} "));
     }
+    let numbers = app.tab_numbers();
+    let theme = app.theme;
     let mut spans = vec![Span::raw(" query ")];
     let mut x = area.x.saturating_add(8);
-    for n in app.tab_numbers() {
+    let mut button = |action, label, style| {
         if area.height > 0 && x.saturating_add(3) <= area.right().saturating_sub(1) {
-            app.mouse.tabs.push((Rect::new(x, area.y, 3, 1), n));
+            app.mouse.tabs.push((Rect::new(x, area.y, 3, 1), action));
+            spans.push(Span::styled(label, style));
+            x += 3;
         }
-        x = x.saturating_add(3);
-        if n == at {
-            spans.push(Span::styled(format!(" {n} "), app.theme.selection(true)));
+    };
+    if mouse {
+        button(TabAction::New, " + ".into(), theme.hint());
+        button(TabAction::Close, " × ".into(), theme.hint());
+    }
+    for n in numbers {
+        let style = if n == at {
+            theme.selection(true)
         } else {
-            spans.push(Span::styled(format!(" {n} "), app.theme.hint()));
-        }
+            theme.hint()
+        };
+        button(TabAction::Go(n), format!(" {n} "), style);
     }
     spans.push(Span::raw(format!(" · {mode} ")));
     Line::from(spans)

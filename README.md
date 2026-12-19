@@ -413,8 +413,10 @@ visible. Other engines return `adit:unsupported`.
 
 Mouse support is opt-in. Add `[mouse]` with `enabled = true` to the config
 and restart Adit. Click panes to focus them or a tab number to switch tabs.
-In the tree, one click selects and a double-click opens. The wheel scrolls
-the tree or result grid under the pointer. Keyboard bindings remain available.
+Click `+` to open a query tab or `×` to close the active tab. Closing a tab
+with unsaved SQL asks for confirmation. In the tree, click a group's arrow
+to fold or unfold it. Click other rows once to select them or twice to open
+them. The wheel scrolls the tree or result grid under the pointer.
 
 Mouse capture takes terminal text selection away. Hold Shift to select text
 in terminals that support that override; otherwise set `enabled = false`.

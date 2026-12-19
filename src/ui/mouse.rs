@@ -14,8 +14,30 @@ pub(super) struct State {
     pub catalog: Rect,
     pub editor: Rect,
     pub results: Rect,
-    pub tabs: Vec<(Rect, usize)>,
+    pub tabs: Vec<(Rect, TabAction)>,
     pub last_click: Option<(Instant, RowId)>,
+}
+
+fn click_catalog(app: &mut App, at: Position, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
+    let inner = app.mouse.catalog.inner(Margin::new(1, 1));
+    let previous = app.mouse.last_click.take();
+    if !inner.contains(at) {
+        return;
+    }
+    let row = app.workspace.state.offset() + usize::from(at.y - inner.y);
+    let Some(id) = app.workspace.rows().get(row).map(|r| r.id.clone()) else {
+        return;
+    };
+    app.workspace.state.select(Some(row));
+    let now = Instant::now();
+    let double_click = previous.is_some_and(|(then, old)| {
+        old == id && now.duration_since(then) <= Duration::from_millis(400)
+    });
+    if double_click || (at.x == inner.x && matches!(id, RowId::Group(_))) {
+        keys::open_row(app, reg, tx);
+    } else {
+        app.mouse.last_click = Some((now, id));
+    }
 }
 
 pub(super) fn handle(
@@ -49,28 +71,16 @@ pub(super) fn handle(
             app.menu = None;
             app.skip_char = false;
             if focus == Focus::Editor {
-                if let Some((_, tab)) = app.mouse.tabs.iter().find(|(area, _)| area.contains(at)) {
-                    app.tab(TabAction::Go(*tab));
+                if let Some(&(_, action)) =
+                    app.mouse.tabs.iter().find(|(area, _)| area.contains(at))
+                {
+                    match action {
+                        TabAction::Close => app.ask_close_tab(),
+                        _ => app.tab(action),
+                    }
                 }
             } else if focus == Focus::Catalog {
-                let inner = app.mouse.catalog.inner(Margin::new(1, 1));
-                if !inner.contains(at) {
-                    app.mouse.last_click = None;
-                    return;
-                }
-                let row = app.workspace.state.offset() + usize::from(event.row - inner.y);
-                let Some(id) = app.workspace.rows().get(row).map(|r| r.id.clone()) else {
-                    return;
-                };
-                app.workspace.state.select(Some(row));
-                let now = Instant::now();
-                if app.mouse.last_click.take().is_some_and(|(then, old)| {
-                    old == id && now.duration_since(then) <= Duration::from_millis(400)
-                }) {
-                    keys::open_row(app, reg, tx);
-                } else {
-                    app.mouse.last_click = Some((now, id));
-                }
+                click_catalog(app, at, reg, tx);
             }
             if focus != Focus::Catalog {
                 app.mouse.last_click = None;
