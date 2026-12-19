@@ -89,12 +89,15 @@ pub(super) fn run() -> anyhow::Result<()> {
                     message,
                 })
             });
-            if let Err(e) = window {
-                *err.borrow_mut() = Some(e);
-                cx.quit();
-            } else {
-                cx.activate(true);
-            }
+            cx.spawn(async move |cx| {
+                if let Err(e) = window.await {
+                    *err.borrow_mut() = Some(e);
+                    cx.update(|cx| cx.quit());
+                } else {
+                    cx.update(|cx| cx.activate(true));
+                }
+            })
+            .detach();
         });
     worker.stop.cancel();
     adit::config::end_secret_helpers();
