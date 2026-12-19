@@ -74,21 +74,57 @@ fn cli_write_flag_respects_a_read_only_group() -> anyhow::Result<()> {
 #[test]
 fn credential_errors_keep_commands_and_output_private() -> anyhow::Result<()> {
     let dir = fixture("helper")?;
-    for cmd in [
-        ": private-marker",
-        "echo private-marker >&2; exit 1",
-        "echo gpg: private-marker Operation not permitted >&2; exit 2",
+    let path = dir.join("adit/config.toml");
+    let profile = fs::read_to_string(&path)?;
+    let script = dir.join("helper.sh");
+    let marker = "output-marker/é \"quote\"";
+    fs::write(dir.join("payload"), marker)?;
+    // The marker is data read from a file, never interpolated into shell code.
+    for (body, reason, blocked) in [
+        (":", "produced no output", false),
+        (
+            "cat payload; cat payload >&2; exit 7",
+            "exit status: 7",
+            false,
+        ),
+        (
+            "printf 'gpg: ' >&2; cat payload >&2; echo ' Operation not permitted' >&2; exit 2",
+            "exit status: 2",
+            true,
+        ),
+        (
+            "printf '\\377'; cat payload",
+            "produced non-utf8 output",
+            false,
+        ),
     ] {
-        fs::write(
-            dir.join("adit/config.toml"),
-            format!("[profiles.fixture]\nbackend = \"sqlite\"\nurl_command = \"{cmd}\"\n"),
-        )?;
-        let out = run(&dir, &["query", "-p", "fixture", "select 1"])?;
-        assert_eq!(out.status.code(), Some(2));
-        let error = &serde_json::from_slice::<Value>(&out.stdout)?["error"];
-        assert_eq!(error["code"] == "adit:gpg-blocked", cmd.contains("gpg:"));
-        for stream in [&out.stdout, &out.stderr] {
-            assert!(!String::from_utf8_lossy(stream).contains("private-marker"));
+        fs::write(&script, body)?;
+        for field in ["url", "user", "password"] {
+            let config = if field == "url" {
+                "[profiles.fixture]\nbackend = \"sqlite\"\n"
+            } else {
+                &profile
+            };
+            fs::write(
+                &path,
+                format!("{config}{field}_command = \"sh ./helper.sh # command-marker\"\n"),
+            )?;
+            let out = run(&dir, &["query", "-p", "fixture", "select 1"])?;
+            assert_eq!(out.status.code(), Some(2), "{field}: {out:?}");
+            let error = &serde_json::from_slice::<Value>(&out.stdout)?["error"];
+            assert_eq!(error["code"] == "adit:gpg-blocked", blocked);
+            assert!(error.to_string().contains(reason), "{field}: {error}");
+            for value in [
+                String::from_utf8(out.stdout)?,
+                String::from_utf8(out.stderr)?,
+                error["message"].as_str().unwrap_or_default().into(),
+                error["detail"].as_str().unwrap_or_default().into(),
+                error["hint"].as_str().unwrap_or_default().into(),
+            ] {
+                for private in ["command-marker", "output-marker", "helper.sh", marker] {
+                    assert!(!value.contains(private), "{field}: {value}");
+                }
+            }
         }
     }
     fs::remove_dir_all(dir)?;

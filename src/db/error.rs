@@ -351,6 +351,32 @@ mod tests {
     }
 
     #[test]
+    fn url_credentials_are_removed_from_structured_errors() {
+        use std::fmt::Write as _;
+
+        for suffix in ["-ASCII", "/punct:@", "/\"quote\"", "/café", "/🦀"] {
+            let prefix = "synthetic-password";
+            let password = format!("{prefix}{suffix}");
+            let mut encoded = String::new();
+            for byte in password.bytes() {
+                write!(encoded, "%{byte:02X}").unwrap();
+            }
+            let url = format!("postgres://reader:{encoded}@example.invalid/shop?password={prefix}");
+            let secrets = crate::db::url_secrets(&url);
+            let original = anyhow::anyhow!(
+                "Code: 62. DB::Exception: login failed for {password}, also {encoded} and {prefix}. (SYNTAX_ERROR)"
+            );
+            let scrubbed = Scrubbed::new(&original, &secrets);
+            let rendered = ServerError::from_error(&anyhow::Error::new(scrubbed));
+            let json = rendered.to_json();
+            assert_eq!(json["error"]["code"], "62");
+            let expected = "login failed for …, also … and …. (SYNTAX_ERROR)";
+            assert_eq!(json["error"]["message"], expected);
+            assert_eq!(rendered.to_string(), format!("[62] {expected}"));
+        }
+    }
+
+    #[test]
     fn detail_and_hint_get_a_line_each() {
         let e = ServerError {
             code: Some("23505".into()),
