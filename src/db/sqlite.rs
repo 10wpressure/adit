@@ -304,11 +304,13 @@ impl SqliteDb {
         let mut r = self
             .query_cancellable(&sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
             .await?;
+        r.check_metadata("index")?;
         // the definition is only fetched for an index that needs it, so
         // a NULL one is every ordinary index
         for (n, row) in r.rows.iter_mut().enumerate() {
-            let def = (!r.nulls[n].contains(&5)).then(|| row[5].clone());
-            if let Some((columns, predicate)) = def.as_deref().and_then(index_parts) {
+            if !r.nulls[n].contains(&5) {
+                let (columns, predicate) =
+                    index_parts(&row[5]).context("index metadata is incomplete")?;
                 row[1] = columns;
                 row[4] = predicate;
             }

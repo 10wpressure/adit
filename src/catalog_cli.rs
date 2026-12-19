@@ -363,6 +363,9 @@ async fn describe(db: &Arc<Db>, args: &Args, table: &str, home_database: &str) -
         Ok(r) => r,
         Err(e) => return Outcome::server(QUERY_FAILED, &e, args.format),
     };
+    if let Err(e) = columns.check_metadata("column") {
+        return Outcome::server(QUERY_FAILED, &e, args.format);
+    }
     if columns.rows.is_empty() {
         return Outcome::failed(
             QUERY_FAILED,
@@ -370,29 +373,32 @@ async fn describe(db: &Arc<Db>, args: &Args, table: &str, home_database: &str) -
             format!("no table {table} in {qualifier}"),
         );
     }
-    let indexes = match db.indexes(&qualifier, &table).await {
-        Ok(r) => r,
-        Err(e) => return Outcome::server(QUERY_FAILED, &e, args.format),
-    };
-    match args.format {
-        Format::Json => Outcome {
-            failure: None,
-            code: OK,
-            data: serde_json::to_string_pretty(&json!({
-                "table": table,
-                "qualifier": qualifier,
-                "columns": objects(&columns),
-                "indexes": objects(&indexes),
-            }))
-            .unwrap_or_default(),
-            notes: Vec::new(),
-        },
-        Format::Csv => Outcome {
+    if args.format == Format::Csv {
+        return Outcome {
             failure: None,
             code: OK,
             data: query::render(&columns, Format::Csv),
             notes: vec!["CSV holds the columns only; -f json has the indexes too".into()],
-        },
+        };
+    }
+    let indexes = match db.indexes(&qualifier, &table).await {
+        Ok(r) => r,
+        Err(e) => return Outcome::server(QUERY_FAILED, &e, args.format),
+    };
+    if let Err(e) = indexes.check_metadata("index") {
+        return Outcome::server(QUERY_FAILED, &e, args.format);
+    }
+    Outcome {
+        failure: None,
+        code: OK,
+        data: serde_json::to_string_pretty(&json!({
+            "table": table,
+            "qualifier": qualifier,
+            "columns": objects(&columns),
+            "indexes": objects(&indexes),
+        }))
+        .unwrap_or_default(),
+        notes: Vec::new(),
     }
 }
 
@@ -402,10 +408,9 @@ async fn describe_foreign_keys(
     table: &str,
 ) -> anyhow::Result<String> {
     let result = mysql.foreign_key_columns(qualifier, table).await?;
+    result.check_metadata("foreign key")?;
     anyhow::ensure!(
-        !result.truncated
-            && result.unreadable_columns().is_empty()
-            && result.nulls.iter().all(Vec::is_empty),
+        result.nulls.iter().all(Vec::is_empty),
         "foreign key metadata is incomplete"
     );
     let mut keys = BTreeMap::new();
@@ -754,6 +759,41 @@ mod tests {
             },
         );
         (cfg, dir)
+    }
+
+    #[tokio::test]
+    async fn describe_refuses_only_incomplete_fields_it_would_emit() -> anyhow::Result<()> {
+        use adit::db::{CELL_CAP, ELIDED};
+        let (cfg, dir) = lite("metadata").await;
+        let db = Db::sqlite(&dir.join("l.db").to_string_lossy(), Access::ReadWrite).await?;
+        let exact = "a".repeat(CELL_CAP - 2);
+        db.query(&format!(
+            "CREATE TABLE fits (a TEXT DEFAULT '{exact}', b TEXT DEFAULT '{ELIDED}')"
+        ))
+        .await?;
+        db.query(&format!("CREATE TABLE big (a TEXT DEFAULT '{exact}a')"))
+            .await?;
+        db.query(&format!("CREATE INDEX partial ON t(a) WHERE a = '{exact}'"))
+            .await?;
+        db.close().await;
+        for format in ["json", "csv"] {
+            for table in ["fits", "big", "t"] {
+                let args = run_args(&["describe", "-p", "lite", "-f", format, table]);
+                let out = execute(cfg.clone(), args).await;
+                if table == "big" || (table == "t" && format == "json") {
+                    assert_eq!(out.code, QUERY_FAILED);
+                    assert!(out.notes.join(" ").contains("metadata is incomplete"));
+                    assert!(!out.data.contains(&exact));
+                } else {
+                    assert_eq!(out.code, OK);
+                    if table == "fits" {
+                        assert!(out.data.contains(&exact) && out.data.contains(ELIDED));
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[tokio::test]

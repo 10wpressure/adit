@@ -361,6 +361,19 @@ pub struct QueryResult {
 }
 
 impl QueryResult {
+    /// Metadata is used to reconstruct SQL. Check for loss before projecting away any fields.
+    pub fn check_metadata(&self, kind: &str) -> Result<()> {
+        anyhow::ensure!(
+            !self.truncated
+                && !self.cancelled
+                && self.truncated_cells.is_empty()
+                && self.unreadable.is_empty()
+                && self.not_text.is_empty(),
+            "{kind} metadata is incomplete"
+        );
+        Ok(())
+    }
+
     /// Add a row and the columns of it that are NULL, keeping the two in
     /// step. The only way the engines add a row, so they cannot drift.
     pub fn push_row(&mut self, cells: Vec<String>, nulls: Vec<usize>) {

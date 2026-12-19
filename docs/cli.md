@@ -57,7 +57,10 @@ Check the top-level `truncated` flag even for filtered listings. Exactly
 warns on stderr in both JSON and CSV modes.
 
 `describe` accepts a table name or a qualified name such as `public.orders`.
-JSON includes columns and indexes. CSV includes columns only. On
+JSON includes columns and indexes. CSV includes columns only. If any requested
+metadata was cut or unreadable, `describe` fails with exit 1.
+
+On
 MySQL and MariaDB, `adit describe -p shop orders --foreign-keys` selects a
 separate JSON view of outgoing foreign keys. Each entry lists the source
 and referenced tables and ordered column pairs. An empty `foreign_keys`
