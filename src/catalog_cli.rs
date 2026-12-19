@@ -83,16 +83,16 @@ fn parse_rest(command: &str, rest: &[String]) -> Result<Args, String> {
     while let Some(a) = it.next() {
         let mut value = |what: &str| it.next().cloned().ok_or(format!("{a} needs {what}"));
         match a.as_str() {
-            "-p" | "--profile" => profile = Some(value("a name")?),
+            "-p" | "--profile" if command != "profiles" => profile = Some(value("a name")?),
             "-g" | "--group" => groups.push(value("a name")?),
-            "--database" => {
+            "--database" if command != "profiles" => {
                 let name = value("a name")?;
                 if name.is_empty() {
                     return Err("--database needs a name".into());
                 }
                 database = Some(name);
             }
-            "--schema" => schema = Some(value("a name")?),
+            "--schema" if command != "profiles" => schema = Some(value("a name")?),
             "--foreign-keys" if command == "describe" => foreign_keys = true,
             "-f" | "--format" => {
                 format = match value("json or csv")?.as_str() {
@@ -555,6 +555,16 @@ mod tests {
             parse(&argv(&["profiles"])).expect("profiles").is_ok(),
             "profiles needs no -p"
         );
+    }
+
+    #[test]
+    fn profiles_accepts_only_groups_and_format() {
+        for flag in ["-p", "--profile", "--database", "--schema"] {
+            assert!(parse_rest("profiles", &[flag.into(), "missing".into()]).is_err());
+        }
+        let args = run_args(&["profiles", "-g", "a", "--group", "b", "-f", "csv"]);
+        assert_eq!(args.groups, ["a", "b"]);
+        assert_eq!(args.format, Format::Csv);
     }
 
     #[test]

@@ -11,8 +11,7 @@
 # read-write because the checks deliberately attempt writes to prove they
 # are refused; the shipped default is read-only.
 
-# main opens a connection before dispatching a check, so one profile has
-# to be selectable without -p
+# Default for interactive use or --dump without -p.
 default_profile = "ch-dev"
 default_access = "read-write"
 

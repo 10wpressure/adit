@@ -47,11 +47,11 @@ async fn main() -> Result<()> {
     watch_signals();
     let args: Vec<String> = std::env::args().collect();
 
-    // Before everything: `adit --help` used to try to open the TUI, which
-    // is the first thing anyone types and the first thing that would have
-    // looked broken.
-    // before the config is looked at: the whole point is that there is
-    // none
+    // A subcommand's option values can look like global flags.
+    if let Some(code) = subcommand(&args).await {
+        std::process::exit(code);
+    }
+
     if args.iter().any(|a| a == "--demo") {
         // the demo has no config and so no groups; a limit it cannot
         // honour is refused, not ignored
@@ -69,20 +69,13 @@ async fn main() -> Result<()> {
         let reg = Registry::with_connection("demo", db.clone()).read_only();
         return adit::ui::run(reg, "demo", settings, Some(db), None, started).await;
     }
-    if wants_global_help(&args) {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{HELP}");
         return Ok(());
     }
     if args.iter().any(|a| a == "-V" || a == "--version") {
         println!("adit {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
-    }
-
-    // Before anything opens a connection: `query` builds its own registry,
-    // because the TUI's survivable-failure handling is wrong for a caller
-    // that is a program.
-    if let Some(code) = subcommand(&args).await {
-        std::process::exit(code);
     }
 
     // before `open`, which would otherwise spend its own deadline on a
@@ -288,20 +281,6 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 /// should say so at the prompt, not from inside the TUI.
 type Opened = (Registry, String, Result<Arc<Db>>, Settings);
 
-/// The registry of profiles, plus an attempt at the first connection. The
-/// attempt's failure comes back rather than propagating: only a broken
-/// *config* should stop adit starting at all.
-/// `-h` meant for adit itself, rather than for `adit query`.
-///
-/// The subcommand has its own help and its own options; answering with
-/// the global one would hide them.
-fn wants_global_help(args: &[String]) -> bool {
-    // a subcommand's --help is that subcommand's
-    args.iter().any(|a| a == "-h" || a == "--help")
-        && query::parse(args).is_none()
-        && catalog_cli::parse(args).is_none()
-}
-
 /// `--sql TEXT` or `--sql-file PATH`, for a caller that has a statement
 /// already — `adit.nvim` handing over the visual selection, in practice.
 fn starting_sql(args: &[String]) -> Result<Option<String>> {
@@ -318,6 +297,9 @@ fn starting_sql(args: &[String]) -> Result<Option<String>> {
     Ok(literal)
 }
 
+/// The registry of profiles, plus an attempt at the first connection. The
+/// attempt's failure comes back rather than propagating: only a broken
+/// *config* should stop adit starting at all.
 async fn open(profile: Option<&str>, read_only: bool, groups: &[String]) -> Result<Opened> {
     // applied at every construction below, not just the happy one: a
     // config that fails to load must not quietly drop the floor, and a
@@ -595,27 +577,10 @@ mod tests {
             .collect()
     }
 
-    /// `adit --help` used to try to open the TUI, which is the first thing
-    /// anyone types and the first thing that would have looked broken.
     #[test]
-    fn help_is_answered_rather_than_opening_the_interface() {
-        assert!(wants_global_help(&argv(&["--help"])));
-        assert!(wants_global_help(&argv(&["-h"])));
-        assert!(!wants_global_help(&argv(&[])));
-        assert!(!wants_global_help(&argv(&["-p", "pg-dev"])));
-        assert!(!wants_global_help(&argv(&["tables", "--help"])));
-        assert!(!wants_global_help(&argv(&["describe", "-h"])));
-        // -g is repeatable, under either spelling
+    fn groups_can_be_repeated_under_either_spelling() {
         let args = argv(&["-g", "dev", "-p", "x", "--group", "demo"]);
         assert_eq!(flags(&args, &["-g", "--group"]), ["dev", "demo"]);
-    }
-
-    /// But the subcommand has its own options, and answering with the
-    /// global help would hide them.
-    #[test]
-    fn query_keeps_its_own_help() {
-        assert!(!wants_global_help(&argv(&["query", "--help"])));
-        assert!(!wants_global_help(&argv(&["query", "-h"])));
     }
 
     #[test]

@@ -153,7 +153,6 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
     let mut file = None;
     let mut literal: Option<String> = None;
     let mut allow_writes = false;
-    let mut stdin = false;
     let mut groups = Vec::new();
     let mut batch = false;
 
@@ -180,12 +179,15 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
                 };
             }
             "--file" => {
-                let p = it.next().ok_or("--file needs a path, or - for stdin")?;
-                if p == "-" {
-                    stdin = true;
-                } else {
-                    file = Some(std::path::PathBuf::from(p));
+                if file.is_some() {
+                    return Err("give --file only once".into());
                 }
+                let p = it.next().ok_or("--file needs a path, or - for stdin")?;
+                file = Some(if p == "-" {
+                    Source::Stdin
+                } else {
+                    Source::File(p.into())
+                });
             }
             "--allow-writes" => allow_writes = true,
             "--batch" => batch = true,
@@ -202,14 +204,11 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
         }
     }
 
-    let sql = match (literal, file, stdin) {
-        (Some(_), Some(_), _) | (Some(_), _, true) | (_, Some(_), true) => {
-            return Err("give the statement, or --file, not both".into());
-        }
-        (Some(s), None, false) => Source::Literal(s),
-        (None, Some(p), false) => Source::File(p),
-        (None, None, true) => Source::Stdin,
-        (None, None, false) => return Err(format!("no statement given\n\n{HELP}")),
+    let sql = match (literal, file) {
+        (Some(_), Some(_)) => return Err("give the statement, or --file, not both".into()),
+        (Some(s), None) => Source::Literal(s),
+        (None, Some(source)) => source,
+        (None, None) => return Err(format!("no statement given\n\n{HELP}")),
     };
 
     Ok(Args {
@@ -993,6 +992,9 @@ mod tests {
     fn a_statement_can_come_from_a_file_or_stdin() {
         assert_eq!(ok(&["--file", "q.sql"]).sql, Source::File("q.sql".into()));
         assert_eq!(ok(&["--file", "-"]).sql, Source::Stdin);
+        for (first, second) in [("a", "b"), ("-", "-"), ("a", "-"), ("-", "b")] {
+            assert!(err(&["--file", first, "--file", second]).contains("only once"));
+        }
     }
 
     /// Reading stdin when nobody asked would hang on a terminal, so `-` is

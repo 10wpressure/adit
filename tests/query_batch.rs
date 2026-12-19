@@ -24,9 +24,38 @@ fn fixture(tag: &str) -> anyhow::Result<std::path::PathBuf> {
 
 fn run(dir: &std::path::Path, args: &[&str]) -> std::io::Result<std::process::Output> {
     Command::new(env!("CARGO_BIN_EXE_adit"))
+        .current_dir(dir)
         .args(args)
         .env("XDG_CONFIG_HOME", dir)
         .output()
+}
+
+#[test]
+fn headless_values_do_not_trigger_global_actions() -> anyhow::Result<()> {
+    let dir = fixture("flags")?;
+    for name in ["--version", "-V", "--demo", "--help", "-h"] {
+        fs::write(dir.join(name), "SELECT 42")?;
+        let out = run(&dir, &["query", "-p", "fixture", "--file", name])?;
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout)?["rows"],
+            json!([["42"]])
+        );
+    }
+    for flag in ["--version", "-V", "--help", "-h"] {
+        let out = run(&dir, &[flag])?;
+        assert!(out.status.success() && !out.stdout.is_empty(), "{out:?}");
+    }
+    for cmd in ["query", "profiles", "tables", "describe"] {
+        let out = run(&dir, &[cmd, "--help"])?;
+        assert_eq!(out.status.code(), Some(3));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(&format!("adit {cmd} ")),
+            "{out:?}"
+        );
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }
 
 #[test]
