@@ -39,6 +39,8 @@ only; CSV has room for the columns alone). TABLE may be schema.table.
 --database opens that database on the profile's server. For SQLite it
 selects a qualifier within the profile's file. SQLite describe defaults
 to main if neither the command nor the profile supplies a qualifier.
+On MySQL, MariaDB and ClickHouse, describe can use the database in the
+profile's connection string.
 
 Always read-only. Exit codes as adit query: 0 ok, 1 failed, 2 could not
 connect, 3 usage.";
@@ -329,9 +331,14 @@ async fn describe(db: &Arc<Db>, args: &Args, table: &str, home_database: &str) -
             .as_deref()
             .filter(|d| !d.is_empty())
             .or(Some(home_database).filter(|d| !d.is_empty()))
-            .or(matches!(db.as_ref(), Db::Sqlite(_)).then_some("main"))
-        {
-            Some(d) => (d.to_owned(), table.to_owned()),
+            .map(str::to_owned)
+            .or_else(|| match db.as_ref() {
+                Db::MySql(mysql) => mysql.database(),
+                Db::ClickHouse(clickhouse) => clickhouse.database().map(str::to_owned),
+                Db::Sqlite(_) => Some("main".into()),
+                Db::Postgres(_) => None,
+            }) {
+            Some(d) => (d, table.to_owned()),
             None => {
                 return Outcome::failed(
                     USAGE,

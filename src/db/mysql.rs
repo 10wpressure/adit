@@ -127,6 +127,13 @@ impl MySqlDb {
         self.access
     }
 
+    pub fn database(&self) -> Option<String> {
+        self.pool
+            .connect_options()
+            .get_database()
+            .map(str::to_owned)
+    }
+
     pub(super) async fn set_statement_timeout(
         &self,
         conn: &mut MySqlConnection,

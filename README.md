@@ -389,6 +389,8 @@ whether this role can read it. `describe` is the tree's `s` and `S` — the
 same calls — as JSON; `schema.table` works too. With `--database`,
 `tables` and `describe` open the requested PostgreSQL, MySQL/MariaDB or
 ClickHouse database directly. An unavailable target gives exit code `2`.
+On MySQL, MariaDB and ClickHouse, `describe` can also use the database from
+the profile's connection string.
 On SQLite, `--database main` selects a qualifier within the profile's file.
 `describe` defaults to `main` when the command and profile leave it unset.
 Same `-g`, `-p`, `-f` and exit codes as `adit query`, and

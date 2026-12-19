@@ -1216,9 +1216,19 @@ async fn catalog() -> Result<String> {
             kind("recent_orders")
         );
 
+        // MySQL's fixture URL already names adit_dev. Put the ClickHouse
+        // database in its URL too, so both describe calls exercise the DSN.
+        let mut cfg = dev_config();
+        if let Some(database) = database {
+            let selected = cfg.profiles.get_mut(profile).context("fixture profile")?;
+            selected.database.clear();
+            if selected.backend == Backend::ClickHouse {
+                selected.url = format!("{CH_URL}/{database}");
+            }
+        }
         let out = execute(
-            dev_config(),
-            cargs(Command::Describe("orders".into()), Some(profile), database),
+            cfg,
+            cargs(Command::Describe("orders".into()), Some(profile), None),
         )
         .await;
         ensure!(
@@ -1229,9 +1239,8 @@ async fn catalog() -> Result<String> {
         );
         let v: serde_json::Value = serde_json::from_str(&out.data)?;
         ensure!(
-            v["columns"][0]["name"] == "id",
-            "{profile}: first column {:?}",
-            v["columns"][0]
+            v["qualifier"] == database.unwrap_or("public") && v["columns"][0]["name"] == "id",
+            "{profile}: unexpected table metadata {v}"
         );
         ensure!(
             v["indexes"]

@@ -112,6 +112,10 @@ impl ClickHouseDb {
         self.access
     }
 
+    pub fn database(&self) -> Option<&str> {
+        self.client.database()
+    }
+
     /// Read back the setting the server applied to a request of ours. The
     /// value cannot be lowered by the SQL we go on to send, so seeing `2`
     /// here is enough.
