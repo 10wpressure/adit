@@ -249,8 +249,12 @@ impl ClickHouseDb {
                 }
                 c = cursor.next() => c.context("reading result stream")?,
             };
-            let Some(chunk) = chunk else { break };
-            pending.push(&chunk);
+            if let Some(bytes) = &chunk {
+                pending.push(bytes);
+            } else if pending.start < pending.bytes.len() {
+                // A clean HTTP end also terminates the last JSON record.
+                pending.push(b"\n");
+            }
 
             while let Some((line, lossy)) = pending.next_line() {
                 let line = line.trim_end();
@@ -259,14 +263,14 @@ impl ClickHouseDb {
                 }
                 match header {
                     0 => {
-                        let names: Vec<String> =
-                            serde_json::from_str(line).context("parsing column names")?;
+                        let names: Vec<String> = serde_json::from_str(line)
+                            .map_err(|_| anyhow::anyhow!("invalid ClickHouse column names"))?;
                         out.columns = names.into_iter().map(|n| (n, String::new())).collect();
                         header = 1;
                     }
                     1 => {
-                        let types: Vec<String> =
-                            serde_json::from_str(line).context("parsing column types")?;
+                        let types: Vec<String> = serde_json::from_str(line)
+                            .map_err(|_| anyhow::anyhow!("invalid ClickHouse column types"))?;
                         for (i, t) in types.into_iter().enumerate() {
                             if let Some(c) = out.columns.get_mut(i) {
                                 c.1 = t;
@@ -280,7 +284,9 @@ impl ClickHouseDb {
                             break;
                         }
                         let vals: Vec<serde_json::Value> =
-                            serde_json::from_str(line).context("parsing result row")?;
+                            serde_json::from_str(line).map_err(|_| {
+                                anyhow::anyhow!("invalid ClickHouse row {}", out.rows.len() + 1)
+                            })?;
                         let mut cells: Vec<String> = vals.iter().map(render_cell).collect();
                         if !budget.accept(&mut cells, &mut out) {
                             out.truncated = true;
@@ -298,7 +304,7 @@ impl ClickHouseDb {
                     }
                 }
             }
-            if out.truncated {
+            if out.truncated || chunk.is_none() {
                 break;
             }
         }
@@ -312,6 +318,10 @@ impl ClickHouseDb {
             drop(cursor);
             out.cancel_error = self.confirm_kill(query_id).await;
             return Ok(out);
+        }
+
+        if header == 1 {
+            bail!("incomplete ClickHouse response: missing column types");
         }
 
         // A query that fails after it has started sending writes the

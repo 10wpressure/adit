@@ -35,6 +35,120 @@ fn run(dir: &std::path::Path, args: &[&str]) -> std::io::Result<std::process::Ou
         .output()
 }
 
+async fn clickhouse_reply(
+    body: &str,
+    split: usize,
+    args: &[&str],
+) -> anyhow::Result<std::process::Output> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let dir = fixture(&format!("ch-{}", addr.port()))?;
+    fs::write(
+        dir.join("adit/config.toml"),
+        format!("[profiles.fixture]\nbackend='clickhouse'\nurl='http://{addr}'\n"),
+    )?;
+    let args = ["query", "-p", "fixture", "--timeout", "3"]
+        .into_iter()
+        .chain(args.iter().copied())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let child = tokio::task::spawn_blocking(move || {
+        let out = run(&dir, &args.iter().map(String::as_str).collect::<Vec<_>>());
+        fs::remove_dir_all(dir)?;
+        out
+    });
+    let mut queries = 0;
+    let serve = async {
+        loop {
+            let (socket, _) = listener.accept().await?;
+            let mut conn = BufReader::new(socket);
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                anyhow::ensure!(conn.read_line(&mut line).await? > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = Some(n.trim().parse()?);
+                }
+            }
+            let mut sql = vec![0; length.context("request length")?];
+            conn.read_exact(&mut sql).await?;
+            let (reply, cut) =
+                if sql == b"SELECT value FROM system.settings WHERE name = 'readonly'" {
+                    ("[\"value\"]\n[\"String\"]\n[\"2\"]\n".as_bytes(), 0)
+                } else {
+                    assert_eq!(sql, b"SELECT 1");
+                    queries += 1;
+                    (body.as_bytes(), split)
+                };
+            conn.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    reply.len()
+                )
+                .as_bytes(),
+            )
+            .await?;
+            conn.write_all(&reply[..cut]).await?;
+            tokio::task::yield_now().await;
+            conn.write_all(&reply[cut..]).await?;
+        }
+    };
+    let out = tokio::select! {
+        output = child => output??,
+        error = serve => return error,
+    };
+    assert_eq!(queries, 1, "{out:?}");
+    Ok(out)
+}
+
+async fn malformed_clickhouse(body: &str, diagnostic: &str) -> anyhow::Result<()> {
+    let out = clickhouse_reply(body, body.len() - 1, &["--batch", "SELECT 1; SELECT 2"]).await?;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    for stream in [&out.stdout, &out.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains("private-marker"));
+    }
+    let doc: Value = serde_json::from_slice(&out.stdout)?;
+    let err = &doc["statements"][0]["error"];
+    assert!(
+        err["code"].is_null()
+            && err["message"]
+                .as_str()
+                .is_some_and(|s| s.contains(diagnostic)),
+        "{doc}"
+    );
+    assert_eq!(doc["statements"][1]["error"]["code"], "adit:not-run");
+    Ok(())
+}
+
+#[tokio::test]
+async fn clickhouse_finishes_the_last_record_once() -> anyhow::Result<()> {
+    let body = "[\"id\"]\n[\"String\"]\n[\"1\"]\n[\"й\"]";
+    for split in [1, body.len() - 3, body.len()] {
+        let out = clickhouse_reply(body, split, &["SELECT 1"]).await?;
+        assert!(out.status.success(), "{out:?}");
+        let doc: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(doc["rows"], json!([["1"], ["й"]]));
+        assert_eq!(doc["truncated"], false);
+    }
+    let csv = clickhouse_reply(body, 9, &["-f", "csv", "SELECT 1"]).await?;
+    assert_eq!(csv.stdout, "id\n1\nй\n".as_bytes());
+    for empty in ["", "[\"id\"]\n[\"String\"]"] {
+        let out = clickhouse_reply(empty, 0, &["SELECT 1"]).await?;
+        assert!(out.status.success(), "{out:?}");
+    }
+    malformed_clickhouse("[\"id\"]\n", "missing column types").await?;
+    malformed_clickhouse(
+        "[\"id\"]\n[\"String\"]\n[\"1\"]\n[\"private-marker",
+        "row 2",
+    )
+    .await
+}
+
 #[test]
 fn cli_write_flag_respects_a_read_only_group() -> anyhow::Result<()> {
     let dir = fixture("access")?;

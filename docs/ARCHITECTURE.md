@@ -151,6 +151,12 @@ JSON document.
 and types, followed by positional rows. This works for arbitrary SQL
 whose return type is unknown at compile time.
 
+A clean HTTP end terminates the last JSON record even without a newline.
+An empty body is valid for commands. A result with no rows still needs
+both header records. An incomplete header or invalid record fails the
+statement and stops the batch. Cancellation and result limits can stop
+the reader before it sees the end.
+
 - Disable client compression for this text stream. Escape literal `?`
   as `??` before passing SQL through the client's placeholder parser.
 - Set `output_format_json_quote_decimals=1` and request quoted 64-bit
