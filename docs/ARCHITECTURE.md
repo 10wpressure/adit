@@ -155,7 +155,14 @@ A clean HTTP end terminates the last JSON record even without a newline.
 An empty body is valid for commands. A result with no rows still needs
 both header records. An incomplete header or invalid record fails the
 statement and stops the batch. Cancellation and result limits can stop
-the reader before it sees the end.
+the reader before it sees the end. Type and row counts must match the
+number of column names. Width errors give counts without cell values.
+
+ClickHouse 25.8 can encode a late exception as a one-cell JSON array,
+indistinguishable from a log entry. Adit sets
+`http_write_exception_in_output_format=0` and rejects overrides in
+`SETTINGS`. The driver reports exceptions outside JSON. If the 25.8
+marker and message arrive separately, Adit handles the frame across reads.
 
 - Disable client compression for this text stream. Escape literal `?`
   as `??` before passing SQL through the client's placeholder parser.

@@ -614,7 +614,33 @@ async fn clickhouse_output_format() -> Result<String> {
             && entries[2]["columns"] == serde_json::json!([{"name": "v", "type": "String"}]),
         "{result}"
     );
-    Ok("rejects incompatible output formats and keeps valid results in the batch".into())
+    let log = "Code: 62. DB::Exception: sample log text";
+    let sql = format!(
+        "SELECT '{log}' AS entry; \
+         SELECT arrayJoin(['{log}', 'ok', '{log}']); \
+         SELECT throwIf(number = 5000, 'boom') FROM numbers(10000) SETTINGS max_block_size = 100; \
+         SELECT 1 SETTINGS max_threads = 1, http_write_exception_in_output_format = 1; \
+         SELECT 2"
+    );
+    let out = run(&sql, true).await;
+    let result: serde_json::Value = serde_json::from_str(&out.data)?;
+    let entries = &result["statements"];
+    ensure!(
+        out.code == query::QUERY_FAILED
+            && result["failed"] == 2
+            && entries[0]["rows"] == serde_json::json!([[log]])
+            && entries[1]["rows"] == serde_json::json!([[log], ["ok"], [log]])
+            && entries[2]["error"]["code"] == "395"
+            && entries[3]["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("managed by Adit"))
+            && entries[4]["rows"] == serde_json::json!([["2"]]),
+        "unexpected ClickHouse batch response: {result}"
+    );
+    Ok(
+        "rejects incompatible formats, preserves log text and recovers after late exceptions"
+            .into(),
+    )
 }
 
 async fn query_database() -> Result<String> {

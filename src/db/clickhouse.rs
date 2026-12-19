@@ -13,6 +13,7 @@ pub struct ClickHouseDb {
     access: Access,
 }
 
+const EXCEPTION_SETTING: &str = "http_write_exception_in_output_format";
 const RESULT_FORMAT: &str = "JSONCompactEachRowWithNamesAndTypes";
 
 #[derive(Debug)]
@@ -20,11 +21,7 @@ pub(super) struct UnsupportedFormat(String);
 
 impl std::fmt::Display for UnsupportedFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "ClickHouse output FORMAT {} is incompatible with Adit. Remove the FORMAT clause or use {RESULT_FORMAT}",
-            self.0
-        )
+        f.write_str(&self.0)
     }
 }
 
@@ -33,7 +30,9 @@ impl std::error::Error for UnsupportedFormat {}
 async fn check_output_format(client: &Client, sql: &str) -> Result<()> {
     if !sql
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|word| word.eq_ignore_ascii_case("FORMAT"))
+        .any(|word| {
+            word.eq_ignore_ascii_case("FORMAT") || word.eq_ignore_ascii_case(EXCEPTION_SETTING)
+        })
     {
         return Ok(());
     }
@@ -52,7 +51,24 @@ async fn check_output_format(client: &Client, sql: &str) -> Result<()> {
         .filter_map(|line| line.strip_prefix("FORMAT "))
         .find(|format| !format.trim_matches('`').eq_ignore_ascii_case(RESULT_FORMAT))
     {
-        return Err(UnsupportedFormat(format.to_owned()).into());
+        return Err(UnsupportedFormat(format!(
+            "ClickHouse output FORMAT {format} is incompatible with Adit. Remove the FORMAT clause or use {RESULT_FORMAT}"
+        )).into());
+    }
+    if formatted
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("SETTINGS "))
+        .any(|settings| {
+            settings.split(", ").any(|pair| {
+                pair.split_once(" = ")
+                    .is_some_and(|(key, _)| key == EXCEPTION_SETTING)
+            })
+        })
+    {
+        return Err(UnsupportedFormat(format!(
+            "ClickHouse {EXCEPTION_SETTING} is managed by Adit. Remove it from SETTINGS"
+        ))
+        .into());
     }
     Ok(())
 }
@@ -92,6 +108,8 @@ impl ClickHouseDb {
             .with_password(password)
             // text formats are not LZ4 framed; compression breaks fetch_bytes
             .with_compression(Compression::None)
+            // Keep late exceptions outside JSON so a log message is always data.
+            .with_setting(EXCEPTION_SETTING, "0")
             // without these, Decimal arrives as a JSON number and loses
             // precision through f64
             .with_setting("output_format_json_quote_decimals", "1")
@@ -232,6 +250,7 @@ impl ClickHouseDb {
         let mut budget = super::Budget::default();
         let mut pending = LineBuf::default();
         let mut header = 0usize;
+        let mut exception = false;
 
         loop {
             let chunk = tokio::select! {
@@ -261,6 +280,18 @@ impl ClickHouseDb {
                 if line.is_empty() {
                     continue;
                 }
+                // The driver detects a whole exception in one chunk. In 25.8
+                // the marker and the error line can arrive in separate reads.
+                if exception {
+                    if line.starts_with("Code: ") && line.contains(". DB::") {
+                        return Err(clickhouse::error::Error::BadResponse(line.to_owned()).into());
+                    }
+                    bail!("invalid ClickHouse exception frame");
+                }
+                if line == "__exception__" {
+                    exception = true;
+                    continue;
+                }
                 match header {
                     0 => {
                         let names: Vec<String> = serde_json::from_str(line)
@@ -271,36 +302,23 @@ impl ClickHouseDb {
                     1 => {
                         let types: Vec<String> = serde_json::from_str(line)
                             .map_err(|_| anyhow::anyhow!("invalid ClickHouse column types"))?;
-                        for (i, t) in types.into_iter().enumerate() {
-                            if let Some(c) = out.columns.get_mut(i) {
-                                c.1 = t;
-                            }
+                        if types.len() != out.columns.len() {
+                            bail!(
+                                "ClickHouse header: expected {} types, got {}",
+                                out.columns.len(),
+                                types.len()
+                            );
+                        }
+                        for (column, ty) in out.columns.iter_mut().zip(types) {
+                            column.1 = ty;
                         }
                         header = 2;
                     }
                     _ => {
-                        if out.rows.len() >= ROW_CAP {
-                            out.truncated = true;
+                        decode_row(line, lossy, &mut out, &mut budget)?;
+                        if out.truncated {
                             break;
                         }
-                        let vals: Vec<serde_json::Value> =
-                            serde_json::from_str(line).map_err(|_| {
-                                anyhow::anyhow!("invalid ClickHouse row {}", out.rows.len() + 1)
-                            })?;
-                        let mut cells: Vec<String> = vals.iter().map(render_cell).collect();
-                        if !budget.accept(&mut cells, &mut out) {
-                            out.truncated = true;
-                            break;
-                        }
-                        if lossy {
-                            for (i, v) in vals.iter().enumerate() {
-                                if v.to_string().contains('\u{FFFD}') {
-                                    out.mark_not_text(i);
-                                }
-                            }
-                        }
-                        let nulls = (0..vals.len()).filter(|&i| vals[i].is_null()).collect();
-                        out.push_row(cells, nulls);
                     }
                 }
             }
@@ -324,19 +342,8 @@ impl ClickHouseDb {
             bail!("incomplete ClickHouse response: missing column types");
         }
 
-        // A query that fails after it has started sending writes the
-        // exception into the stream as one more row. Without this, five
-        // thousand good rows and a failure read as a successful result
-        // of five thousand and one — the error disguised as data, which
-        // is worse than an error.
-        if !out.truncated
-            && let Some(why) = out
-                .rows
-                .last()
-                .and_then(|r| exception(r, out.columns.len()))
-        {
-            return Err(clickhouse::error::Error::BadResponse(why.to_owned()))
-                .with_context(|| format!("the query failed after {} rows", out.rows.len() - 1));
+        if exception {
+            bail!("incomplete ClickHouse exception frame");
         }
 
         Ok(out)
@@ -479,20 +486,41 @@ const KIND: &str =
 /// the view's storage, not something anyone named, so it is not offered.
 const NOT_INNER: &str = "NOT startsWith(name, '.inner')";
 
-/// Is this trailing row `ClickHouse`'s exception rather than data?
-///
-/// Two signals, because neither alone is enough. `JSONCompactEachRow`
-/// gives every data row exactly as many cells as there are columns, so a
-/// different count is already malformed — but a one-column query's
-/// exception has one cell and matches by arity. The text pattern covers
-/// that, and is only ever consulted for the *last* row of a finished
-/// stream, so a cell that merely contains this text is still read as the
-/// data it is.
-fn exception(cells: &[String], columns: usize) -> Option<&str> {
-    let odd = cells.len() != columns;
-    let looks =
-        cells.len() == 1 && cells[0].starts_with("Code: ") && cells[0].contains("DB::Exception");
-    (odd || looks).then(|| cells.first().map(String::as_str))?
+fn decode_row(
+    line: &str,
+    lossy: bool,
+    out: &mut QueryResult,
+    budget: &mut super::Budget,
+) -> Result<()> {
+    if out.rows.len() >= ROW_CAP {
+        out.truncated = true;
+        return Ok(());
+    }
+    let vals: Vec<serde_json::Value> = serde_json::from_str(line)
+        .map_err(|_| anyhow::anyhow!("invalid ClickHouse row {}", out.rows.len() + 1))?;
+    if vals.len() != out.columns.len() {
+        bail!(
+            "ClickHouse row {}: expected {} cells, got {}",
+            out.rows.len() + 1,
+            out.columns.len(),
+            vals.len()
+        );
+    }
+    let mut cells: Vec<String> = vals.iter().map(render_cell).collect();
+    if !budget.accept(&mut cells, out) {
+        out.truncated = true;
+        return Ok(());
+    }
+    if lossy {
+        for (i, v) in vals.iter().enumerate() {
+            if v.to_string().contains('\u{FFFD}') {
+                out.mark_not_text(i);
+            }
+        }
+    }
+    let nulls = (0..vals.len()).filter(|&i| vals[i].is_null()).collect();
+    out.push_row(cells, nulls);
+    Ok(())
 }
 
 /// The stream's bytes, cut into lines before they become text.
@@ -658,45 +686,5 @@ mod stream_tests {
         assert!(!r.truncated);
         assert!(!r.cancelled);
         assert!(r.rows.is_empty(), "a zero-row result carried {:?}", r.rows);
-    }
-}
-
-#[cfg(test)]
-mod late_error_tests {
-    use super::exception;
-
-    /// What `ClickHouse` actually sends, measured 2026-10-03: five
-    /// thousand rows, then the exception as row five thousand and one.
-    #[test]
-    fn an_exception_row_is_not_data() {
-        let row = ["Code: 395. DB::Exception: boom: while executing ...".to_string()];
-        assert!(
-            exception(&row, 2).is_some(),
-            "a one-cell row in a two-column result"
-        );
-
-        // and for a one-column query, where the arity matches
-        let row = ["Code: 395. DB::Exception: boom".to_string()];
-        assert!(
-            exception(&row, 1).is_some(),
-            "the text is the only signal here"
-        );
-    }
-
-    /// The text is only ever consulted for the last row of a finished
-    /// stream, but a cell that merely looks like one must still be data
-    /// when the shape is right.
-    #[test]
-    fn data_that_mentions_an_exception_is_still_data() {
-        let two: [String; 2] = ["a".into(), "b".into()];
-        assert!(exception(&two, 2).is_none());
-        let one: [String; 1] = ["42".into()];
-        assert!(exception(&one, 1).is_none());
-        // a real value that happens to carry the words
-        let looks: [String; 2] = ["see Code: 1".into(), "DB::Exception".into()];
-        assert!(
-            exception(&looks, 2).is_none(),
-            "two cells in a two-column result is a row"
-        );
     }
 }

@@ -126,6 +126,50 @@ async fn malformed_clickhouse(body: &str, diagnostic: &str) -> anyhow::Result<()
 }
 
 #[tokio::test]
+async fn clickhouse_checks_every_record_width() -> anyhow::Result<()> {
+    let header = "[\"id\",\"id\"]\n[\"String\",\"Nullable(String)\"]\n";
+    let row = "[\"ok\",null]\n";
+    let out = clickhouse_reply(&format!("{header}{row}"), 4, &["SELECT 1"]).await?;
+    let doc: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(doc["rows"], json!([["ok", null]]));
+    assert_eq!(doc["columns"][0]["name"], "id");
+    assert_eq!(doc["columns"][1]["name"], "id");
+    for (types, count) in [("[]", 0), ("[\"String\",\"private-marker\"]", 2)] {
+        malformed_clickhouse(
+            &format!("[\"id\"]\n{types}"),
+            &format!("expected 1 types, got {count}"),
+        )
+        .await?;
+    }
+    for (bad, count) in [
+        ("[]", 0),
+        ("[\"private-marker\"]", 1),
+        ("[\"private-marker\",1,2]", 3),
+    ] {
+        for i in 0..3 {
+            let body = format!("{header}{}{bad}\n{}", row.repeat(i), row.repeat(2 - i));
+            malformed_clickhouse(
+                &body,
+                &format!("row {}: expected 2 cells, got {count}", i + 1),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn clickhouse_error_frame_is_outside_json() -> anyhow::Result<()> {
+    let body =
+        "[\"id\"]\n[\"String\"]\n[\"ok\"]\n__exception__\r\nCode: 395. DB::Exception: boom\n";
+    let out = clickhouse_reply(body, body.len() - 3, &["SELECT 1"]).await?;
+    assert_eq!(out.status.code(), Some(1));
+    let doc: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(doc["error"]["code"], "395");
+    malformed_clickhouse("__exception__\r\n", "incomplete ClickHouse exception").await
+}
+
+#[tokio::test]
 async fn clickhouse_finishes_the_last_record_once() -> anyhow::Result<()> {
     let body = "[\"id\"]\n[\"String\"]\n[\"1\"]\n[\"й\"]";
     for split in [1, body.len() - 3, body.len()] {
