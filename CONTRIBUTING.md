@@ -38,6 +38,8 @@ These commands replace hooks at the corresponding paths.
 
 Run the two offline fuzz tests with the existing development feature.
 Each target mutates 10,000 synthetic inputs and reports its elapsed time.
+The SQL target also builds a valid batch per seed and checks splitting,
+cursor placement and selections against the original statement ranges.
 
 ```sh
 cargo test --locked --features dev --lib fuzz_ -- --ignored --nocapture

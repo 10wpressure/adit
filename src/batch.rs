@@ -891,49 +891,117 @@ mod tests {
                 }
                 assert_eq!(split(&sql, backend), spans, "{}", context());
             }
+            check_generated_batch(rng);
         });
     }
 
+    #[cfg(feature = "dev")]
+    fn check_generated_batch(rng: &mut rand::rngs::StdRng) {
+        use rand::{RngExt as _, seq::IndexedRandom as _};
+
+        let &(backend, fixtures) = DIALECTS.choose(rng).unwrap();
+        let tokens = ["é", "泰", "🦀", "'", ";", "--", "/*", "END", "\n"];
+        let mut text = String::from("';");
+        for _ in 0..rng.random_range(1..=12) {
+            text.push_str(tokens.choose(rng).unwrap());
+        }
+        let escaped = match backend {
+            Backend::MySql | Backend::ClickHouse if rng.random() => text.replace('\'', "\\'"),
+            _ => text.replace('\'', "''"),
+        };
+        let comment = match backend {
+            Backend::Postgres | Backend::ClickHouse if rng.random() => "/* outer /* ; */ ; */",
+            _ if rng.random() => "-- ;\n",
+            _ => "/* ; */",
+        };
+        let select = format!("SELECT {comment} '{escaped}'");
+        let body = match backend {
+            Backend::Postgres => {
+                format!("DO $tag$ BEGIN PERFORM '{escaped}'; PERFORM 2; END $tag$")
+            }
+            Backend::Sqlite => {
+                format!("CREATE TRIGGER t AFTER INSERT ON a BEGIN {select}; SELECT 2; END")
+            }
+            Backend::MySql => format!("BEGIN NOT ATOMIC BEGIN {select}; SELECT 2; END; END"),
+            Backend::ClickHouse => format!("SELECT length(('{escaped}'))"),
+        };
+        let statements = [select.as_str(), fixtures.choose(rng).unwrap(), &body];
+        let mut sql = String::new();
+        let mut ranges = Vec::new();
+        for statement in statements {
+            if !sql.is_empty() {
+                sql.push_str(GAPS.choose(rng).unwrap());
+            }
+            let start = sql.len();
+            sql.push_str(statement);
+            ranges.push(start..sql.len());
+        }
+        if rng.random() {
+            sql.push_str("; -- ;\n");
+        }
+        assert_eq!(split(&sql, backend), statements, "{backend:?}: {sql:?}");
+        assert!(
+            unsplittable(&sql, backend).is_none(),
+            "{backend:?}: {sql:?}"
+        );
+        for (range, statement) in ranges.into_iter().zip(statements) {
+            let inside = range.start + statement.rfind(';').unwrap();
+            for selection in [None, Some(range.clone())] {
+                assert_eq!(
+                    at_cursor(&sql, backend, inside, selection),
+                    Ok(Some(statement)),
+                    "{backend:?}: {sql:?}"
+                );
+            }
+            assert!(
+                at_cursor(&sql, backend, inside, Some(range.start..inside)).is_err(),
+                "{backend:?}: {sql:?}"
+            );
+        }
+    }
+
+    const GAPS: [&str; 3] = [";\n", "; /* boundary ; */ ; \t", "; -- boundary ;\n;"];
+
+    const DIALECTS: [(Backend, [&str; 3]); 4] = [
+        (
+            Backend::Postgres,
+            [
+                "SELECT $$é;泰$$",
+                "SELECT $body$α;🦀$body$",
+                "SELECT \"semi;colon\"",
+            ],
+        ),
+        (
+            Backend::Sqlite,
+            [
+                "CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT 'é;🦀'; SELECT 2; END",
+                "SELECT [semi;colon]",
+                "SELECT 'é'';泰'",
+            ],
+        ),
+        (
+            Backend::MySql,
+            [
+                "CREATE PROCEDURE p() BEGIN SELECT 'é;🦀'; SELECT 2; END",
+                "BEGIN NOT ATOMIC SELECT '泰;α'; SELECT 2; END",
+                "SELECT `semi;colon`",
+            ],
+        ),
+        (
+            Backend::ClickHouse,
+            [
+                "SELECT 'é;泰'",
+                "SELECT 1 /* α;🦀 */ + 2",
+                "SELECT `semi;colon`",
+            ],
+        ),
+    ];
     #[test]
     fn generated_batches_keep_known_statement_boundaries() {
-        let dialects = [
-            (
-                Backend::Postgres,
-                [
-                    "SELECT $$é;泰$$",
-                    "SELECT $body$α;🦀$body$",
-                    "SELECT \"semi;colon\"",
-                ],
-            ),
-            (
-                Backend::Sqlite,
-                [
-                    "CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT 'é;🦀'; SELECT 2; END",
-                    "SELECT [semi;colon]",
-                    "SELECT 'é'';泰'",
-                ],
-            ),
-            (
-                Backend::MySql,
-                [
-                    "CREATE PROCEDURE p() BEGIN SELECT 'é;🦀'; SELECT 2; END",
-                    "BEGIN NOT ATOMIC SELECT '泰;α'; SELECT 2; END",
-                    "SELECT `semi;colon`",
-                ],
-            ),
-            (
-                Backend::ClickHouse,
-                [
-                    "SELECT 'é;泰'",
-                    "SELECT 1 /* α;🦀 */ + 2",
-                    "SELECT `semi;colon`",
-                ],
-            ),
-        ];
-        for (backend, statements) in dialects {
+        for (backend, statements) in DIALECTS {
             for first in statements {
                 for second in statements {
-                    for gap in [";\n", "; /* boundary ; */ ; \t", "; -- boundary ;\n;"] {
+                    for gap in GAPS {
                         for tail in ["", "; /* trailing comment ; */\n"] {
                             let sql = format!("  {first}{gap}{second}{tail}");
                             let second_start = 2 + first.len() + gap.len();
