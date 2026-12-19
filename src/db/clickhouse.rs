@@ -566,6 +566,45 @@ impl LineBuf {
 mod tests {
     #[cfg(feature = "dev")]
     #[test]
+    #[ignore = "measure one synthetic ClickHouse record in a fresh process"]
+    fn wide_record_probe() -> Result<()> {
+        let size = std::env::var("ADIT_PROBE_CHUNK")?.parse::<usize>()?;
+        let unfinished = std::env::var_os("ADIT_PROBE_UNFINISHED").is_some();
+        let mut row = format!("[\"{}", "泰".repeat(87_381));
+        if !unfinished {
+            row.push_str("\"]\n");
+        }
+        let mut pending = LineBuf::default();
+        let mut out = QueryResult {
+            columns: vec![("v".into(), "String".into())],
+            ..Default::default()
+        };
+        let mut budget = crate::db::Budget::default();
+        let start = std::time::Instant::now();
+        for chunk in row.as_bytes().chunks(size) {
+            pending.push(chunk);
+            while let Some((line, lossy)) = pending.next_line() {
+                decode_row(&line, lossy, &mut out, &mut budget)?;
+            }
+        }
+        eprintln!(
+            "chunk={size} unfinished={unfinished} elapsed={:?}",
+            start.elapsed()
+        );
+        assert!(!out.truncated);
+        if unfinished {
+            assert_eq!(out.rows.len(), 0);
+            assert_eq!(pending.bytes.len(), row.len());
+        } else {
+            assert_eq!(out.rows.len(), 1);
+            assert_eq!(out.truncated_cells, [(0, 0)]);
+            assert!(out.rows[0][0].starts_with(&"泰".repeat(crate::db::CELL_CAP / 3)));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "dev")]
+    #[test]
     #[ignore = "opt-in ClickHouse line framing fuzz test"]
     fn fuzz_clickhouse_line_framing() {
         use rand::RngExt as _;
