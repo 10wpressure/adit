@@ -135,6 +135,16 @@ pub fn parse(args: &[String]) -> Option<Result<Args, String>> {
     Some(parse_rest(&args[2..]))
 }
 
+pub(crate) fn unknown_option(option: &str, help: &str) -> String {
+    if matches!(option.split('=').next(), Some("--password" | "--pass")) {
+        return "adit never takes a password on the command line — it would be in your \
+                shell history and the process table. Use password_command or \
+                password_env in the profile."
+            .into();
+    }
+    format!("unknown option {option:?}\n\n{help}")
+}
+
 fn parse_rest(rest: &[String]) -> Result<Args, String> {
     let mut profile = None;
     let mut database = None;
@@ -180,19 +190,8 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
             "--allow-writes" => allow_writes = true,
             "--batch" => batch = true,
             "-h" | "--help" => return Err(HELP.to_string()),
-            // a credential on the command line lands in the shell history
-            // and the process table, so refusing is friendlier than
-            // ignoring: the caller learns where it should have gone
-            "--password" | "--pass" => {
-                return Err(
-                    "adit never takes a password on the command line — it would be in your \
-                     shell history and the process table. Use password_command or \
-                     password_env in the profile."
-                        .into(),
-                );
-            }
             other if other.starts_with('-') && other.len() > 1 => {
-                return Err(format!("unknown option {other:?}\n\n{HELP}"));
+                return Err(unknown_option(other, HELP));
             }
             other => {
                 if literal.is_some() {

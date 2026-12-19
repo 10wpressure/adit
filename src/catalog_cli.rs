@@ -104,7 +104,7 @@ fn parse_rest(command: &str, rest: &[String]) -> Result<Args, String> {
             }
             "-h" | "--help" => return Err(HELP.to_string()),
             other if other.starts_with('-') && other.len() > 1 => {
-                return Err(format!("unknown option {other:?}\n\n{HELP}"));
+                return Err(crate::query::unknown_option(other, HELP));
             }
             other if command == "describe" && table.is_none() => table = Some(other.to_string()),
             other => return Err(format!("unexpected {other:?}\n\n{HELP}")),

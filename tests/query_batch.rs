@@ -185,3 +185,25 @@ fn csv_stdout_has_only_the_encoded_records() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn rejected_password_options_do_not_echo_the_value() -> anyhow::Result<()> {
+    let dir = fixture("password")?;
+    let secret = "canary-do-not-log";
+    for cmd in ["query", "profiles", "tables", "describe"] {
+        for flag in ["--password", "--pass"] {
+            let joined = format!("{flag}={secret}");
+            for args in [vec![cmd, flag, secret], vec![cmd, &joined]] {
+                let out = run(&dir, &args)?;
+                assert_eq!(out.status.code(), Some(3));
+                assert_eq!(out.stdout.as_slice(), b"");
+                let err = String::from_utf8(out.stderr)?;
+                assert!(err.contains("password_command") && !err.contains(secret));
+            }
+        }
+        let other = run(&dir, &[cmd, "--bogus"])?;
+        assert!(String::from_utf8(other.stderr)?.contains("--bogus"));
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
