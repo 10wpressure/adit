@@ -160,6 +160,40 @@ fn headless_values_do_not_trigger_global_actions() -> anyhow::Result<()> {
 }
 
 #[test]
+fn ambiguous_compound_batch_is_rejected_before_credentials() -> anyhow::Result<()> {
+    let dir = fixture("compound")?;
+    fs::write(
+        dir.join("adit/config.toml"),
+        r#"[profiles.fixture]
+backend = "mysql"
+url_command = ": > invoked; exit 1"
+"#,
+    )?;
+    let out = run(
+        &dir,
+        &[
+            "query",
+            "-p",
+            "fixture",
+            "--batch",
+            "BEGIN NOT ATOMIC END IF; SELECT 1",
+        ],
+    )?;
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let error = &serde_json::from_slice::<Value>(&out.stdout)?["error"];
+    assert_eq!(error["code"], "adit:usage");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("none of this was run")
+    );
+    assert!(!dir.join("invoked").exists());
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn empty_sql_is_a_usage_error_before_connecting() -> anyhow::Result<()> {
     let dir = fixture("empty")?;
     fs::write(

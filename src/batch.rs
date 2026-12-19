@@ -844,6 +844,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn generated_batches_keep_known_statement_boundaries() {
+        let dialects = [
+            (
+                Backend::Postgres,
+                [
+                    "SELECT $$é;泰$$",
+                    "SELECT $body$α;🦀$body$",
+                    "SELECT \"semi;colon\"",
+                ],
+            ),
+            (
+                Backend::Sqlite,
+                [
+                    "CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT 'é;🦀'; SELECT 2; END",
+                    "SELECT [semi;colon]",
+                    "SELECT 'é'';泰'",
+                ],
+            ),
+            (
+                Backend::MySql,
+                [
+                    "CREATE PROCEDURE p() BEGIN SELECT 'é;🦀'; SELECT 2; END",
+                    "BEGIN NOT ATOMIC SELECT '泰;α'; SELECT 2; END",
+                    "SELECT `semi;colon`",
+                ],
+            ),
+            (
+                Backend::ClickHouse,
+                [
+                    "SELECT 'é;泰'",
+                    "SELECT 1 /* α;🦀 */ + 2",
+                    "SELECT `semi;colon`",
+                ],
+            ),
+        ];
+        for (backend, statements) in dialects {
+            for first in statements {
+                for second in statements {
+                    for gap in [";\n", "; /* boundary ; */ ; \t", "; -- boundary ;\n;"] {
+                        for tail in ["", "; /* trailing comment ; */\n"] {
+                            let sql = format!("  {first}{gap}{second}{tail}");
+                            let second_start = 2 + first.len() + gap.len();
+                            assert_eq!(
+                                split(&sql, backend),
+                                [first, second],
+                                "{backend:?}: {sql:?}"
+                            );
+                            assert!(
+                                unsplittable(&sql, backend).is_none(),
+                                "{backend:?}: {sql:?}"
+                            );
+                            for (start, statement) in [(2, first), (second_start, second)] {
+                                for (offset, _) in statement.char_indices() {
+                                    assert_eq!(
+                                        at_cursor(&sql, backend, start + offset, None),
+                                        Ok(Some(statement)),
+                                        "{backend:?}: {sql:?} at {offset}",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for sql in ["", " \t; -- comment ;\n", "/* comment ; */;;"] {
+                assert!(split(sql, backend).is_empty(), "{backend:?}: {sql:?}");
+                assert_eq!(at_cursor(sql, backend, 0, None), Ok(None));
+            }
+        }
+    }
+
+    #[test]
     fn cursor_statement_boundaries_and_whole_selections() {
         let sql = "SELECT 'é;';\n\n-- next\nSELECT '東京';\n";
         let backend = Backend::Postgres;
