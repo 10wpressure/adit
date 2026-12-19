@@ -36,6 +36,42 @@ fn run(dir: &std::path::Path, args: &[&str]) -> std::io::Result<std::process::Ou
 }
 
 #[test]
+fn cli_write_flag_respects_a_read_only_group() -> anyhow::Result<()> {
+    let dir = fixture("access")?;
+    let path = dir.join("adit/config.toml");
+    let profile = fs::read_to_string(&path)?;
+    for (locked, allow_writes, writable) in [
+        (false, false, false),
+        (false, true, true),
+        (true, false, false),
+        (true, true, false),
+    ] {
+        fs::write(
+            &path,
+            format!("{profile}group = \"agent\"\n[groups.agent]\nread_only = {locked}\n"),
+        )?;
+        let mut args = vec!["query", "-p", "fixture"];
+        if allow_writes {
+            args.push("--allow-writes");
+        }
+        let sql = format!("CREATE TABLE probe_{locked}_{allow_writes} (id INTEGER)");
+        args.push(&sql);
+        let out = run(&dir, &args)?;
+        assert_eq!(
+            out.status.success(),
+            writable,
+            "locked={locked}, allow_writes={allow_writes}: {out:?}"
+        );
+        if !writable {
+            assert_eq!(out.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&out.stderr).contains("readonly"));
+        }
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn credential_errors_keep_commands_and_output_private() -> anyhow::Result<()> {
     let dir = fixture("helper")?;
     for cmd in [

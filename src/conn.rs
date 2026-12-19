@@ -1125,6 +1125,100 @@ mod tests {
     /// A read-only group is the stronger statement: not the profile's own
     /// `read_only = false`, not a session `␣r`, not anything else loosens it.
     #[test]
+    fn access_policy_matches_the_decision_table() {
+        use Access::{ReadOnly as Ro, ReadWrite as Rw};
+
+        // Columns are inherited, session read-only, session read-write.
+        // Production preserves configured read-only against a session write.
+        // Either lock replaces the entire row with read-only.
+        let rows = [
+            (DefaultAccess::ReadOnly, None, [Ro, Ro, Rw], [Ro, Ro, Ro]),
+            (
+                DefaultAccess::ReadOnly,
+                Some(true),
+                [Ro, Ro, Rw],
+                [Ro, Ro, Ro],
+            ),
+            (
+                DefaultAccess::ReadOnly,
+                Some(false),
+                [Rw, Ro, Rw],
+                [Rw, Ro, Rw],
+            ),
+            (DefaultAccess::ReadWrite, None, [Rw, Ro, Rw], [Rw, Ro, Rw]),
+            (
+                DefaultAccess::ReadWrite,
+                Some(true),
+                [Ro, Ro, Rw],
+                [Ro, Ro, Ro],
+            ),
+            (
+                DefaultAccess::ReadWrite,
+                Some(false),
+                [Rw, Ro, Rw],
+                [Rw, Ro, Rw],
+            ),
+        ];
+        for (default_access, read_only, normal, production) in rows {
+            for flags in 0..8 {
+                let [marked, group_lock, run_lock] = [1, 2, 4].map(|bit| flags & bit != 0);
+                let mut cfg = Config {
+                    default_access,
+                    ..Config::default()
+                };
+                cfg.groups.insert(
+                    "fixture".into(),
+                    Group {
+                        production: Some(marked),
+                        read_only: Some(group_lock),
+                    },
+                );
+                cfg.profiles.insert(
+                    "shop".into(),
+                    Profile {
+                        backend: Backend::Postgres,
+                        group: Some("fixture".into()),
+                        read_only,
+                        ..Profile::default()
+                    },
+                );
+                let mut reg = Registry::new(cfg);
+                if run_lock {
+                    reg = reg.read_only();
+                }
+                let expected = match (group_lock || run_lock, marked) {
+                    (true, _) => [Ro; 3],
+                    (false, true) => production,
+                    (false, false) => normal,
+                };
+                for (session, expected) in [None, Some(Ro), Some(Rw)].into_iter().zip(expected) {
+                    reg.session_access = session;
+                    let case = (
+                        default_access,
+                        read_only,
+                        marked,
+                        group_lock,
+                        run_lock,
+                        session,
+                    );
+                    assert_eq!(reg.access_for("shop"), expected, "{case:?}");
+                    let Ok(Prepared::Open(ticket)) = reg.prepare("shop/other", true) else {
+                        panic!("expected an open ticket for {case:?}");
+                    };
+                    assert_eq!(ticket.access, expected, "database override {case:?}");
+                    reg.pending.remove("shop/other");
+                    assert_eq!(
+                        reg.prepare_swap("shop", Rw).is_ok(),
+                        !(group_lock || run_lock),
+                        "explicit swap {case:?}"
+                    );
+                    reg.pending.remove("shop");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_read_only_group_cannot_be_loosened() {
         let mut r = grouped();
         assert_eq!(r.access_for("orders-live"), Access::ReadOnly);
@@ -1957,6 +2051,34 @@ mod lock_tests {
         );
         assert_eq!(closing.len(), 1, "the unwanted pool was not handed back");
         assert!(!reg.is_open("b"));
+    }
+
+    #[tokio::test]
+    async fn group_lock_rejects_a_pending_write_swap() {
+        let (mut cfg, _gate) = gated("group-lock", "read-write", None);
+        cfg.groups.insert(
+            "fixture".into(),
+            Group {
+                read_only: Some(false),
+                production: None,
+            },
+        );
+        cfg.profiles.get_mut("b").unwrap().group = Some("fixture".into());
+        let mut reg = Registry::new(cfg.clone());
+        let ticket = reg.prepare_swap("b", Access::ReadWrite).unwrap();
+        let group = cfg.groups.get_mut("fixture").unwrap();
+        group.read_only = Some(true);
+        reg.adopt(cfg).await;
+
+        let opened = Db::sqlite(&ticket.profile.url, ticket.access)
+            .await
+            .unwrap();
+        let (result, closing) = reg.commit(&ticket, Ok(opened));
+        assert!(result.is_err());
+        assert_eq!(closing.len(), 1);
+        close_each(closing).await;
+        assert!(reg.session_access().is_none());
+        assert_eq!(reg.acquire("b").await.unwrap().access(), Access::ReadOnly);
     }
 
     /// A switch back to a connection whose access swap is under way gets
