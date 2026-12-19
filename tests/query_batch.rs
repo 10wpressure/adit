@@ -1,13 +1,18 @@
 #![cfg(unix)]
 
-use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    process::Command,
+};
 
 use anyhow::Context;
 use serde_json::{Value, json};
 
 fn fixture(tag: &str) -> anyhow::Result<std::path::PathBuf> {
     let dir = std::env::temp_dir().join(format!("adit-query-{tag}-{}", std::process::id()));
-    fs::create_dir_all(dir.join("adit"))?;
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    fs::create_dir(dir.join("adit"))?;
     let database = dir.join("fixture.db");
     fs::File::create(&database)?;
     let config = dir.join("adit/config.toml");

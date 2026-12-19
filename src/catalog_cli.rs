@@ -408,14 +408,13 @@ async fn describe_foreign_keys(db: &Db, qualifier: &str, table: &str) -> anyhow:
         }
         value
     };
+    let keys = db.foreign_keys(qualifier, table).await?;
     let foreign_keys: Vec<_> =
-        db.foreign_keys(qualifier, table)
-            .await?
-            .into_iter()
+        keys.into_iter()
             .map(|key| {
-                let columns: Vec<_> = key.columns.into_iter().map(|(source, referenced)|
-            json!({ "source": source, "referenced": referenced })
-        ).collect();
+                let columns: Vec<_> = key.columns.into_iter().map(|(source, referenced)| {
+                json!({ "source": source, "referenced": referenced })
+            }).collect();
                 json!({
                     "name": key.name,
                     "source": relation(key.source),

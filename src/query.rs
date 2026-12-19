@@ -70,8 +70,8 @@ Read-only unless --allow-writes is given, whatever the profile says.
 or ClickHouse server for this invocation, including --batch.
 --timeout SECONDS sets the deadline per statement, including in --batch.
 The default is 30 seconds. Supply a whole number from 1 to 2147483.
---batch runs several statements in order, resolving the password once.
 Single queries and batches reject empty or comment-only input before connecting.
+--batch runs several statements in order, resolving the password once.
 It produces one JSON entry per statement. SQL errors allow the next
 statement to run. A client timeout or lost connection skips the rest.
 PostgreSQL, MySQL/MariaDB and SQLite share one connection for explicit
