@@ -85,8 +85,68 @@ async fn main() -> Result<()> {
         std::process::exit(code);
     }
 
-    let profile = flag(&args, "--profile").or_else(|| flag(&args, "-p"));
-    let groups = flags(&args, &["-g", "--group"]);
+    // before `open`, which would otherwise spend its own deadline on a
+    // default profile pointing at the stopped stack
+    if std::env::args().any(|a| checks::NEEDS_STACK.contains(&a.as_str())) {
+        checks::stack_is_up().await?;
+    }
+    let dump_requested = args.iter().any(|a| a == "--dump");
+    // Diagnostics own their connections. Opening the user's profile can run a secret helper.
+    if !dump_requested {
+        if args.iter().any(|a| a == "--sqlite-check") {
+            return checks::sqlite_file::sqlite_check().await;
+        }
+        if args.iter().any(|a| a == "--cancel-check") {
+            // starts from ClickHouse because the first phases read
+            // system.processes; the Postgres and MySQL phases connect themselves
+            let ch = Db::clickhouse(checks::CH_URL, checks::dev_creds(), Access::ReadWrite).await?;
+            return checks::cancel::cancel_check(&ch).await;
+        }
+        if args.iter().any(|a| a == "--key-probe") {
+            let flags = flag(&args, "--key-probe")
+                .and_then(|a| a.parse().ok())
+                .unwrap_or(checks::key_probe::DEFAULT_FLAGS);
+            return checks::key_probe::key_probe(flags);
+        }
+        if args.iter().any(|a| a == "--switch-check") {
+            return checks::switch::switch_check().await;
+        }
+        if args.iter().any(|a| a == "--cross-engine-check") {
+            return checks::cross_engine::cross_engine_check().await;
+        }
+        if args.iter().any(|a| a == "--flood-one") {
+            let mut args = std::env::args().skip_while(|a| a != "--flood-one").skip(1);
+            let engine = args.next().unwrap_or_default();
+            let rows = args.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            let access = args.next().unwrap_or_default();
+            return checks::stream::flood_one(&engine, rows, &access).await;
+        }
+        if args.iter().any(|a| a == "--stream-check") {
+            return checks::stream::stream_check().await;
+        }
+        if args.iter().any(|a| a == "--query-check") {
+            return checks::query_cli::query_check().await;
+        }
+        if args.iter().any(|a| a == "--index-check") {
+            return checks::index::index_check().await;
+        }
+        if args.iter().any(|a| a == "--structure-check") {
+            return checks::structure::structure_check().await;
+        }
+        if args.iter().any(|a| a == "--readonly-check") {
+            return checks::read_only::read_only_check().await;
+        }
+    }
+    run_profile(&args, dump_requested, started).await
+}
+
+async fn run_profile(
+    args: &[String],
+    dump_requested: bool,
+    started: std::time::Instant,
+) -> Result<()> {
+    let profile = flag(args, "--profile").or_else(|| flag(args, "-p"));
+    let groups = flags(args, &["-g", "--group"]);
     // A floor for this run, not a remembered preference: a persisted
     // permission outlives the reason for it. There is no `--read-write` to
     // match it on purpose — loosening stays a deliberate keystroke on the
@@ -96,23 +156,13 @@ async fn main() -> Result<()> {
     // visual selection — a file rather than an argument, because a long
     // statement on argv is shell-quoting misery and lands in the process
     // table besides.
-    let initial_sql = match starting_sql(&args) {
+    let initial_sql = match starting_sql(args) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("adit: {}", adit::ui::whole(&e));
             std::process::exit(query::USAGE);
         }
     };
-    // before `open`, which would otherwise spend its own deadline on a
-    // default profile pointing at the stopped stack
-    if std::env::args().any(|a| checks::NEEDS_STACK.contains(&a.as_str())) {
-        checks::stack_is_up().await?;
-    }
-    let dump_requested = args.iter().any(|a| a == "--dump");
-    // The SQLite check creates its own database. Opening a profile can run a credential helper.
-    if !dump_requested && args.iter().any(|a| a == "--sqlite-check") {
-        return checks::sqlite_file::sqlite_check().await;
-    }
     let (reg, active, opened, mut settings) = open(profile.as_deref(), read_only, &groups).await?;
     // set here rather than inside `open`, which has four exits and no
     // business knowing about command-line flags
@@ -141,47 +191,6 @@ async fn main() -> Result<()> {
         };
         return dump(db).await;
     }
-    if std::env::args().any(|a| a == "--cancel-check") {
-        // starts from ClickHouse because the first phases read
-        // system.processes; the Postgres and MySQL phases connect themselves
-        let ch = Db::clickhouse(checks::CH_URL, checks::dev_creds(), Access::ReadWrite).await?;
-        return checks::cancel::cancel_check(&ch).await;
-    }
-    if std::env::args().any(|a| a == "--key-probe") {
-        let flags = flag(&args, "--key-probe")
-            .and_then(|a| a.parse().ok())
-            .unwrap_or(checks::key_probe::DEFAULT_FLAGS);
-        return checks::key_probe::key_probe(flags);
-    }
-    if std::env::args().any(|a| a == "--switch-check") {
-        return checks::switch::switch_check().await;
-    }
-    if std::env::args().any(|a| a == "--cross-engine-check") {
-        return checks::cross_engine::cross_engine_check().await;
-    }
-    if std::env::args().any(|a| a == "--flood-one") {
-        let mut args = std::env::args().skip_while(|a| a != "--flood-one").skip(1);
-        let engine = args.next().unwrap_or_default();
-        let rows = args.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-        let access = args.next().unwrap_or_default();
-        return checks::stream::flood_one(&engine, rows, &access).await;
-    }
-    if std::env::args().any(|a| a == "--stream-check") {
-        return checks::stream::stream_check().await;
-    }
-    if std::env::args().any(|a| a == "--query-check") {
-        return checks::query_cli::query_check().await;
-    }
-    if std::env::args().any(|a| a == "--index-check") {
-        return checks::index::index_check().await;
-    }
-    if std::env::args().any(|a| a == "--structure-check") {
-        return checks::structure::structure_check().await;
-    }
-    if std::env::args().any(|a| a == "--readonly-check") {
-        return checks::read_only::read_only_check().await;
-    }
-
     adit::ui::run(reg, &active, settings, db, opening_failed, started).await
 }
 

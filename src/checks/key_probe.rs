@@ -18,7 +18,7 @@
 //! would return the answer with the interesting part already discarded.
 
 use anyhow::Result;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -102,6 +102,7 @@ pub fn key_probe(flags: u8) -> Result<()> {
     println!("multiplexer — a multiplexer can swallow the alternates on the way.");
     println!();
 
+    anyhow::ensure!(std::io::stdin().is_terminal(), "key probe needs a terminal");
     let guard = Probe::start(flags)?;
     Probe::run();
     drop(guard);
