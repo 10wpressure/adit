@@ -34,6 +34,25 @@ changes with a local profile.
 reinstalls Adit in the background. Check `.git/adit-install.log` for failures.
 These commands replace hooks at the corresponding paths.
 
+## Fuzz tests
+
+Run the two offline fuzz tests with the existing development feature.
+Each target mutates 10,000 synthetic inputs and reports its elapsed time.
+
+```sh
+cargo test --locked --features dev --lib fuzz_ -- --ignored --nocapture
+```
+
+Replay the seed from a failure on the same revision. For example, replay
+seed 42 for the SQL splitter.
+
+```sh
+ADIT_FUZZ_SEED=42 cargo test --locked --features dev --lib fuzz_sql_statement_boundaries -- --ignored --nocapture
+```
+
+When a case fails, reduce the reported input and add it as an ordinary
+regression test.
+
 ## Publishing to crates.io
 
 The package is `adit-db`. The CLI and library are both named `adit`.

@@ -9,6 +9,9 @@ pub mod db;
 pub mod seed;
 pub mod ui;
 
+#[cfg(all(test, feature = "dev"))]
+mod fuzz_tests;
+
 ///  prints startup splits to stderr. Off by default, and
 /// never on the hot path — a target nobody measures is a wish.
 pub fn timing(label: &str, at: std::time::Duration) {

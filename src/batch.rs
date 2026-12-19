@@ -843,6 +843,57 @@ fn dollar_end(c: &[char], i: usize) -> usize {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "dev")]
+    #[test]
+    #[ignore = "opt-in SQL splitter fuzz test"]
+    fn fuzz_sql_statement_boundaries() {
+        let corpus: &[&[u8]] = &[
+            b"",
+            "SELECT 'é;🦀'; /* α */ SELECT 2".as_bytes(),
+            "SELECT $body$泰;é$body$".as_bytes(),
+            b"CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT 1; SELECT 2; END;",
+            b"CREATE PROCEDURE p() BEGIN IF (1) THEN SELECT 1; END IF; END;",
+            b"BEGIN NOT ATOMIC SELECT 1; SELECT 2; END;",
+        ];
+        let tokens: &[&[u8]] = &[b";", b"'", b"\"", b"--\n", b"/*", b"*/", b"$$", b"END"];
+        crate::fuzz_tests::cases(|seed, rng| {
+            let bytes = crate::fuzz_tests::mutate(rng, corpus, tokens);
+            let sql = String::from_utf8_lossy(&bytes);
+            for backend in [
+                Backend::Postgres,
+                Backend::Sqlite,
+                Backend::MySql,
+                Backend::ClickHouse,
+            ] {
+                let context = || format!("seed={seed}, backend={backend:?}, SQL={sql:?}");
+                let (pieces, _) = segments(&sql, backend);
+                let mut last_end = 0;
+                let mut spans = Vec::new();
+                for piece in pieces {
+                    let span = piece.span;
+                    assert!(
+                        last_end <= span.start && span.start <= piece.code_start,
+                        "{}",
+                        context()
+                    );
+                    assert!(
+                        piece.code_start < span.end && sql.is_char_boundary(piece.code_start),
+                        "{}",
+                        context()
+                    );
+                    last_end = span.end;
+                    let text = sql
+                        .get(span)
+                        .unwrap_or_else(|| panic!("{}", context()))
+                        .trim();
+                    assert_ne!(text, "", "{}", context());
+                    spans.push(text);
+                }
+                assert_eq!(split(&sql, backend), spans, "{}", context());
+            }
+        });
+    }
+
     #[test]
     fn generated_batches_keep_known_statement_boundaries() {
         let dialects = [

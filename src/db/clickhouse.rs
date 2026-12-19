@@ -526,6 +526,47 @@ impl LineBuf {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "dev")]
+    #[test]
+    #[ignore = "opt-in ClickHouse line framing fuzz test"]
+    fn fuzz_clickhouse_line_framing() {
+        use rand::RngExt as _;
+
+        let corpus: &[&[u8]] = &[
+            b"",
+            "[\"é\",\"🦀\"]\n[\"泰\"]\n".as_bytes(),
+            b"[\"\\n\",\"a\xffb\"]\n[\"partial",
+            b"\n[]\n\n",
+        ];
+        let tokens: &[&[u8]] = &[b"\n", b"\\n", b"\"", b"[", b"]", b"\xff", "🦀".as_bytes()];
+        crate::fuzz_tests::cases(|seed, rng| {
+            let bytes = crate::fuzz_tests::mutate(rng, corpus, tokens);
+            let expected: Vec<_> = bytes
+                .split_inclusive(|&byte| byte == b'\n')
+                .filter(|line| line.ends_with(b"\n"))
+                .map(|line| {
+                    (
+                        String::from_utf8_lossy(line).into_owned(),
+                        std::str::from_utf8(line).is_err(),
+                    )
+                })
+                .collect();
+            let mut buffer = LineBuf::default();
+            let mut got = Vec::new();
+            let mut remaining = bytes.as_slice();
+            while !remaining.is_empty() {
+                let width = rng.random_range(1..=remaining.len().min(12));
+                let (chunk, rest) = remaining.split_at(width);
+                remaining = rest;
+                buffer.push(chunk);
+                while let Some(line) = buffer.next_line() {
+                    got.push(line);
+                    assert!(got.len() <= expected.len(), "seed={seed}, input={bytes:?}");
+                }
+            }
+            assert_eq!(got, expected, "seed={seed}, input={bytes:?}");
+        });
+    }
 
     /// A line cut at every byte offset, multibyte characters included,
     /// reads back whole: the cut is the network's, never the text's.
