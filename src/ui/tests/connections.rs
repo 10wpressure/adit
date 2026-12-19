@@ -593,11 +593,7 @@ async fn only_loosening_production_asks_first() {
     a.active = "pg-prod".into();
     a.access = Access::ReadOnly;
     request_access(&mut a, &reg, &tx, Access::ReadWrite);
-    let q = a
-        .confirm
-        .as_ref()
-        .map(|c| c.question.clone())
-        .unwrap_or_default();
+    let q = a.confirm.as_ref().map_or_default(|c| c.question.clone());
     assert!(q.contains("PRODUCTION"), "no production warning: {q:?}");
     assert!(!a.busy, "it started reopening before asking");
 

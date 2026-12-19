@@ -283,12 +283,11 @@ pub(crate) fn parse_failure(
 ) -> anyhow::Error {
     let at = span
         .and_then(|s| text.get(..s.start))
-        .map(|before| {
+        .map_or_default(|before| {
             let line = before.matches('\n').count() + 1;
             let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
             format!(" at line {line}, column {column}")
-        })
-        .unwrap_or_default();
+        });
     let said = redact_quoted(message);
     let said = said.trim_end();
     // what is wrong first, then where, then the rest: a status line cuts

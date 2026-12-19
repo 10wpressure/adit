@@ -47,8 +47,7 @@ fn plain(code: KeyCode) -> KeyEvent {
 fn offered(a: &App) -> Vec<String> {
     a.menu
         .as_ref()
-        .map(|m| m.items.iter().map(|c| c.text.clone()).collect())
-        .unwrap_or_default()
+        .map_or_default(|m| m.items.iter().map(|c| c.text.clone()).collect())
 }
 
 #[test]

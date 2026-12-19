@@ -3,6 +3,7 @@
 //! wall-clock number that would differ on another machine.
 
 use super::*;
+use ratatui::{TerminalOptions, Viewport, backend::CrosstermBackend, layout::Rect};
 
 /// Regression guard. A `Min` constraint per column made ratatui's layout
 /// solver superlinear: 30 columns took 808 ms per frame and 40 never
@@ -94,6 +95,18 @@ fn the_window_follows_the_cursor() {
     assert_eq!(a.row, 99);
     assert!(a.row_offset <= 99 && 99 < a.row_offset + 10);
 }
+
+// Keep real escape sequences while measuring the same grid on hosts without a TTY.
+fn recording_terminal(tap: &Tap) -> Terminal<CrosstermBackend<Tap>> {
+    Terminal::with_options(
+        CrosstermBackend::new(tap.clone()),
+        TerminalOptions {
+            viewport: Viewport::Fixed(Rect::new(0, 0, 120, 36)),
+        },
+    )
+    .expect("backend")
+}
+
 /// Typing must not pay for the results pane.
 ///
 /// Both panes draw server-supplied text and so are re-sent whole rather
@@ -103,8 +116,6 @@ fn the_window_follows_the_cursor() {
 /// only when its own appearance changed.
 #[test]
 fn a_keystroke_does_not_redraw_the_results_pane() {
-    use ratatui::{Terminal, backend::CrosstermBackend};
-
     let r = QueryResult {
         columns: (0..12)
             .map(|i| (format!("col_{i}"), "String".into()))
@@ -116,7 +127,7 @@ fn a_keystroke_does_not_redraw_the_results_pane() {
     };
     let mut a = app_with(Focus::Editor, EditorMode::Insert, r);
     let tap = Tap::default();
-    let mut t = Terminal::new(CrosstermBackend::new(tap.clone())).expect("backend");
+    let mut t = recording_terminal(&tap);
 
     // the opening frame forces both panes; the keystroke after it pays once
     // to unmark them, which is the same cost as drawing them at all
@@ -146,8 +157,6 @@ fn a_keystroke_does_not_redraw_the_results_pane() {
 /// half of a replaced wide glyph stays on screen.
 #[test]
 fn a_changed_pane_is_still_re_sent() {
-    use ratatui::{Terminal, backend::CrosstermBackend};
-
     let r = QueryResult {
         columns: vec![("c".into(), "String".into())],
         rows: (0..200).map(|i| vec![format!("row {i}")]).collect(),
@@ -155,7 +164,7 @@ fn a_changed_pane_is_still_re_sent() {
     };
     let mut a = app_with(Focus::Results, EditorMode::Normal, r);
     let tap = Tap::default();
-    let mut t = Terminal::new(CrosstermBackend::new(tap.clone())).expect("backend");
+    let mut t = recording_terminal(&tap);
     for _ in 0..3 {
         t.draw(|f| draw::draw(f, &mut a)).expect("warm");
     }

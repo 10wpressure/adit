@@ -418,8 +418,7 @@ impl Registry {
                 target: self
                     .profiles
                     .get(&name)
-                    .map(Profile::fingerprint)
-                    .unwrap_or_default(),
+                    .map_or_default(Profile::fingerprint),
                 group: group_of(&self.profiles, &self.groups, &name).map(|(g, settings)| {
                     GroupRow {
                         name: g.to_owned(),

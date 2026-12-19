@@ -463,7 +463,7 @@ async fn unanswering() -> Result<()> {
     .await?;
     let took = t0.elapsed();
     for (name, e) in [("postgres", pg), ("mysql", my)] {
-        let why = e.map(|e| format!("{e:#}")).unwrap_or_default();
+        let why = e.map_or_default(|e| format!("{e:#}"));
         ensure!(
             why.contains("timed out after 2s connecting to"),
             "{name}: an unanswering host said {why:?}"
@@ -506,7 +506,7 @@ async fn second_database() -> Result<()> {
     .await
     .err();
     for (name, e) in [("postgres", pg), ("mysql", my)] {
-        let why = e.map(|e| format!("{e:#}")).unwrap_or_default();
+        let why = e.map_or_default(|e| format!("{e:#}"));
         ensure!(
             why.contains(":15432/adit_missing") || why.contains(":13306/adit_missing"),
             "{name}: the error does not name the database being opened: {why:?}"
@@ -1045,19 +1045,16 @@ async fn empty() -> Result<String> {
         );
         let v: serde_json::Value = serde_json::from_str(&out.data)?;
         ensure!(v["row_count"] == 0, "{profile}: expected no rows: {v}");
-        let got: Vec<(String, String)> = v["columns"]
-            .as_array()
-            .map(|cs| {
-                cs.iter()
-                    .map(|c| {
-                        (
-                            c["name"].as_str().unwrap_or_default().to_string(),
-                            c["type"].as_str().unwrap_or_default().to_string(),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let got: Vec<(String, String)> = v["columns"].as_array().map_or_default(|cs| {
+            cs.iter()
+                .map(|c| {
+                    (
+                        c["name"].as_str().unwrap_or_default().to_string(),
+                        c["type"].as_str().unwrap_or_default().to_string(),
+                    )
+                })
+                .collect()
+        });
         ensure!(
             got.iter().map(|(n, _)| n.as_str()).eq(names),
             "{profile}: an empty result named its columns {got:?}, not {names:?}"
@@ -1080,14 +1077,11 @@ async fn empty() -> Result<String> {
         batch.batch = true;
         let out = query::execute(dev_config(), batch).await;
         let v: serde_json::Value = serde_json::from_str(&out.data)?;
-        let counts: Vec<usize> = v["statements"]
-            .as_array()
-            .map(|ss| {
-                ss.iter()
-                    .map(|s| s["columns"].as_array().map_or(0, Vec::len))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let counts: Vec<usize> = v["statements"].as_array().map_or_default(|ss| {
+            ss.iter()
+                .map(|s| s["columns"].as_array().map_or(0, Vec::len))
+                .collect()
+        });
         ensure!(
             counts == [names.len(), names.len()],
             "{profile}: batch entries had {counts:?} columns, not {}",
@@ -1136,8 +1130,7 @@ async fn nulls() -> Result<String> {
         let col = |i: usize| -> Vec<serde_json::Value> {
             v["rows"]
                 .as_array()
-                .map(|rows| rows.iter().map(|r| r[i].clone()).collect())
-                .unwrap_or_default()
+                .map_or_default(|rows| rows.iter().map(|r| r[i].clone()).collect())
         };
         ensure!(
             col(1) == [serde_json::Value::Null, "NULL".into(), "".into()],
@@ -1638,14 +1631,11 @@ async fn one_connection() -> Result<String> {
     };
     let cells = |out: &query::Outcome| -> Result<Vec<String>> {
         let v: serde_json::Value = serde_json::from_str(&out.data)?;
-        Ok(v["statements"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|s| s["rows"][0][0].as_str().unwrap_or_default().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default())
+        Ok(v["statements"].as_array().map_or_default(|a| {
+            a.iter()
+                .map(|s| s["rows"][0][0].as_str().unwrap_or_default().to_owned())
+                .collect()
+        }))
     };
     for (profile, id) in [
         ("pg-dev", "pg_backend_pid()"),

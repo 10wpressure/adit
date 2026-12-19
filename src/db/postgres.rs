@@ -291,8 +291,7 @@ impl PgDb {
             out.columns = (&mut *conn)
                 .prepare(AssertSqlSafe(sql.to_owned()).into_sql_str())
                 .await
-                .map(|s| super::columns_of(s.columns()))
-                .unwrap_or_default();
+                .map_or_default(|s| super::columns_of(s.columns()));
         }
         Ok(out)
     }
