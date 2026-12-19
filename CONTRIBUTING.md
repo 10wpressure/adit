@@ -34,6 +34,21 @@ changes with a local profile.
 reinstalls Adit in the background. Check `.git/adit-install.log` for failures.
 These commands replace hooks at the corresponding paths.
 
+## Dependency licenses
+
+Run the same check as CI after a dependency change.
+
+```sh
+cargo install cargo-deny --version 0.22.3 --locked
+cargo deny --locked --all-features check licenses
+```
+
+[deny.toml](deny.toml) covers the active graph across targets, including the
+macOS GUI, build tools and development features. An SPDX `OR` needs one
+permitted option. An `AND` needs all its terms. Review changes to the list,
+scope exceptions to an exact crate version and inspect bundled assets
+separately. Adit remains licensed under MIT or Apache-2.0.
+
 ## Changes and tests
 
 - Keep backend behavior in `src/db/`. Match the `Db` variants explicitly

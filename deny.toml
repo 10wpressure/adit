@@ -1,0 +1,14 @@
+# Check all target-specific dependencies, including the optional macOS GUI.
+[graph]
+all-features = true
+
+[licenses]
+allow = [
+    # Permissive code and public-domain dedications. Preserve attribution.
+    "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "ISC",
+    "BSD-2-Clause", "BSD-3-Clause", "0BSD", "BSL-1.0", "Zlib", "CC0-1.0",
+    # Include the terms for Unicode data and the root certificate list.
+    "Unicode-3.0", "CDLA-Permissive-2.0",
+    # File-level copyleft. Distribute corresponding covered source with binaries.
+    "MPL-2.0",
+]
