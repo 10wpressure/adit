@@ -180,12 +180,23 @@ async fn clickhouse_finishes_the_last_record_once() -> anyhow::Result<()> {
         assert_eq!(doc["truncated"], false);
     }
     let csv = clickhouse_reply(body, 9, &["-f", "csv", "SELECT 1"]).await?;
+    assert!(csv.status.success(), "{csv:?}");
     assert_eq!(csv.stdout, "id\n1\nй\n".as_bytes());
+    let batch = clickhouse_reply(body, 7, &["--batch", "SELECT 1"]).await?;
+    assert!(batch.status.success(), "{batch:?}");
+    let doc: Value = serde_json::from_slice(&batch.stdout)?;
+    assert_eq!(doc["failed"], 0);
+    assert_eq!(doc["statements"][0]["rows"], json!([["1"], ["й"]]));
     for empty in ["", "[\"id\"]\n[\"String\"]"] {
         let out = clickhouse_reply(empty, 0, &["SELECT 1"]).await?;
         assert!(out.status.success(), "{out:?}");
     }
     malformed_clickhouse("[\"id\"]\n", "missing column types").await?;
+    malformed_clickhouse(
+        "[\"id\"]\n\"private-marker\"",
+        "invalid ClickHouse column types",
+    )
+    .await?;
     malformed_clickhouse(
         "[\"id\"]\n[\"String\"]\n[\"1\"]\n[\"private-marker",
         "row 2",

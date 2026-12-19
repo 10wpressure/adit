@@ -155,8 +155,8 @@ A clean HTTP end terminates the last JSON record even without a newline.
 An empty body is valid for commands. A result with no rows still needs
 both header records. An incomplete header or invalid record fails the
 statement and stops the batch. Cancellation and result limits can stop
-the reader before it sees the end. Type and row counts must match the
-number of column names. Width errors give counts without cell values.
+the reader before it sees the end. Each column must have one type and
+one cell per row. Width errors give counts without cell values.
 
 ClickHouse 25.8 can encode a late exception as a one-cell JSON array,
 indistinguishable from a log entry. Adit sets
