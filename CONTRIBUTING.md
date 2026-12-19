@@ -34,6 +34,24 @@ changes with a local profile.
 reinstalls Adit in the background. Check `.git/adit-install.log` for failures.
 These commands replace hooks at the corresponding paths.
 
+## Publishing to crates.io
+
+The package is `adit-db`. The CLI and library are both named `adit`.
+Publishing makes the source archive public even if the repository is private.
+Use a clean checkout of the reviewed commit with green CI. Check the version
+in `Cargo.toml` and review the files Cargo will ship.
+
+```sh
+cargo package --list --locked
+cargo publish --dry-run --locked --registry crates-io
+```
+
+For the first release, verify your email on [crates.io](https://crates.io/me)
+and create a [short-lived token](https://crates.io/settings/tokens) with
+permission to publish a new crate. Enter it at the `cargo login` prompt.
+When ready to publish, run `cargo publish --locked --registry crates-io`.
+Each release needs a new version. See the [Cargo publishing guide](https://doc.rust-lang.org/cargo/reference/publishing.html).
+
 ## Dependency licenses
 
 Run the same check as CI after a dependency change.

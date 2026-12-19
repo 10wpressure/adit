@@ -531,6 +531,10 @@ mod tests {
     #[test]
     fn smoke_and_ci_run_the_same_checks() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        // Cargo marks source archives with VCS metadata. Only checkouts ship the CI files.
+        if root.join(".cargo_vcs_info.json").is_file() {
+            return;
+        }
         let read = |p: &str| std::fs::read_to_string(root.join(p)).expect(p);
         let normal = |what: &str| what.trim().trim_end_matches(['"', ',']).trim().to_owned();
 

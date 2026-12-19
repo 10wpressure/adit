@@ -1,17 +1,21 @@
 [package]
-name = "adit"
+name = "adit-db"
 version = "0.1.0"
 edition = "2024"
 # Minimum supported Rust version. The local mise pin is maintained separately.
 rust-version = "1.98"
 description = "SQL client for scripts and AI agents with JSON output, read-only defaults and a Vim-style terminal UI"
 repository = "https://github.com/10wpressure/adit"
-authors = ["Boris Kuznetsov <66515502+10wpressure@users.noreply.github.com>"]
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 keywords = ["sql", "cli", "tui", "database", "json"]
 categories = ["command-line-utilities", "database"]
-exclude = ["dev/", ".github/", ".scripts/"]
+include = [
+    "/src/**/*.rs", "/tests/*.rs",
+    "/examples/notices.rs", "/dev/notice-fallbacks.txt",
+    "/assets/demo.sql", "/docs/config.example.toml",
+    "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT",
+]
 # without this, adding a second binary makes `cargo run` ambiguous
 default-run = "adit"
 
@@ -21,6 +25,13 @@ default-run = "adit"
 [features]
 dev = ["dep:fake", "dep:rand"]
 gui = ["dep:gpui-kit", "tokio-util/rt"]
+
+[lib]
+name = "adit"
+
+[[bin]]
+name = "adit"
+path = "src/main.rs"
 
 [[bin]]
 name = "adit-gui"

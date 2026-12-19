@@ -47,7 +47,7 @@ fn graph(target: &str, binary: &str) -> Result<BTreeSet<String>> {
             .split_once('|')
             .context("cargo tree output")?;
         let (name, version) = package.split_once(" v").context("package version")?;
-        if name == "adit" {
+        if name == env!("CARGO_PKG_NAME") {
             continue;
         }
         let version = version.trim_end_matches(" (proc-macro)");

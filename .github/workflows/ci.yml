@@ -22,6 +22,7 @@ jobs:
       # Unit and process tests here run without database servers.
       # The `databases` job runs the server-backed checks.
       - run: cargo test --all-features
+      - run: cargo package --locked
 
   licenses:
     runs-on: ubuntu-latest
@@ -57,7 +58,7 @@ jobs:
     # enforced, cancellation confirmed server-side, one structure view over
     # three catalogs, decimals surviving byte-identical — are not provable
     # without the servers. This job runs the same compose stack and the same
-    # checks a developer runs locally with `mise run smoke`; a test in
+    # checks a developer runs locally with `mise run smoke`. The test in
     # src/main.rs fails when the two lists differ.
     runs-on: ubuntu-latest
     steps:

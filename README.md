@@ -14,12 +14,20 @@ adit query -p shop 'select id, total from orders order by id limit 2'
 With the sample data below, the result includes `"rows": [["1", "19.99"], ["2", "4.50"]]`.
 Adit uses strings to preserve decimal precision and large integers.
 Scripts can [check for missing rows, shortened cells and decoding
-errors](docs/cli.md#reading-json-results) before using a result.
+errors](https://github.com/10wpressure/adit/blob/master/docs/cli.md#reading-json-results) before using a result.
 Empty or comment-only SQL exits with code 3 before connecting.
 
 ## Install
 
-Build from source with Rust 1.98 or later.
+Adit requires Rust 1.98 or later to build. Once a release is on crates.io,
+install the `adit-db` package to get the `adit` command.
+
+```sh
+cargo install adit-db --locked
+adit --version
+```
+
+For the latest development version, build from GitHub.
 
 ```sh
 git clone https://github.com/10wpressure/adit.git
@@ -29,9 +37,8 @@ cargo install --path . --locked --bin adit
 
 ## Try the CLI
 
-From the repository root, run this example in a POSIX shell with `sqlite3`
-installed. It creates a temporary database and profile. Your usual config
-stays unchanged.
+Run this example in a POSIX shell with `sqlite3` installed. It creates a
+temporary database and profile. Your usual config stays unchanged.
 
 ```sh
 (
@@ -41,7 +48,10 @@ stays unchanged.
   trap 'rm -f "$sample/shop.db" "$sample/adit/config.toml"; rmdir "$sample/adit" "$sample"' EXIT
   export XDG_CONFIG_HOME="$sample"
   mkdir "$sample/adit"
-  sqlite3 "$sample/shop.db" < assets/demo.sql
+  sqlite3 "$sample/shop.db" <<'SQL'
+CREATE TABLE orders (id INTEGER PRIMARY KEY, total TEXT);
+INSERT INTO orders VALUES (1, '19.99'), (2, '4.50');
+SQL
   cat > "$sample/adit/config.toml" <<EOF
 [profiles.shop]
 backend = "sqlite"
@@ -80,8 +90,8 @@ password_env = "SHOP_PASSWORD"
 and a writable profile. Use a database account with restricted privileges
 for production access.
 
-See the [example config](docs/config.example.toml) for password commands,
-groups and other engines. The [CLI reference](docs/cli.md) covers batches,
+See the [example config](https://github.com/10wpressure/adit/blob/master/docs/config.example.toml) for password commands,
+groups and other engines. The [CLI reference](https://github.com/10wpressure/adit/blob/master/docs/cli.md) covers batches,
 timeouts, output limits and exit codes.
 
 ## Explore tables interactively
@@ -89,16 +99,18 @@ timeouts, output limits and exit codes.
 Run `adit --demo` to open the sample data without a profile or server.
 Expand `main` and press Enter on `orders` to preview the table.
 
-![Adit showing a SQLite query and seven orders in the terminal](docs/demo.png)
+![Adit showing a SQLite query and seven orders in the terminal](https://github.com/10wpressure/adit/blob/master/docs/demo.png?raw=true)
 
 Use `adit -p shop` to open a configured profile. Press Space in Normal
-mode for shortcuts. See the [terminal guide](docs/tui.md) for editing,
+mode for shortcuts. See the [terminal guide](https://github.com/10wpressure/adit/blob/master/docs/tui.md) for editing,
 sessions and exports.
 
 ### Desktop client for macOS
 
+The optional desktop client ships in the same crate.
+
 ```sh
-cargo install --path . --locked --features gui --bin adit-gui
+cargo install adit-db --locked --features gui --bin adit-gui
 adit-gui
 ```
 
@@ -108,6 +120,6 @@ and press ⌘C to copy them.
 
 ## Project
 
-[Contributing](CONTRIBUTING.md) · [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md)
+[Contributing](https://github.com/10wpressure/adit/blob/master/CONTRIBUTING.md) · [Architecture](https://github.com/10wpressure/adit/blob/master/docs/ARCHITECTURE.md) · [Security](https://github.com/10wpressure/adit/blob/master/SECURITY.md)
 
-Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Licensed under [MIT](https://github.com/10wpressure/adit/blob/master/LICENSE-MIT) or [Apache-2.0](https://github.com/10wpressure/adit/blob/master/LICENSE-APACHE), at your option.
