@@ -777,6 +777,9 @@ mod tests {
             assert_eq!(doc["failed"], 4);
             let entries = doc["statements"].as_array().unwrap();
             assert_eq!(entries.len(), sql.len());
+            for (entry, statement) in entries.iter().zip(&sql) {
+                assert_eq!(entry["sql"], *statement);
+            }
             assert_eq!(entries[0]["error"]["code"], "47");
             assert_eq!(requests[..2], sql[..2]);
             assert_eq!(requests.len(), if stop == "SELECT slow" { 3 } else { 2 });
@@ -788,9 +791,9 @@ mod tests {
                     "{why}"
                 );
             }
-            for i in 2..4 {
-                assert_eq!(entries[i]["sql"], sql[i]);
-                assert_eq!(entries[i]["error"]["code"], NotRun::CODE);
+            for entry in &entries[2..] {
+                assert_eq!(entry["error"]["code"], NotRun::CODE);
+                assert!(entry.get("rows").is_none());
             }
         }
         Ok(())
@@ -1030,6 +1033,114 @@ mod tests {
     /// The claim the project is built on, at the one place it would be
     /// easiest to lose: a JSON number is a double, and this value is not
     /// representable as one.
+    #[test]
+    fn generated_result_rows_preserve_positions_and_exact_values() -> anyhow::Result<()> {
+        use serde_json::{Value, json};
+
+        // Grid text, whether SQL NULL, and the expected CSV field.
+        let cells = [
+            ("NULL", true, "NULL"),
+            ("NULL", false, "NULL"),
+            ("", false, ""),
+            ("é,🦀", false, "\"é,🦀\""),
+            ("\"quote\"", false, "\"\"\"quote\"\"\""),
+            ("a\nb", false, "\"a\nb\""),
+            ("9223372036854775807", false, "9223372036854775807"),
+            (
+                "123456789.123456789012345678",
+                false,
+                "123456789.123456789012345678",
+            ),
+        ];
+        let columns = vec![
+            ("same".into(), "text".into()),
+            ("same".into(), "decimal".into()),
+        ];
+        for left in cells {
+            for right in cells {
+                let nulls = [left, right]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, cell)| cell.1.then_some(i))
+                    .collect();
+                let r = QueryResult {
+                    columns: columns.clone(),
+                    rows: vec![vec![left.0.into(), right.0.into()]],
+                    nulls: vec![nulls],
+                    ..QueryResult::default()
+                };
+                let value = |(text, null, _)| if null { Value::Null } else { json!(text) };
+                let json: Value = serde_json::from_str(&render(&r, Format::Json))?;
+                assert_eq!(
+                    json["columns"],
+                    json!([
+                        {"name":"same","type":"text"}, {"name":"same","type":"decimal"}
+                    ])
+                );
+                assert_eq!(
+                    json["rows"],
+                    json!([[value(left), value(right)]]),
+                    "{left:?}, {right:?}"
+                );
+                assert_eq!(json["row_count"], 1);
+                assert_eq!(
+                    render(&r, Format::Csv),
+                    format!("same,same\n{},{}\n", left.2, right.2)
+                );
+                assert_eq!(adit::ui::csv::null_caveat(&r).is_some(), left.1 || right.1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retained_results_keep_loss_metadata_after_serialization() -> anyhow::Result<()> {
+        use serde_json::{Value, json};
+
+        for retained in [false, true] {
+            for cancelled in [false, true] {
+                let mut r = result();
+                r.cancelled = cancelled;
+                r.cancel_error = cancelled.then(|| "confirmation unavailable".into());
+                r.truncated = !cancelled;
+                if retained {
+                    r.rows[0] = vec!["cut…[truncated]".into(), String::new()];
+                    r.truncated_cells = vec![(0, 0)];
+                } else {
+                    r.rows.clear();
+                }
+                r.unreadable = vec![(0, 1), (1, 0)];
+                let json: Value = serde_json::from_str(&render(&r, Format::Json))?;
+                let (rows, truncated_cells, unreadable) = if retained {
+                    (
+                        json!([["cut…[truncated]", null]]),
+                        json!([[0, 0]]),
+                        json!([[0, 1]]),
+                    )
+                } else {
+                    (json!([]), json!([]), json!([]))
+                };
+                assert_eq!(json["rows"], rows);
+                assert_eq!(json["row_count"], usize::from(retained));
+                assert_eq!(json["truncated_cells"], truncated_cells);
+                assert_eq!(json["unreadable_cells"], unreadable);
+                assert_eq!(json["truncated"], !cancelled);
+                assert_eq!(json["cancelled"], cancelled);
+                assert_eq!(json["cancel_error"], json!(r.cancel_error));
+                assert_ne!(json["caveats"], json!([]));
+                assert_eq!(
+                    render(&r, Format::Csv),
+                    if retained {
+                        "id,money\ncut…[truncated],\n"
+                    } else {
+                        "id,money\n"
+                    }
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn json_keeps_a_decimal_exactly_by_keeping_it_a_string() {
         let out = render(&result(), Format::Json);
