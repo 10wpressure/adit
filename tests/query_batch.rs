@@ -30,28 +30,50 @@ fn run(dir: &std::path::Path, args: &[&str]) -> std::io::Result<std::process::Ou
 }
 
 #[test]
-fn empty_batch_is_a_usage_error_before_connecting() -> anyhow::Result<()> {
-    let dir = fixture("empty-batch")?;
+fn empty_sql_is_a_usage_error_before_connecting() -> anyhow::Result<()> {
+    let dir = fixture("empty")?;
+    fs::write(
+        dir.join("adit/config.toml"),
+        r#"[profiles.fixture]
+backend = "sqlite"
+url_command = ": > invoked; echo $PWD/fixture.db"
+"#,
+    )?;
     let sql = dir.join("empty.sql");
     fs::write(&sql, "-- a comment\n; /* another comment */ ;\n")?;
-    let args = [
-        "query",
-        "-p",
-        "fixture",
-        "--batch",
-        "--file",
-        sql.to_str().context("SQL file path")?,
-    ];
-    let with_database = run(&dir, &args);
-    fs::remove_file(dir.join("fixture.db"))?;
-    let without_database = run(&dir, &args);
-    fs::remove_dir_all(&dir)?;
-
-    for output in [with_database?, without_database?] {
-        let doc: Value = serde_json::from_slice(&output.stdout)?;
-        assert_eq!(output.status.code(), Some(3), "{doc}");
-        assert_eq!(doc["error"]["code"], "adit:usage");
+    let marker = dir.join("invoked");
+    for batch in [false, true] {
+        for source in ["empty.sql", "-"] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_adit"));
+            cmd.current_dir(&dir)
+                .env("XDG_CONFIG_HOME", &dir)
+                .args(["query", "-p", "fixture"]);
+            if batch {
+                cmd.arg("--batch");
+            }
+            let out = cmd
+                .args(["--file", source])
+                .stdin(fs::File::open(&sql)?)
+                .output()?;
+            assert_eq!(out.status.code(), Some(3));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout)?["error"]["code"],
+                "adit:usage"
+            );
+            assert!(!marker.try_exists()?);
+        }
     }
+    let out = Command::new(env!("CARGO_BIN_EXE_adit"))
+        .current_dir(&dir)
+        .env("XDG_CONFIG_HOME", &dir)
+        .args(["query", "-p", "fixture", "SELECT 1 WHERE FALSE"])
+        .output()?;
+    assert!(marker.try_exists()? && out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout)?["rows"],
+        json!([])
+    );
+    fs::remove_dir_all(dir)?;
     Ok(())
 }
 

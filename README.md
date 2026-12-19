@@ -15,6 +15,7 @@ With the sample data below, the result includes `"rows": [["1", "19.99"], ["2", 
 Adit uses strings to preserve decimal precision and large integers.
 Scripts can [check for missing rows, shortened cells and decoding
 errors](docs/cli.md#reading-json-results) before using a result.
+Empty or comment-only SQL exits with code 3 before connecting.
 
 ## Install
 

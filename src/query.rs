@@ -71,7 +71,7 @@ or ClickHouse server for this invocation, including --batch.
 --timeout SECONDS sets the deadline per statement, including in --batch.
 The default is 30 seconds. Supply a whole number from 1 to 2147483.
 --batch runs several statements in order, resolving the password once.
-It requires at least one SQL statement.
+Single queries and batches reject empty or comment-only input before connecting.
 It produces one JSON entry per statement. SQL errors allow the next
 statement to run. A client timeout or lost connection skips the rest.
 PostgreSQL, MySQL/MariaDB and SQLite share one connection for explicit
@@ -612,11 +612,11 @@ async fn outcome(
         return Outcome::failed(USAGE, USAGE_FAILURE, why);
     }
     let statements = batch::split(&sql, backend);
-    if args.batch && statements.is_empty() {
+    if statements.is_empty() {
         return Outcome::failed(
             USAGE,
             USAGE_FAILURE,
-            "the batch contains no SQL statements".into(),
+            "the input contains no SQL statements".into(),
         );
     }
     if !args.batch && statements.len() > 1 {
