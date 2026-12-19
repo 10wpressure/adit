@@ -1667,8 +1667,8 @@ mod access_tests {
     /// recorded. The old pool was closed and the choice made before the
     /// new one was tried, so a failure left nothing open, a UI holding a
     /// closed pool, and the choice in force for profiles opened later.
-    /// The file is moved away so the new open fails while the old pool,
-    /// whose connection already holds it, would still answer.
+    /// Hide the file only during the swap. Even a healthy old pool may
+    /// open another SQLite handle for the follow-up query.
     #[tokio::test]
     async fn a_failed_access_swap_keeps_the_old_connection() {
         for (from, to) in [
@@ -1680,13 +1680,12 @@ mod access_tests {
             let mut reg = Registry::new(cfg);
             let old = reg.acquire("p").await.expect("opens");
             old.query("SELECT 1").await.expect("answers");
-            std::fs::rename(
-                std::path::Path::new(&dir).join("probe.db"),
-                std::path::Path::new(&dir).join("moved.db"),
-            )
-            .expect("move the file");
+            let file = std::path::Path::new(&dir).join("probe.db");
+            let moved = file.with_file_name("moved.db");
+            std::fs::rename(&file, &moved).expect("move the file");
 
             let swapped = reg.reopen_with("p", to).await;
+            std::fs::rename(&moved, &file).expect("restore the file");
             let answers = old.query("SELECT 1").await;
             let still = reg.acquire("p").await;
             let session = reg.session_access();
