@@ -35,6 +35,27 @@ cd adit
 cargo install --path . --locked --bin adit
 ```
 
+## Agent skill
+
+The [adit-db skill](https://github.com/10wpressure/adit/tree/master/skills/adit-db)
+helps agents inspect schemas, run read-only queries and spot incomplete results.
+Install it separately from the CLI. Skip this step if you already have a
+personal skill named `adit-db`.
+
+Run these commands from the repository root for Codex. For Claude Code,
+replace `.agents` with `.claude` in the first line.
+
+```sh
+skills="$HOME/.agents/skills"
+mkdir -p "$skills" && mkdir "$skills/adit-db" &&
+  cp skills/adit-db/SKILL.md "$skills/adit-db/"
+```
+
+Start a new session and try a prompt with a profile you have configured.
+
+> Use adit-db on the shop profile. Check the orders schema and show the
+> first two order totals by ID. Tell me if any data was cut off.
+
 ## Try the CLI
 
 Run this example in a POSIX shell with `sqlite3` installed. It creates a
@@ -55,6 +76,7 @@ SQL
   cat > "$sample/adit/config.toml" <<EOF
 [profiles.shop]
 backend = "sqlite"
+group = "sample"
 url = "$sample/shop.db"
 EOF
   adit profiles

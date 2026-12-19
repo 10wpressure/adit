@@ -18,7 +18,7 @@ under `~/Library/Application Support/adit`. See the
 adit profiles
 adit tables -p shop
 adit describe -p shop orders
-adit query -p shop 'select id, status from orders order by id'
+adit query -p shop 'select id, total from orders order by id limit 2'
 ```
 
 `profiles` reads the config locally. It lists names, groups, backends,
@@ -99,8 +99,7 @@ process list. Keep sensitive literals out of shell history.
 
 ```sh
 adit query -p shop 'select count(*) as n from orders'
-printf '%s\n' 'select * from pending order by id' | adit query -p shop --file -
-adit query -p shop --timeout 90 -f csv --file report.sql
+printf '%s\n' 'select id, total from orders order by id' | adit query -p shop --timeout 90 -f csv --file -
 ```
 
 `--timeout` sets the deadline per statement in whole seconds from 1 to
@@ -113,7 +112,7 @@ retrying a write.
 ## Reading JSON results
 
 The default format is JSON. For the sample count above, `rows` is
-`[["7"]]` and `row_count` is `1`. Each row is an array in the order of
+`[["2"]]` and `row_count` is `1`. Each row is an array in the order of
 `columns`, whose entries have `name` and `type`. Match by position when
 column names repeat.
 
@@ -159,8 +158,8 @@ contains SQL NULL or has other caveats.
 
 ```sh
 adit query -p shop --batch --file - <<'SQL'
-select count(*) from customers;
 select count(*) from orders;
+select id, total from orders order by id limit 2;
 SQL
 ```
 
