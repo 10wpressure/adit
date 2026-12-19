@@ -60,12 +60,20 @@ warns on stderr in both JSON and CSV modes.
 JSON includes columns and indexes. CSV includes columns only. If any requested
 metadata was cut or unreadable, `describe` fails with exit 1.
 
-On
-MySQL and MariaDB, `adit describe -p shop orders --foreign-keys` selects a
-separate JSON view of outgoing foreign keys. Each entry lists the source
-and referenced tables and ordered column pairs. An empty `foreign_keys`
-array means no keys were visible to the account. Other engines return
-`adit:unsupported`.
+`adit describe -p shop orders --foreign-keys` returns JSON with `qualifier`,
+`table` and an array of outgoing `foreign_keys`. Each key has a `name`,
+`source` and `referenced` relations, and `columns` in constraint order.
+Each column pair has a `source` and a `referenced` name. An empty array
+means no outgoing keys were visible.
+
+- MySQL and MariaDB identify a relation by `database` and `table`.
+- PostgreSQL also returns `schema`. Use `--schema` for a literal table
+  name containing a dot.
+- SQLite uses the file's database qualifier (usually `main`). A key name
+  such as `sqlite:0` is the table's local pragma ID and can change after
+  rebuilding it. An omitted target list uses parent primary key order.
+  Unresolved pairs fail the command.
+- ClickHouse returns `adit:unsupported`.
 
 ### Selecting a database
 

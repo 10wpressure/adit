@@ -18,9 +18,8 @@ use crate::query::{
 };
 use adit::config::{Backend, Config};
 use adit::conn::{Registry, conn_key};
-use adit::db::{Access, Db, Kind, MySqlDb, QueryResult, Relation};
+use adit::db::{Access, Db, KeyTable, Kind, QueryResult, Relation};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub const HELP: &str = "\
@@ -29,13 +28,13 @@ adit profiles, tables, describe — the catalog without a terminal
     adit profiles [-g GROUP]... [-f json|csv]
     adit tables   [-g GROUP]... -p PROFILE [--database D] [--schema S] [-f json|csv]
     adit describe [-g GROUP]... -p PROFILE [--database D] [--schema S] TABLE [-f json|csv]
-    adit describe [-g GROUP]... -p PROFILE [--database D] TABLE --foreign-keys
+    adit describe [-g GROUP]... -p PROFILE [--database D] [--schema S] TABLE --foreign-keys
 
 profiles lists names, group, engine, read-only and production — never a url,
 a user or a secret. tables lists names with their kind and whether this role
 can read them. describe is the tree's s and S: columns, then indexes (JSON
 only; CSV has room for the columns alone). TABLE may be schema.table.
---foreign-keys lists outgoing declared keys on MySQL and MariaDB as JSON.
+--foreign-keys lists outgoing declared keys as JSON except on ClickHouse.
 --database opens that database on the profile's server. For SQLite it
 selects a qualifier within the profile's file. SQLite describe defaults
 to main if neither the command nor the profile supplies a qualifier.
@@ -175,11 +174,11 @@ async fn outcome(cfg: Config, args: Args) -> Outcome {
         Ok(selected) => selected,
         Err(e) => return Outcome::failed(USAGE, USAGE_FAILURE, adit::ui::whole(&e)),
     };
-    if matches!(args.command, Command::ForeignKeys(_)) && profile.backend != Backend::MySql {
+    if matches!(args.command, Command::ForeignKeys(_)) && profile.backend == Backend::ClickHouse {
         return Outcome::failed(
             QUERY_FAILED,
             "adit:unsupported",
-            "--foreign-keys is supported on MySQL and MariaDB".into(),
+            "--foreign-keys is unavailable on ClickHouse".into(),
         );
     }
     let home_database = profile.database.clone();
@@ -347,8 +346,8 @@ async fn describe(db: &Arc<Db>, args: &Args, table: &str, home_database: &str) -
             }
         },
     };
-    if let (Command::ForeignKeys(_), Db::MySql(mysql)) = (&args.command, db.as_ref()) {
-        return match describe_foreign_keys(mysql, &qualifier, &table).await {
+    if matches!(args.command, Command::ForeignKeys(_)) {
+        return match describe_foreign_keys(db, &qualifier, &table).await {
             Ok(data) => Outcome {
                 failure: None,
                 code: OK,
@@ -401,46 +400,30 @@ async fn describe(db: &Arc<Db>, args: &Args, table: &str, home_database: &str) -
     }
 }
 
-async fn describe_foreign_keys(
-    mysql: &MySqlDb,
-    qualifier: &str,
-    table: &str,
-) -> anyhow::Result<String> {
-    let result = mysql.foreign_key_columns(qualifier, table).await?;
-    result.check_metadata("foreign key")?;
-    anyhow::ensure!(
-        result.nulls.iter().all(Vec::is_empty),
-        "foreign key metadata is incomplete"
-    );
-    let mut keys = BTreeMap::new();
-    for row in result.rows {
-        let [
-            database,
-            table,
-            name,
-            column,
-            ref_database,
-            ref_table,
-            ref_column,
-        ] = <[String; 7]>::try_from(row)
-            .map_err(|_| anyhow::anyhow!("invalid foreign key metadata"))?;
-        keys.entry((database, table, name, ref_database, ref_table))
-            .or_insert_with(Vec::new)
-            .push(json!({ "source": column, "referenced": ref_column }));
-    }
-    let foreign_keys: Vec<_> = keys
-        .into_iter()
-        .map(
-            |((database, table, name, ref_database, ref_table), columns)| {
+async fn describe_foreign_keys(db: &Db, qualifier: &str, table: &str) -> anyhow::Result<String> {
+    let relation = |r: KeyTable| {
+        let mut value = json!({"database": r.database, "table": r.table});
+        if let Some(schema) = r.schema {
+            value["schema"] = Value::String(schema);
+        }
+        value
+    };
+    let foreign_keys: Vec<_> =
+        db.foreign_keys(qualifier, table)
+            .await?
+            .into_iter()
+            .map(|key| {
+                let columns: Vec<_> = key.columns.into_iter().map(|(source, referenced)|
+            json!({ "source": source, "referenced": referenced })
+        ).collect();
                 json!({
-                    "name": name,
-                    "source": { "database": database, "table": table },
-                    "referenced": { "database": ref_database, "table": ref_table },
+                    "name": key.name,
+                    "source": relation(key.source),
+                    "referenced": relation(key.referenced),
                     "columns": columns,
                 })
-            },
-        )
-        .collect();
+            })
+            .collect();
     Ok(serde_json::to_string_pretty(&json!({
         "qualifier": qualifier,
         "table": table,
@@ -719,8 +702,11 @@ mod tests {
         );
         assert_eq!(error_code(&out).as_deref(), Some(NOT_FOUND));
         let out = run(Command::ForeignKeys("orders".into()), None).await;
-        assert_eq!(out.code, QUERY_FAILED);
-        assert_eq!(error_code(&out).as_deref(), Some("adit:unsupported"));
+        assert_eq!(out.code, OK);
+        assert_eq!(
+            serde_json::from_str::<Value>(&out.data).unwrap()["foreign_keys"],
+            json!([])
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -758,6 +744,43 @@ mod tests {
             },
         );
         (cfg, dir)
+    }
+
+    #[tokio::test]
+    async fn sqlite_foreign_keys_keep_identity_and_resolve_implicit_pairs() -> anyhow::Result<()> {
+        let (mut cfg, dir) = lite("fk").await;
+        let db = Db::sqlite(&dir.join("l.db").to_string_lossy(), Access::ReadWrite).await?;
+        for ddl in [
+            "CREATE TABLE p (a UNIQUE, z UNIQUE, PRIMARY KEY (z, a))",
+            "CREATE TABLE [kid's] (b REFERENCES p(a), c REFERENCES p(z), d PRIMARY KEY, e REFERENCES [kid's](d), FOREIGN KEY(c, b) REFERENCES p)",
+            "CREATE TABLE broken (x REFERENCES p)",
+        ] {
+            db.query(ddl).await?;
+        }
+        db.close().await;
+        let fk = |table| run_args(&["describe", "-p", "lite", "--foreign-keys", table]);
+        let out = execute(cfg.clone(), fk("kid's")).await;
+        assert_eq!(out.code, OK, "{:?}", out.notes);
+        let doc: Value = serde_json::from_str(&out.data)?;
+        let keys = doc["foreign_keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 4);
+        for key in keys {
+            assert_eq!(key["source"], json!({"database": "main", "table": "kid's"}));
+            assert!(key["name"].as_str().unwrap().starts_with("sqlite:"));
+        }
+        assert!(keys.iter().any(|k| k["columns"]
+            == json!([
+                {"source":"c","referenced":"z"}, {"source":"b","referenced":"a"}
+            ])));
+        assert!(keys.iter().any(|k| k["referenced"] == k["source"]));
+        let broken = execute(cfg.clone(), fk("broken")).await;
+        assert_eq!(broken.code, QUERY_FAILED);
+        assert!(broken.notes.join(" ").contains("incomplete"));
+        cfg.profiles.get_mut("lite").unwrap().backend = Backend::ClickHouse;
+        let out = execute(cfg, fk("t")).await;
+        assert_eq!(error_code(&out).as_deref(), Some("adit:unsupported"));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[tokio::test]

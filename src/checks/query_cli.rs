@@ -1402,6 +1402,7 @@ async fn catalog_cap() -> Result<String> {
                 out.notes
             );
         }
+        postgres_foreign_keys(&db, &database).await?;
         db.close().await;
         anyhow::Ok(())
     }
@@ -1413,6 +1414,59 @@ async fn catalog_cap() -> Result<String> {
     checked?;
     cleanup?;
     Ok("PostgreSQL schema lists exactly the cap and flags one more".into())
+}
+
+// Reuse the catalog cap's disposable database to exercise a non-default connection.
+async fn postgres_foreign_keys(db: &adit::db::Db, database: &str) -> Result<()> {
+    use crate::catalog_cli::{self, Command};
+    use serde_json::json;
+
+    db.query("CREATE SCHEMA other").await?;
+    db.query("CREATE TABLE other.parent (a int UNIQUE, z int UNIQUE, PRIMARY KEY (z, a))")
+        .await?;
+    db.query(
+        r#"CREATE TABLE public."kid's" (id int PRIMARY KEY, b int, c int, d int,
+        CONSTRAINT first_fk FOREIGN KEY (b) REFERENCES other.parent(a),
+        CONSTRAINT pair_fk FOREIGN KEY (c,b) REFERENCES other.parent(z,a),
+        CONSTRAINT second_fk FOREIGN KEY (c) REFERENCES other.parent(z),
+        CONSTRAINT self_fk FOREIGN KEY (d) REFERENCES public."kid's"(id))"#,
+    )
+    .await?;
+    let describe = |schema: &str, table: &str| {
+        catalog_cli::execute(
+            dev_config(),
+            catalog_cli::Args {
+                command: Command::ForeignKeys(table.into()),
+                profile: Some("pg-dev".into()),
+                groups: Vec::new(),
+                database: Some(database.into()),
+                schema: Some(schema.into()),
+                format: Format::Json,
+            },
+        )
+    };
+    let out = describe("public", "kid's").await;
+    ensure!(out.code == query::OK, "{:?}", out.notes);
+    let doc: serde_json::Value = serde_json::from_str(&out.data)?;
+    let keys = doc["foreign_keys"]
+        .as_array()
+        .context("missing foreign keys")?;
+    ensure!(
+        keys.len() == 4
+            && keys[0]["columns"][0]["referenced"] == "a"
+            && keys[2]["columns"][0]["referenced"] == "z"
+            && keys[1]["name"] == "pair_fk"
+            && keys[1]["columns"]
+                == json!([{"source":"c","referenced":"z"},{"source":"b","referenced":"a"}])
+            && keys[1]["source"] == json!({"database":database, "schema":"public","table":"kid's"})
+            && keys[1]["referenced"]
+                == json!({"database":database, "schema":"other","table":"parent"})
+            && keys[3]["source"] == keys[3]["referenced"],
+        "unexpected PostgreSQL keys {doc}"
+    );
+    let out = describe("other", "parent").await;
+    ensure!(serde_json::from_str::<serde_json::Value>(&out.data)?["foreign_keys"] == json!([]));
+    Ok(())
 }
 
 async fn foreign_keys(url: &str) -> Result<String> {

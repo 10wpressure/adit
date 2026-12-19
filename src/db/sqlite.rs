@@ -265,6 +265,32 @@ impl SqliteDb {
         Ok((out, truncated))
     }
 
+    pub(super) async fn foreign_key_columns(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<QueryResult> {
+        // An omitted target list refers to the entire parent primary key in PK order.
+        // Leave unresolved pairs NULL so the caller rejects the whole result.
+        let sql = format!(
+            r#"WITH fk AS (
+                 SELECT *, count(*) OVER (PARTITION BY id) AS width
+                 FROM pragma_foreign_key_list({table}, {db})
+               )
+               SELECT {db}, {table}, 'sqlite:' || id, "from", {db}, "table",
+                      coalesce("to", (
+                        SELECT max(CASE WHEN pk = fk.seq + 1 THEN name END)
+                        FROM pragma_table_info(fk."table", {db}) WHERE pk > 0
+                        HAVING count(*) = fk.width
+                      ))
+               FROM fk ORDER BY id, seq"#,
+            table = literal(table),
+            db = literal(database)
+        );
+        self.query_cancellable(&sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
+            .await
+    }
+
     /// Indexes on one table.
     ///
     /// `origin` says where an index came from: `pk` for the implicit one

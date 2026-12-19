@@ -344,6 +344,32 @@ impl PgDb {
         self.databases_on_server().await
     }
 
+    pub(super) async fn foreign_key_columns(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> Result<QueryResult> {
+        let escape = |name: &str| name.replace('\\', "\\\\").replace('\'', "''");
+        let sql = format!(
+            "SELECT ns.nspname, src.relname, c.conname, a.attname,
+                    nt.nspname, dst.relname, b.attname
+             FROM pg_catalog.pg_constraint c
+             JOIN pg_catalog.pg_class src ON src.oid = c.conrelid
+             JOIN pg_catalog.pg_namespace ns ON ns.oid = src.relnamespace
+             JOIN pg_catalog.pg_class dst ON dst.oid = c.confrelid
+             JOIN pg_catalog.pg_namespace nt ON nt.oid = dst.relnamespace
+             CROSS JOIN LATERAL generate_subscripts(c.conkey, 1) AS pos(i)
+             LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = src.oid AND a.attnum = c.conkey[i]
+             LEFT JOIN pg_catalog.pg_attribute b ON b.attrelid = dst.oid AND b.attnum = c.confkey[i]
+             WHERE c.contype = 'f' AND ns.nspname::text = E'{}' AND src.relname::text = E'{}'
+             ORDER BY c.oid, i",
+            escape(schema),
+            escape(table)
+        );
+        self.query_cancellable(&sql, "", &CancellationToken::new(), super::QUERY_TIMEOUT)
+            .await
+    }
+
     /// Columns, types, nullability and key membership.
     ///
     /// The catalogs rather than `information_schema`: `format_type` gives
