@@ -50,8 +50,7 @@ pub fn scalar(oid: u32, b: &[u8]) -> Option<String> {
         1082 => date(i32::from_be_bytes(b.try_into().ok()?)),
         1083 => time(i64::from_be_bytes(b.try_into().ok()?)),
         1266 => timetz(b)?,
-        1114 => timestamp(i64::from_be_bytes(b.try_into().ok()?))?,
-        1184 => timestamptz(i64::from_be_bytes(b.try_into().ok()?))?,
+        1114 | 1184 => timestamp(i64::from_be_bytes(b.try_into().ok()?), oid == 1184)?,
         1186 => interval(b)?,
         869 | 650 => inet(b, oid == 650)?,
         829 | 774 => mac(b)?,
@@ -215,9 +214,8 @@ pub fn numeric(b: &[u8]) -> Option<String> {
     Some(out)
 }
 
-/// The calendar date `days` after 2000-01-01, worked out here rather than
-/// through chrono, whose years end at 262143: Postgres's run to 5874897
-/// and back to 4713 BC, which it writes with a ` BC` suffix and no year 0.
+/// Days from 2000-01-01. PostgreSQL dates extend to 5874897 AD and back
+/// to 4713 BC, with a ` BC` suffix and no year 0.
 fn date(days: i32) -> String {
     match days {
         i32::MAX => return "infinity".into(),
@@ -278,27 +276,18 @@ fn offset(east: i32) -> String {
     }
 }
 
-fn naive(micros: i64) -> Option<chrono::NaiveDateTime> {
-    let epoch = chrono::NaiveDate::from_ymd_opt(2000, 1, 1)?.and_hms_opt(0, 0, 0)?;
-    epoch.checked_add_signed(chrono::TimeDelta::microseconds(micros))
-}
-
-/// As the scalar path has always written it: chrono's `Display`.
-fn timestamp(micros: i64) -> Option<String> {
+fn timestamp(micros: i64, utc: bool) -> Option<String> {
     match micros {
-        i64::MAX => Some("infinity".into()),
-        i64::MIN => Some("-infinity".into()),
-        m => Some(naive(m)?.to_string()),
+        i64::MAX => return Some("infinity".into()),
+        i64::MIN => return Some("-infinity".into()),
+        _ => {}
     }
-}
-
-/// RFC 3339 in UTC, as the scalar path has always written it.
-fn timestamptz(micros: i64) -> Option<String> {
-    match micros {
-        i64::MAX => Some("infinity".into()),
-        i64::MIN => Some("-infinity".into()),
-        m => Some(naive(m)?.and_utc().to_rfc3339()),
-    }
+    let epoch = time::macros::datetime!(2000-01-01 0:00);
+    let value = epoch.checked_add(time::SignedDuration::microseconds(micros))?;
+    // Preserve the previous JSON null and caveat outside the supported range.
+    (-262_143..=262_142)
+        .contains(&value.year())
+        .then(|| super::datetime_text(value, utc))
 }
 
 /// The server's default `postgres` interval style, field for field: a
@@ -523,7 +512,7 @@ mod tests {
         assert_eq!(interval_of(90_000_000_000, 0, 0), "25:00:00");
     }
 
-    /// Against the server's own text, including past chrono's range and
+    /// Against the server's own text, including six-digit years and
     /// before year 1, which has no year 0.
     #[test]
     fn a_date_reads_across_the_whole_range() {

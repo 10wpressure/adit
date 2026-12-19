@@ -555,8 +555,8 @@ fn cell_to_string(row: &MySqlRow, i: usize, declared: &str) -> Option<String> {
     if is_bool && let Ok(v) = row.try_get::<bool, _>(i) {
         return Some(v.to_string());
     }
-    // TIME is a duration, -838:59:59 to 838:59:59, which chrono's
-    // NaiveTime cannot hold; MySqlTime can, and writes hours unpadded
+    // TIME is a duration, -838:59:59 to 838:59:59, so use MySqlTime,
+    // which writes hours unpadded.
     if declared.eq_ignore_ascii_case("time") {
         return row
             .try_get::<sqlx::mysql::types::MySqlTime, _>(i)
@@ -588,10 +588,10 @@ fn cell_to_string(row: &MySqlRow, i: usize, declared: &str) -> Option<String> {
         |r: &MySqlRow, i: usize| r.try_get::<bool, _>(i).map(|v| v.to_string()),
         |r: &MySqlRow, i: usize| r.try_get::<f64, _>(i).map(|v| v.to_string()),
         |r: &MySqlRow, i: usize| {
-            r.try_get::<chrono::NaiveDateTime, _>(i)
-                .map(|v| v.to_string())
+            r.try_get::<time::PlainDateTime, _>(i)
+                .map(|v| super::datetime_text(v, false))
         },
-        |r: &MySqlRow, i: usize| r.try_get::<chrono::NaiveDate, _>(i).map(|v| v.to_string()),
+        |r: &MySqlRow, i: usize| r.try_get::<time::Date, _>(i).map(|v| v.to_string()),
         |r: &MySqlRow, i: usize| r.try_get::<serde_json::Value, _>(i).map(|v| v.to_string()),
         |r: &MySqlRow, i: usize| r.try_get::<Vec<u8>, _>(i).map(|v| super::hex(&v)),
     ] {

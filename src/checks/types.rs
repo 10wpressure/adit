@@ -70,7 +70,7 @@ const PG: &[(&str, Expect)] = &[
     ),
     ("'NaN'::numeric", Server),
     ("'2026-01-01'::date", Server),
-    // past chrono's last year, and before year 1, which has no year 0
+    // Dates span a wider range than timestamps. PostgreSQL has no year 0.
     ("'300000-01-01'::date", Server),
     ("'0044-03-15 BC'::date", Server),
     ("'infinity'::timestamp", Server),
@@ -98,11 +98,22 @@ const PG: &[(&str, Expect)] = &[
     ("ARRAY[1.5::float8, 'NaN']", Is(r#"[1.5,"NaN"]"#)),
     ("ARRAY['2026-01-01'::date]", Is(r#"["2026-01-01"]"#)),
     // what adit wrote before this check existed, kept on purpose: a
-    // timestamp's fraction as chrono writes it, timestamptz as RFC 3339 in
+    // timestamp's fraction in groups of three digits, timestamptz as RFC 3339 in
     // UTC, json compacted with its keys in order
     (
         "'2026-01-01 12:00:00.5'::timestamp",
         Is("2026-01-01 12:00:00.500"),
+    ),
+    (
+        "'1999-12-31 23:59:59.999999'::timestamp",
+        Is("1999-12-31 23:59:59.999999"),
+    ),
+    ("'262142-12-31'::timestamp", Is("+262142-12-31 00:00:00")),
+    ("'262143-01-01'::timestamp", Unreadable),
+    ("'-infinity'::timestamptz", Server),
+    (
+        "'2000-01-01 00:00:00.000010+00'::timestamptz",
+        Is("2000-01-01T00:00:00.000010+00:00"),
     ),
     (
         "'2026-01-01 12:00:00+03'::timestamptz",
@@ -159,6 +170,11 @@ const MY: &[(&str, Expect)] = &[
     ("CAST(18446744073709551615 AS UNSIGNED)", Server),
     ("CAST('2026-01-01' AS DATE)", Server),
     ("CAST('2026-01-01 12:00:00' AS DATETIME)", Server),
+    (
+        "CAST('2026-01-01 01:02:03.5' AS DATETIME(6))",
+        Is("2026-01-01 01:02:03.500"),
+    ),
+    ("CAST('2026-01-01 01:02:03.000010' AS DATETIME(6))", Server),
     // compacted, as it always has been and as Postgres's is
     ("JSON_OBJECT('a', 1)", Is(r#"{"a":1}"#)),
     ("'text'", Server),
@@ -219,7 +235,7 @@ fn run(profile: &str, sql: String, allow_writes: bool) -> Args {
 }
 
 /// One value that cannot be read does not take the readable ones in its
-/// column with it: a timestamp past chrono's range, beside one inside it.
+/// column with it: a timestamp outside the supported range, beside one inside it.
 async fn mixed() -> Result<()> {
     let sql = "SELECT t FROM (VALUES ('2026-01-01'::timestamp), ('290000-01-01'::timestamp)) v(t)";
     let out = query::execute(dev_config(), run("pg-dev", sql.into(), false)).await;

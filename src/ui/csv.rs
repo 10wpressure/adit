@@ -132,7 +132,10 @@ pub fn caveats(r: &QueryResult) -> Vec<String> {
 /// A filename nobody has to invent, in the directory they ran adit from,
 /// which is where a file is easiest to find again.
 pub fn filename(profile: &str, ext: &str) -> String {
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    let (year, month, day) = now.to_calendar_date();
+    let (h, m, s) = now.to_hms();
+    let stamp = format!("{year:04}{:02}{day:02}-{h:02}{m:02}{s:02}", u8::from(month));
     let safe: String = profile
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })

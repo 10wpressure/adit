@@ -274,6 +274,27 @@ pub(crate) fn hex(b: &[u8]) -> String {
     hex_capped(b, (CELL_CAP - 2) / 2)
 }
 
+/// Keep SQL timestamps stable across drivers. Fractions use zero, three or
+/// six digits. Only PostgreSQL timestamptz is rendered as UTC.
+fn datetime_text(value: time::PlainDateTime, utc: bool) -> String {
+    use std::fmt::Write;
+
+    let (h, m, s, us) = value.as_hms_micro();
+    let sep = if utc { 'T' } else { ' ' };
+    let mut out = format!("{}{sep}{h:02}:{m:02}:{s:02}", value.date());
+    if us != 0 {
+        if us.is_multiple_of(1000) {
+            let _ = write!(out, ".{:03}", us / 1000);
+        } else {
+            let _ = write!(out, ".{us:06}");
+        }
+    }
+    if utc {
+        out.push_str("+00:00");
+    }
+    out
+}
+
 /// One connection opened directly, before any pool exists.
 ///
 /// sqlx's pool treats a refused connect as a server still starting up and
@@ -326,7 +347,7 @@ pub struct QueryResult {
     pub nulls: Vec<Vec<usize>>,
     /// `(row, column)` of each value adit could not read: a type it does
     /// not know, or one value of a known type it cannot represent, such as
-    /// a date past chrono's range. Per cell, so one bad value does not
+    /// a timestamp outside the supported range. Per cell, so one bad value does not
     /// take the readable rows of its column with it. The cells are empty
     /// rather than a placeholder that reads as data, are null in JSON, and
     /// a caveat names the column with the cast that fixes it. Apart from
