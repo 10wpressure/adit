@@ -187,8 +187,9 @@ a config that can execute commands. Unknown keys fail validation. Parse
 errors identify the location without echoing the line.
 
 Each credential field has one source. Helpers run via `sh -c` with
-stdin closed, a 60-second timeout and a 64 KiB output limit. A failed
-command can report stderr. Keep credentials on stdout only.
+stdin closed, a 60-second timeout and a 64 KiB stdout limit. Adit uses
+stderr to recognize GPG access errors. Helper failures report the reason
+or exit status without echoing the command or either stream.
 
 URL redaction removes user information and sensitive parameters.
 Connection errors are scrubbed before formatting, preserving the server

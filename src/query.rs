@@ -86,8 +86,7 @@ A failure prints its code and message on stderr, and with -f json also
 server's SQLSTATE or number, or one of adit's own — adit:usage (exit 3),
 adit:config (exit 2), adit:not-found (exit 1, describe of a missing table),
 adit:not-run (exit 1, a batch statement skipped after an uncertain outcome),
-adit:gpg-blocked (exit 2: GPG could not reach ~/.gnupg or its agent, as in
-a sandbox; the key is fine, rerun outside it). Only a command line adit
+adit:gpg-blocked (exit 2: GPG reported an access denial). Only a command line adit
 cannot parse is stderr alone: until it is read there is no -f to honour.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1074,13 +1073,10 @@ mod tests {
         assert_eq!(v["cancelled"], serde_json::Value::Bool(false));
     }
 
-    /// A sandboxed GPG is reported as that, with a code a caller can
-    /// branch on, and gpg's own lines kept as the detail rather than
-    /// leading with `No secret key`.
+    /// Callers can branch on the code without seeing raw helper output.
     #[test]
     fn a_blocked_gpg_has_a_code_and_one_line_of_its_own() {
-        let said = "secret command failed (exit status: 2): gpg: can't connect to the \
-                    gpg-agent: IPC connect call failed\ngpg: decryption failed: No secret key";
+        let said = "secret command failed (exit status: 2)";
         let e = anyhow::Error::new(adit::config::GpgBlocked { said: said.into() })
             .context("resolving profile orders-prod");
         let json = Outcome::server(CANNOT_CONNECT, &e, Format::Json);

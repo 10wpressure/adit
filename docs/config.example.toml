@@ -1,8 +1,8 @@
 # Copy to ~/.config/adit/config.toml and set permissions to 600.
 # The three active profiles use the disposable Docker stack in dev/.
 # Run `mise run up` from the repository root to start it.
-# The sample password is public. Use password_env or a secret manager
-# for your own databases. Configured commands run as your OS user.
+# The sample password is public. For agents, use password_command with
+# a password manager as shown below. Commands run as your OS user.
 
 default_access = "read-only"
 default_profile = "ch-dev"
@@ -57,7 +57,10 @@ password_command = "printf adit"
 # backend = "postgres"
 # url = "postgres://db.example.org:5432/shop?sslmode=verify-full"
 # user = "reader"
-# password_env = "SHOP_PASSWORD"
+# password_command = "gopass show -o db/shop"
+# For pass, replace the line above with the following. The entry must
+# contain just the password because pass prints the whole entry.
+# password_command = "pass show db/shop"
 
 # SQLite opens an existing file. Paths starting with ~/ are supported.
 #

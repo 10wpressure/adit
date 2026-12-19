@@ -25,6 +25,20 @@ A profile's own `read_only` setting can be changed interactively.
 Use `adit --read-only` to lock a TUI run. Only run write-refusal
 diagnostics against the [disposable fixtures](dev/README.md).
 
+## Agent credentials
+
+Configure [gopass](https://www.gopass.pw/) or [pass](https://www.passwordstore.org/)
+yourself using the [profile example](README.md#connect-to-a-database).
+Adit runs `password_command` via `sh -c` when connecting. Use a trusted
+executable and PATH. Never put a password in the command itself, a URL,
+the agent's environment or a prompt.
+
+An agent running as your user may be able to invoke the helper directly,
+change the config or use your unlocked GPG agent. For isolation, run Adit
+under a separate account behind a service that only accepts approved
+profiles and operations. Keep its config, environment, password store
+and GPG socket out of the agent's reach.
+
 ## Local state
 
 - Keep `config.toml` private (`chmod 600`). Anyone who can change a

@@ -97,20 +97,30 @@ id,total
 ## Connect to a database
 
 Add a profile to `~/.config/adit/config.toml` or
-`$XDG_CONFIG_HOME/adit/config.toml`. This PostgreSQL example reads the
-password from the `SHOP_PASSWORD` environment variable.
+`$XDG_CONFIG_HOME/adit/config.toml`. For agents, use `password_command`
+with [gopass](https://www.gopass.pw/) or [pass](https://www.passwordstore.org/).
+Store the password yourself under `db/shop`. Give the agent the profile
+name and keep the password out of prompts and the agent's environment.
 
 ```toml
+[groups.agents]
+read_only = true
+
 [profiles.shop]
+group = "agents"
 backend = "postgres"
 url = "postgres://127.0.0.1:5432/shop"
 user = "reader"
-password_env = "SHOP_PASSWORD"
+password_command = "gopass show -o db/shop"
 ```
 
-`adit query` runs read-only by default. Writes require both `--allow-writes`
-and a writable profile. Use a database account with restricted privileges
-for production access.
+For pass, replace the last line with `password_command = "pass show db/shop"`.
+Use an entry containing only the password. Adit reads the entire output.
+
+`adit query` defaults to read-only. This group stays read-only even with
+`--allow-writes`.
+Use a restricted database role. An agent with shell access as your user
+may still be able to [read the store directly](https://github.com/10wpressure/adit/blob/master/SECURITY.md#agent-credentials).
 
 See the [example config](https://github.com/10wpressure/adit/blob/master/docs/config.example.toml) for password commands,
 groups and other engines. The [CLI reference](https://github.com/10wpressure/adit/blob/master/docs/cli.md) covers batches,

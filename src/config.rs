@@ -779,7 +779,7 @@ fn one_of(field: &str, literal: &str, command: Option<&str>, env: Option<&str>) 
         bail!("{} are both set; choose one", given.join(" and "));
     }
     if let Some(cmd) = command {
-        return run_secret_command(cmd);
+        return run_secret_command(cmd).with_context(|| format!("resolving {field}_command"));
     }
     if let Some(var) = env {
         let v = std::env::var(var)
@@ -835,7 +835,7 @@ fn run_secret_command_in(helpers: &Helpers, cmd: &str, limit: Duration) -> Resul
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let (mut child, _running) = helpers
         .spawn(&mut command)
-        .with_context(|| format!("running: {cmd}"))?;
+        .context("starting the secret command")?;
 
     // Read on threads and collected here with a timeout, because a read
     // has no deadline and a descendant that escaped the group can hold a
@@ -885,7 +885,7 @@ fn run_secret_command_in(helpers: &Helpers, cmd: &str, limit: Duration) -> Resul
                 end_group(&mut child);
                 let _ = child.wait(); // reap it rather than leaving a zombie
                 bail!(
-                    "secret command did not finish within {}s: {cmd}\n\
+                    "secret command did not finish within {}s.\n\
                      If it needs a passphrase, unlock the store first — adit owns \
                      the terminal and a prompt cannot reach you here.",
                     limit.as_secs()
@@ -907,13 +907,12 @@ fn run_secret_command_in(helpers: &Helpers, cmd: &str, limit: Duration) -> Resul
                     let _ = child.wait();
                     // what it printed is the secret, so none of it is said
                     bail!(
-                        "secret command printed more than {} KiB, which is no secret: {cmd}",
+                        "secret command printed more than {} KiB",
                         SECRET_OUTPUT_CAP / 1024
                     );
                 }
             }
-            // stderr is only ever a diagnostic: keep its start, keep reading
-            // so a chatty helper does not block on a full pipe
+            // Keep a prefix for GPG detection and drain the rest to avoid blocking.
             Ok((false, Some(bytes))) => {
                 let room = SECRET_OUTPUT_CAP.saturating_sub(stderr.len());
                 stderr.extend_from_slice(&bytes[..bytes.len().min(room)]);
@@ -926,31 +925,25 @@ fn run_secret_command_in(helpers: &Helpers, cmd: &str, limit: Duration) -> Resul
             }
         }
     };
-    secret_from(cmd, status, stdout, &stderr)
+    secret_from(status, stdout, &stderr)
 }
 
 /// What a finished secret command said: its trimmed stdout, or why not.
-fn secret_from(
-    cmd: &str,
-    status: std::process::ExitStatus,
-    stdout: Vec<u8>,
-    stderr: &[u8],
-) -> Result<Secret> {
+fn secret_from(status: std::process::ExitStatus, stdout: Vec<u8>, stderr: &[u8]) -> Result<Secret> {
     if !status.success() {
-        // stderr may name the secret store entry; the value itself is not here
-        let err = String::from_utf8_lossy(stderr);
-        let said = format!("secret command failed ({status}): {}", err.trim());
-        if GpgBlocked::seen_in(&err) {
+        // The command and either stream can contain secrets, even on failure.
+        let said = format!("secret command failed ({status})");
+        if GpgBlocked::seen_in(&String::from_utf8_lossy(stderr)) {
             return Err(GpgBlocked { said }.into());
         }
         bail!(said);
     }
     let v = String::from_utf8(stdout)
-        .context("secret command produced non-utf8 output")?
+        .map_err(|_| anyhow::anyhow!("secret command produced non-utf8 output"))?
         .trim_end_matches(['\n', '\r'])
         .to_string();
     if v.is_empty() {
-        bail!("secret command produced no output: {cmd}");
+        bail!("secret command produced no output");
     }
     Ok(Secret(v))
 }
@@ -1076,33 +1069,23 @@ fn end_group(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
-/// A secret command that failed because GPG was kept away from its home
-/// directory or its agent — which is what an agent's sandbox does, and
-/// nothing to do with the key or the entry.
-///
-/// gpg says so in ten lines that end in `No secret key` and `Decryption
-/// failed`, and an agent reading those concludes the credential is broken
-/// and stops. This leads with the one line that is true, and keeps gpg's
-/// own words as the detail. `adit query` reports it with a code of its
-/// own, `adit:gpg-blocked`, so a caller can branch on that rather than on
-/// wording; no SQLSTATE or server code has a colon in it.
+/// GPG reported an access denial. Keep a distinct code without exposing
+/// the helper's diagnostics or assuming the key is valid.
 #[derive(Debug)]
 pub struct GpgBlocked {
-    /// the failure as it would have been reported without this
+    /// Helper exit status only.
     pub said: String,
 }
 
 impl GpgBlocked {
     pub const CODE: &'static str = "adit:gpg-blocked";
-    pub const LEAD: &'static str = "GPG is blocked: it cannot reach ~/.gnupg or gpg-agent, which \
-         is what a sandbox does. The key and the entry are fine; rerun outside the sandbox.";
+    pub const LEAD: &'static str = "GPG is blocked: check access to the GPG home and gpg-agent.";
 
     /// The signature: gpg itself reporting `Operation not permitted`, the
     /// operating system's refusal, on its lock files or its agent's socket.
     /// An agent that is merely not running fails with `IPC connect call
     /// failed` instead, and a wrong passphrase, a missing entry or a
-    /// missing key say something else again; all of those keep their own
-    /// words, because "rerun outside the sandbox" would be wrong advice.
+    /// missing key say something else again.
     fn seen_in(stderr: &str) -> bool {
         stderr
             .lines()
@@ -1334,6 +1317,7 @@ password_env = "ADIT_TEST_PW"
         assert!(took < Duration::from_secs(5), "it waited {took:?}");
         let msg = format!("{e:#}");
         assert!(msg.contains("did not finish"), "{msg}");
+        assert!(!msg.contains("sleep 30"));
         assert!(
             msg.contains("unlock the store"),
             "the error must say what to do: {msg}"
@@ -1347,10 +1331,7 @@ password_env = "ADIT_TEST_PW"
         let e = run_secret_command_within("cat", Duration::from_millis(500))
             .expect_err("reading stdin must not hang");
         // closed stdin means `cat` exits with no output, not a timeout
-        assert!(
-            format!("{e:#}").contains("no output"),
-            "expected empty output, got {e:#}"
-        );
+        assert_eq!(format!("{e:#}"), "secret command produced no output");
     }
 
     /// What gpg printed when `sandbox-exec` denied it writes to its home
@@ -1381,7 +1362,7 @@ gpg: decryption failed: No secret key";
     }
 
     #[test]
-    fn a_sandboxed_gpg_is_named_in_one_line_with_its_own_words_kept() {
+    fn a_blocked_gpg_reports_only_the_diagnosis_and_exit_status() {
         let e = fail_with(SANDBOXED);
         let blocked = e.downcast_ref::<GpgBlocked>().expect("labelled as blocked");
         let text = format!("{e:#}");
@@ -1390,11 +1371,7 @@ gpg: decryption failed: No secret key";
             text.lines().next(),
             Some(GpgBlocked::LEAD.lines().next().unwrap())
         );
-        assert!(
-            blocked.said.contains("No secret key"),
-            "gpg's words were lost"
-        );
-        assert!(blocked.said.starts_with("secret command failed"));
+        assert_eq!(blocked.said, "secret command failed (exit status: 2)");
     }
 
     /// Either half of the signature is enough: an agent socket refused
@@ -1409,9 +1386,6 @@ gpg: decryption failed: No secret key";
         assert!(fail_with(lock).downcast_ref::<GpgBlocked>().is_some());
     }
 
-    /// The control: gpg failing for its ordinary reasons keeps its own
-    /// words and no sandbox label, because the advice to rerun outside a
-    /// sandbox would be wrong there.
     #[test]
     fn an_ordinary_gpg_failure_is_not_called_a_sandbox() {
         for stderr in [
@@ -1429,7 +1403,7 @@ gpg: decryption failed: No secret key";
                 e.downcast_ref::<GpgBlocked>().is_none(),
                 "labelled: {stderr}"
             );
-            assert!(format!("{e:#}").contains(stderr.trim()), "{e:#}");
+            assert_eq!(format!("{e:#}"), "secret command failed (exit status: 2)");
         }
     }
 
@@ -1608,6 +1582,7 @@ gpg: decryption failed: No secret key";
         let e = run_secret_command_within("yes", Duration::from_secs(5))
             .expect_err("endless output is not a secret");
         assert!(format!("{e:#}").contains("more than"), "{e:#}");
+        assert!(!format!("{e:#}").contains("yes"));
         let took = start.elapsed();
         assert!(took < Duration::from_secs(2), "it waited {took:?}");
     }

@@ -36,6 +36,30 @@ fn run(dir: &std::path::Path, args: &[&str]) -> std::io::Result<std::process::Ou
 }
 
 #[test]
+fn credential_errors_keep_commands_and_output_private() -> anyhow::Result<()> {
+    let dir = fixture("helper")?;
+    for cmd in [
+        ": private-marker",
+        "echo private-marker >&2; exit 1",
+        "echo gpg: private-marker Operation not permitted >&2; exit 2",
+    ] {
+        fs::write(
+            dir.join("adit/config.toml"),
+            format!("[profiles.fixture]\nbackend = \"sqlite\"\nurl_command = \"{cmd}\"\n"),
+        )?;
+        let out = run(&dir, &["query", "-p", "fixture", "select 1"])?;
+        assert_eq!(out.status.code(), Some(2));
+        let error = &serde_json::from_slice::<Value>(&out.stdout)?["error"];
+        assert_eq!(error["code"] == "adit:gpg-blocked", cmd.contains("gpg:"));
+        for stream in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains("private-marker"));
+        }
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn headless_values_do_not_trigger_global_actions() -> anyhow::Result<()> {
     let dir = fixture("flags")?;
     for name in ["--version", "-V", "--demo", "--help", "-h"] {
