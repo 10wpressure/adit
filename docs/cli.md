@@ -184,10 +184,14 @@ without `--batch` are refused.
 | Exit | Meaning | Example codes |
 | --- | --- | --- |
 | 0 | Success | Inspect result completeness separately |
-| 1 | Statement or catalog operation failed | SQLSTATE, engine code, `adit:not-found`, `adit:unsupported`, `adit:not-run` |
+| 1 | Statement, catalog operation or output failed | SQLSTATE, engine code, `adit:not-found`, `adit:unsupported`, `adit:not-run` |
 | 2 | Config, credentials or connection failed | `adit:config`, `adit:gpg-blocked` |
 | 3 | Invalid usage | `adit:usage` |
 | 128 + signal | Interrupted | 130 for SIGINT, 143 for SIGTERM |
+
+If stdout closes or a flush fails, Adit reports the output error on stderr
+and exits with 1. The statement may already have run. Adit never retries it
+on an output failure.
 
 Adit writes diagnostics to stderr. In JSON mode, failures after argument
 parsing also produce an `error` object on stdout with `code`, `message`,

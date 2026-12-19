@@ -142,8 +142,7 @@ fn parse_rest(command: &str, rest: &[String]) -> Result<Args, String> {
 pub async fn run(args: Args) -> i32 {
     let format = args.format;
     let out = run_at(&Config::path(), args).await;
-    out.print(format);
-    out.code
+    out.print(format)
 }
 
 /// The same, against a config the caller supplies — for the checks.

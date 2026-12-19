@@ -422,16 +422,22 @@ pub const CONFIG_FAILURE: &str = "adit:config";
 pub const NOT_FOUND: &str = "adit:not-found";
 
 impl Outcome {
-    pub(crate) fn print(&self, format: Format) {
+    pub(crate) fn print(&self, format: Format) -> i32 {
         for note in &self.notes {
-            eprintln!("adit: {note}");
+            let _ = writeln!(std::io::stderr(), "adit: {note}");
         }
         if !self.data.is_empty() {
-            match format {
-                Format::Json => println!("{}", self.data),
-                Format::Csv => print!("{}", self.data),
+            let mut out = std::io::stdout().lock();
+            let written = match format {
+                Format::Json => writeln!(out, "{}", self.data),
+                Format::Csv => out.write_all(self.data.as_bytes()),
+            };
+            if let Err(e) = written.and_then(|()| out.flush()) {
+                let _ = writeln!(std::io::stderr(), "adit: writing output: {e}");
+                return QUERY_FAILED;
             }
         }
+        self.code
     }
 
     pub(crate) fn failed(code: i32, failure: &'static str, note: String) -> Self {
@@ -494,9 +500,9 @@ pub async fn run(args: Args) -> i32 {
         &mut |note| eprintln!("adit: {note}"),
     )
     .await;
-    out.print(format);
+    let code = out.print(format);
     let signal = INTERRUPT_SIGNAL.load(Ordering::Acquire);
-    if signal == 0 { out.code } else { 128 + signal }
+    if signal == 0 { code } else { 128 + signal }
 }
 
 /// Load an explicit config path so even a config failure can be checked in isolation.

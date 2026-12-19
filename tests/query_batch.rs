@@ -207,3 +207,55 @@ fn rejected_password_options_do_not_echo_the_value() -> anyhow::Result<()> {
     fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn a_closed_output_pipe_fails_without_replaying_sql() -> anyhow::Result<()> {
+    let dir = fixture("pipe")?;
+    let setup = run(
+        &dir,
+        &[
+            "query",
+            "-p",
+            "fixture",
+            "--allow-writes",
+            "CREATE TABLE t (x)",
+        ],
+    )?;
+    assert!(setup.status.success());
+    for format in ["json", "csv"] {
+        for args in [
+            &[
+                "query",
+                "-p",
+                "fixture",
+                "--allow-writes",
+                "INSERT INTO t VALUES (1) RETURNING x",
+            ][..],
+            &["profiles"],
+            &["tables", "-p", "fixture"],
+            &["describe", "-p", "fixture", "t"],
+        ] {
+            let (reader, writer) = std::io::pipe()?;
+            drop(reader);
+            let out = Command::new(env!("CARGO_BIN_EXE_adit"))
+                .env("XDG_CONFIG_HOME", &dir)
+                .args(args)
+                .args(["-f", format])
+                .stdout(writer)
+                .output()?;
+            let err = String::from_utf8(out.stderr)?;
+            assert_eq!(out.status.code(), Some(1), "{err}");
+            assert!(
+                err.contains("writing output") && !err.contains("panicked"),
+                "{err}"
+            );
+        }
+    }
+    let count = run(&dir, &["query", "-p", "fixture", "SELECT count(*) FROM t"])?;
+    fs::remove_dir_all(dir)?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&count.stdout)?["rows"],
+        json!([["2"]])
+    );
+    Ok(())
+}
