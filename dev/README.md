@@ -1,91 +1,85 @@
-# dev
+# Local database fixtures
 
-Throwaway local databases for development. Not deployment — `adit` is a
-client, there is nothing to deploy. These exist so spikes and tests have
-something real to talk to.
+Use these disposable Docker databases for development and regression
+tests. Run all commands from the repository root. You need Docker Compose
+and mise for the full suite.
 
 ```sh
-cd dev
-docker compose up -d          # start
-docker compose ps             # health
-docker compose down -v        # stop and delete data
+mise run up
+mise run ps
+mise run run
+mise run down
 ```
 
-## Endpoints
+`mise run run` starts the TUI with [fixture profiles](xdg/adit/config.toml).
+The profile file grants write access for tests. Keep it separate from
+your personal config. To inspect the fixtures with the CLI, set
+`XDG_CONFIG_HOME` for just that command.
 
-Host ports are offset into the 1xxxx range so they can never collide with a
-real local install or a tunnelled production port.
+```sh
+XDG_CONFIG_HOME="$PWD/dev/xdg" cargo run -- tables -p pg-dev --schema public
+XDG_CONFIG_HOME="$PWD/dev/xdg" cargo run -- query -p pg-dev 'select count(*) from reporting.daily'
+```
+
+## Services
+
+[Compose](compose.yaml) binds the ports to `127.0.0.1`. Each service uses
+the database `adit_dev`, username `adit` and password `adit`. Keep these
+credentials local to the fixtures.
 
 | Engine | Host port | Notes |
 | --- | --- | --- |
-| ClickHouse | `18123` | **HTTP** — the official Rust crate speaks this |
-| ClickHouse | `19000` | native TCP — `clickhouse client --port 19000` |
-| MySQL | `13306` | `require_secure_transport=ON` |
-| MariaDB | `13307` | optional `mariadb` Compose profile |
-| PostgreSQL | `15432` | |
+| ClickHouse | 18123 | HTTP endpoint used by Adit |
+| ClickHouse | 19000 | Native protocol for `clickhouse client` |
+| PostgreSQL | 15432 | Includes a separate `reporting` schema |
+| MySQL | 13306 | Requires encrypted transport |
+| MariaDB | 13307 | Optional `mariadb` Compose profile |
 
-Credentials are `adit` / `adit`, database `adit_dev`, throughout. They are
-deliberately trivial: nothing here is private, and no real credential should
-ever appear in this directory.
+MySQL uses a self-signed certificate. The fixture URL sets
+`ssl-mode=REQUIRED` to exercise encryption without identity verification.
+Binary logging and `log_bin_trust_function_creators` allow the routine
+tests to create functions and triggers.
 
-## Why MySQL is configured awkwardly on purpose
+## Checks
 
-`--require_secure_transport=ON` plus MySQL's auto-generated self-signed
-certificate reproduces the production condition: TLS is mandatory, but the
-certificate is rejected outright by Rust and Go TLS stacks as
-non-standards-compliant. That combination is what forces the config to
-express *TLS on, verification off* as a distinct option rather than a vague
-`ssl = true`.
+**Run write probes and seed commands only against the disposable stack.**
+They attempt inserts, DDL and transaction changes. The seed binary drops
+and recreates generated tables. Use the mise tasks to select fixture
+profiles and start the required services.
 
-Finding that out locally is much cheaper than finding it out against a
-production replica.
+| Command | Coverage |
+| --- | --- |
+| `mise run check` | Formatting, Clippy and tests without database servers |
+| `mise run smoke` | Start the main stack, seed data and run the database checks |
+| `mise run mariadb-check` | Start MariaDB and run the ignored `mariadb_` tests |
+| `mise run full-check` | Run all three in sequence |
+| `mise run readonly-check` | Exercise write refusals and positive controls on the main stack |
+| `mise run dump` | Print a sample catalog and query using the ClickHouse profile |
 
-## MariaDB regression checks
+The smoke suite checks precision (`--dump --expect-precision`), cancellation
+(`--cancel-check`), write guards (`--readonly-check`), connection reuse
+(`--switch-check`), bounded results (`--stream-check`), metadata
+(`--structure-check`, `--index-check`), CLI behavior (`--query-check`),
+SQLite file access (`--sqlite-check`) and value conversion
+(`--cross-engine-check`). See [mise.toml](../mise.toml) for the exact commands.
 
-`mise run mariadb-check` starts the optional MariaDB 11.4 container and runs
-the ignored `mariadb_` tests. They cover initial and pooled deadlines,
-CLI read-only refusal and allowed writes, compound escape attempts, block
-splitting and ordinary transaction rollback. Default `cargo test` and
-`mise run smoke` do not require this container.
+MariaDB coverage includes deadlines, compound statement splitting,
+read-only preflight, writable transactions and foreign keys. Stop the
+optional service separately after testing.
 
-The splitter test uses the native driver; the adapter tests also exercise
-`adit query`. MariaDB read-only queries must pass the server's `EXPLAIN`
-parser before execution, since its prepared compound commands can commit
-and change the session's access mode. These checks use MariaDB 11.4.
+```sh
+docker compose -f dev/compose.yaml --profile mariadb stop mariadb
+```
 
-Stop the optional container with
-`docker compose -f dev/compose.yaml --profile mariadb stop mariadb` from
-the repository root.
+## Data and reset
 
-## Fixtures
+The main services load [fixtures](fixtures/) when their data directories
+are empty. `types_mixed` covers types and nulls, `types_precision` covers
+large integers and decimals, and `wide_rows` and `reporting.daily` exercise
+rendering. The write checks use `write_probe`, a separate `adit_ro`
+identity and writable controls.
 
-Each engine seeds on first start from `fixtures/<engine>/`:
-
-- **`types_mixed`** — decimals, timestamps, dates, booleans, arrays, JSON,
-  NULLs, UUIDs, and (ClickHouse) Map and Tuple. Type-rendering coverage for
-  the cell model.
-- **`types_precision`** — `i64::MAX`, `u64::MAX` and `Decimal(38,18)`. These
-  exist to catch precision loss: a client that routes decimals through `f64`
-  turns `123456789.123456789012345678` into `123456789.1234568`.
-- **`wide_rows`** / **`reporting.daily`** — enough rows to exercise paging and
-  virtualised rendering.
-- **`write_probe`** — one unconstrained `BIGINT` column on all three engines.
-  The write-refusal probes aim here, so a refused `INSERT` can only have been
-  refused for the reason under test.
-- **read-only identities** (`adit_ro`) on all three engines, so read-only
-  enforcement can be tested against real server-side permissions rather than
-  a client-side `SET` that leaks under concurrency. The ClickHouse one also
-  holds `KILL QUERY`, which is what proves a least-privilege identity can stop
-  its own query without an administrator credential.
-
-`adit --readonly-check` (or `mise run readonly-check`) exercises all of this.
-It writes only to `write_probe` and cleans up after itself, but it is still a
-write-refusal probe: never point it at anything but this stack. If a run is
-interrupted mid-way it can leave an `adit_ro_probe` table behind, which the
-next run reports as `stray-tables`; `mise run reset` clears it.
-
-PostgreSQL also gets a `reporting` schema — it is the only target engine with
-a three-level catalog, so the tree model needs it.
-
-Fixtures only run on an empty volume. After editing them: `docker compose
-down -v && docker compose up -d`.
+An interrupted probe can leave `adit_ro_probe` behind. If the next check
+reports `stray-tables`, or after editing initialization SQL, use
+`mise run reset`. **This removes the main stack's containers and volumes
+and starts fresh databases.**

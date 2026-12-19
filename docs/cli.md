@@ -1,0 +1,205 @@
+# CLI reference
+
+Use `adit profiles` to discover connections, `tables` and `describe` to
+inspect a schema, then `query` to run SQL. These commands work without
+a terminal. The [quickstart](../README.md#try-the-cli) creates a disposable
+SQLite profile named `shop`. To try another query, insert it before the
+closing `)` in that example. The server examples require separate profiles.
+`adit --demo` opens the interactive UI and cannot supply a CLI profile.
+
+## Profiles and access
+
+Adit reads `$XDG_CONFIG_HOME/adit/config.toml`, normally
+`~/.config/adit/config.toml`. On macOS it can also read a legacy config
+under `~/Library/Application Support/adit`. See the
+[profile examples](config.example.toml) for each engine.
+
+```sh
+adit profiles
+adit tables -p shop
+adit describe -p shop orders
+adit query -p shop 'select id, status from orders order by id'
+```
+
+`profiles` reads the config locally. It lists names, groups, backends,
+read-only settings and production markers. It omits connection URLs,
+usernames and passwords. `tables` and `describe` require `-p`. For `query`,
+`-p` overrides `default_profile`. Specify it explicitly in automation.
+
+Use `-g NAME` to limit a run to profiles in a group. Repeat the flag to
+include additional groups. An unknown group or a profile outside the scope
+gives exit code 3 before connecting. For example, after assigning
+`group = "dev"` to a PostgreSQL profile named `pg-dev`, run
+`adit tables -g dev -p pg-dev --schema public`.
+
+Catalog commands use read-only access. By default, `query` requests
+read-only access even on a writable profile. To enable writes, both of
+these conditions must hold.
+
+1. Pass `--allow-writes` to `query`.
+2. The profile must allow writes, either through `read_only = false` or
+   through an inherited `default_access = "read-write"`. A read-only
+   group overrides both.
+
+If the profile still requires read-only access, Adit explains why on stderr.
+`production = true` marks a connection in the UI. For agent access, use
+restricted database credentials and a read-only group. See [Security](../SECURITY.md).
+
+## Inspecting a schema
+
+`tables` returns a `tables` array with names, database, schema, object
+kind, partition count and a `readable` hint. Engines that cannot check
+permissions during listing return `true` for that hint. PostgreSQL
+partitions appear as a count on the parent. Filter with `--schema` on PostgreSQL.
+
+Check the top-level `truncated` flag even for filtered listings. Exactly
+10,000 entries can be complete. When a listing is incomplete, Adit also
+warns on stderr in both JSON and CSV modes.
+
+`describe` accepts a table name or a qualified name such as `public.orders`.
+JSON includes columns and indexes. CSV includes columns only. On
+MySQL and MariaDB, `adit describe -p shop orders --foreign-keys` selects a
+separate JSON view of outgoing foreign keys. Each entry lists the source
+and referenced tables and ordered column pairs. An empty `foreign_keys`
+array means no keys were visible to the account. Other engines return
+`adit:unsupported`.
+
+### Selecting a database
+
+For PostgreSQL, MySQL, MariaDB and ClickHouse, `--database NAME` selects
+a database for this invocation of `tables`, `describe` or `query`, including
+a batch. Credentials and access rules still come from the profile.
+Failure to open the selected database gives exit code 2.
+
+```sh
+adit query -p pg-dev --database postgres 'select current_database()'
+adit describe -p pg-dev --database adit_dev --schema public types_precision
+```
+
+SQLite profiles point to existing files. For catalog commands,
+`--database main` selects the main database inside the file. SQLite
+`query` rejects `--database`. Use a separate profile for another file.
+
+## Running SQL
+
+Pass one statement as an argument, read a file with `--file PATH`, or
+read stdin with `--file -`. Use stdin for SQL that should stay out of the
+process list. Keep sensitive literals out of shell history.
+
+```sh
+adit query -p shop 'select count(*) as n from orders'
+printf '%s\n' 'select * from pending order by id' | adit query -p shop --file -
+adit query -p shop --timeout 90 -f csv --file report.sql
+```
+
+`--timeout` sets the deadline per statement in whole seconds from 1 to
+2,147,483. The default is 30 seconds. A custom timeout also changes the
+server limit on remote engines. MySQL applies its limit to read-only
+SELECT statements outside stored programs. A client timeout can leave
+the outcome of a remote operation unknown. Check the database before
+retrying a write.
+
+## Reading JSON results
+
+The default format is JSON. For the sample count above, `rows` is
+`[["7"]]` and `row_count` is `1`. Each row is an array in the order of
+`columns`, whose entries have `name` and `type`. Match by position when
+column names repeat.
+
+| Field | How to interpret it |
+| --- | --- |
+| `row_count` | Number of retained rows |
+| `truncated` | Adit omitted rows after reaching a limit |
+| `truncated_cells` | Zero-based `[row, column]` positions containing shortened values |
+| `unreadable_cells` | Positions where decoding failed and Adit returned `null` |
+| `cancelled` | Execution stopped early |
+| `cancel_error` | Diagnostic when cancellation could not be confirmed |
+| `caveats` | Warnings about the result, including invalid UTF-8 |
+
+A successful exit can still yield a partial result. For a single query,
+a script that requires complete data can check the exit status and then
+validate the result with `jq`.
+
+```sh
+result=$(adit query -p shop 'select count(*) as n from orders') &&
+  printf '%s\n' "$result" | jq -e '
+    .truncated == false and .cancelled == false and
+    .truncated_cells == [] and .unreadable_cells == [] and
+    .caveats == [] and .cancel_error == null'
+```
+
+Query results retain up to 10,000 rows. The text budgets are 16 MiB per
+result, 1 MiB per row and 64 KiB per cell. The last row and truncation
+markers can push the total over budget. CSV uses the same limits. For larger reads,
+select fewer columns or query bounded ranges using a stable key.
+
+Adit writes non-null cell values as strings, including decimal and
+integer values. A JSON `null` outside `unreadable_cells` means SQL NULL.
+The string `"NULL"` and the empty string `""` remain distinct. Cast an
+unreadable column to text to inspect it. Binary values use `0x…`.
+ClickHouse strings containing invalid UTF-8 show replacement characters.
+Use `hex()` to retrieve the bytes exactly.
+
+`-f csv` writes a header and rows to stdout. SQL NULL and the string
+`NULL` can look identical in CSV. Adit warns on stderr when a query
+contains SQL NULL or has other caveats.
+
+## Batches
+
+```sh
+adit query -p shop --batch --file - <<'SQL'
+select count(*) from customers;
+select count(*) from orders;
+SQL
+```
+
+`--batch` requires JSON and at least one statement. Adit resolves credentials
+once and writes a single JSON document as statements finish. Wait for the
+closing object before parsing. The `statements` array contains each statement's
+`sql` and either its result fields or an `error`. Treat the output as sensitive
+if the input contains literals.
+
+- After a server SQL error, Adit attempts the next statement.
+- After a client timeout or lost connection, remaining statements receive
+  `adit:not-run`. The `failed` count includes errors and skipped statements.
+  Any failure gives exit code 1.
+- Closing the output pipe can leave the batch running. Use an interrupt
+  to request cancellation.
+
+A batch has no implicit transaction. On writable PostgreSQL, MySQL,
+MariaDB and SQLite profiles, explicit transactions can span statements
+on the same connection. Closing it rolls back an open transaction.
+ClickHouse sends separate HTTP requests.
+
+The splitter handles quoted strings, comments, PostgreSQL dollar quoting,
+SQLite triggers and MySQL/MariaDB compound statements. For ambiguous
+stored program bodies, wrap the body in `BEGIN … END`. Multiple statements
+without `--batch` are refused.
+
+## Errors and exit codes
+
+| Exit | Meaning | Example codes |
+| --- | --- | --- |
+| 0 | Success | Inspect result completeness separately |
+| 1 | Statement or catalog operation failed | SQLSTATE, engine code, `adit:not-found`, `adit:unsupported`, `adit:not-run` |
+| 2 | Config, credentials or connection failed | `adit:config`, `adit:gpg-blocked` |
+| 3 | Invalid usage | `adit:usage` |
+| 128 + signal | Interrupted | 130 for SIGINT, 143 for SIGTERM |
+
+Adit writes diagnostics to stderr. In JSON mode, failures after argument
+parsing also produce an `error` object on stdout with `code`, `message`,
+`detail` and `hint`. The code, detail and hint can be null. Invalid command
+lines can fail with stderr alone. Check the exit code before reading stdout.
+For `adit:gpg-blocked`, check the credential helper's access to its GPG agent.
+
+## Engine-specific SQL
+
+- **ClickHouse** uses `JSONCompactEachRowWithNamesAndTypes` internally.
+  Omit the SQL `FORMAT` clause or use that exact format. Choose the CLI
+  output with `-f json` or `-f csv`.
+- **MariaDB** uses the MySQL backend. Read-only statements must pass a
+  server-side `EXPLAIN` preflight. This excludes `SHOW`, `SET`, `CALL`
+  and compound commands. Use the catalog commands for inspection.
+- **MySQL** can reject preparation of statements such as `HELP` and
+  stored routine definitions. Adit retries error 1295 using the text
+  protocol only on writable connections.

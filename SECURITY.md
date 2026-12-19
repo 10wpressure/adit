@@ -1,50 +1,45 @@
 # Security
 
-adit's main claim is that a read-only connection cannot write. If you find
-that it can, that is the bug this file exists for.
+## Reporting a vulnerability
 
-## Reporting
+Ask the maintainer for a private security contact.
+Please keep the report private while we investigate. I will acknowledge
+it within a week.
 
-Ask the maintainer for a private security contact. Please
-do not open a public issue first.
+Include the Adit version or commit, operating system, database engine
+and version, and a minimal reproduction using synthetic data. Remove
+credentials, hostnames and private schema names. Report unexpected
+writes in read-only mode, credential exposure, unintended command
+execution and terminal escape sequences from database content.
 
-I will acknowledge within a week. This is a personal project with one
-maintainer, so I cannot promise more than that — if you need a faster
-guarantee, please say so and I will tell you honestly whether I can meet
-it.
+## Database access
 
-## What counts
+Adit asks each engine to enforce read-only access and checks the
+[engine-specific guard](docs/ARCHITECTURE.md#read-only-enforcement)
+when connecting. SQL can still expose data, consume resources and have
+engine-specific side effects. Give agents a dedicated account with the
+minimum privileges they need. Restrict network and file access separately.
 
-- **A write that reaches the server through a read-only connection.**
-  Include the engine and version, the statement, and what the server did.
-  `adit --readonly-check` is the shape a reproduction can take.
-- **A credential appearing anywhere it should not**: a log line, an error
-  message, the status bar, a panic, a written file, an exported CSV.
-  adit resolves secrets at connect time and never stores them; a path
-  where one survives into text is a bug regardless of how narrow.
-- **A config or a server response that can execute something.**
-  `password_command` runs a command *by design* — that is not a
-  vulnerability. A server-controlled value reaching a shell is.
-- **Escape sequences from a server reaching the terminal.** Cell values,
-  catalog names and error messages are escaped before drawing, because a
-  table name is attacker-controlled input in the cases that matter.
+Use a read-only group to lock access across CLI and TUI sessions.
+A profile's own `read_only` setting can be changed interactively.
+Use `adit --read-only` to lock a TUI run. Only run write-refusal
+diagnostics against the [disposable fixtures](dev/README.md).
 
-## What does not
+## Local state
 
-- **Read-write mode doing what it is told.** Choosing read-write and then
-  writing is the feature.
-- **A server that permits a write despite being asked not to.** adit
-  verifies the server agreed before handing over a connection, so this
-  should fail to open rather than allow the write — report it if the
-  connection opens anyway, and that is the first bullet above.
-- **Anything requiring an attacker who can already edit your config**, who
-  by then can run commands as you.
-
-## What adit does with your credentials
-
-Resolved at connect time, from a command or an environment variable, and
-held in memory for the life of the connection. Never written to disk,
-never logged, and constructed so that connection errors carry the URL with
-the credentials removed rather than relying on remembering to strip them.
-
-A config file readable by others prints a warning on every run.
+- Keep `config.toml` private (`chmod 600`). Anyone who can change a
+  credential command can run shell commands as your user. Review config
+  files before installing them.
+- Adit resolves credentials when connecting. It retains copies of resolved
+  secrets in process memory for error redaction, including after disconnect.
+  Redaction has [limits](docs/ARCHITECTURE.md#credentials-and-errors).
+  Keep secrets out of helper stderr, SQL text and bug reports.
+- Query history and unsaved buffers live in memory. Batch JSON includes
+  SQL text. Saved queries, exports and clipboard contents may contain
+  sensitive data.
+- The catalog cache stores database, schema and table names under
+  `$XDG_CACHE_HOME/adit/catalog` or the platform cache directory
+  (`~/Library/Caches/adit/catalog` on macOS). Close Adit and remove the
+  catalog directory to clear it. Favorites and hidden names are kept
+  separately in `$XDG_STATE_HOME/adit/tree.toml`, normally
+  `~/.local/state/adit/tree.toml`.

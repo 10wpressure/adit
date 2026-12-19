@@ -1,46 +1,10 @@
-# adit's configuration. Copy to ~/.config/adit/config.toml.
-#
-# One file, in two halves. The top is the databases: a handful of
-# whole-file keys, then one `[profiles.<name>]` table each and the
-# `[groups.<name>]` that gather them. The bottom is the settings, one
-# banner-headed `[section]` per part of the application — `[keys]`,
-# `[theme]`, `[tree]`, `[history]`, `[mouse]`. A new setting goes in the section for
-# the thing it changes, or gets a new banner; a new database goes above.
-#
-# Settings and profiles are not split across two files on purpose. TOML
-# sections already group them, both halves are hand-written by the same
-# person on the same machine, and two paths would double the "which file
-# does this go in" question for every setting added after this one. What
-# does live elsewhere is anything adit writes rather than reads: that goes
-# under the state directory, because the rule here is that this file is
-# yours and adit does not edit it behind you.
-#
-# Colours live in `[theme]`, near the bottom. They are left commented out
-# on purpose: with no theme adit uses the colours your terminal already
-# has, and a file adit wrote should not quietly repaint your screen.
-#
-# This file holds references to credentials, never credential values.
-# Passwords come from `password_command` (stdout) or `password_env`.
-#
-# The three below point at the throwaway `mise run up` stack, on loopback
-# only; their password is literally "adit" and is already in
-# dev/compose.yaml, so `printf` is fine here and nowhere else. They are
-# worked examples to edit, not databases you have.
-#
-# adit will write this file for you if you have none: `␣p` offers it when
-# there is no config. That is why nothing here is read-write and nothing
-# points off this machine — a config adit wrote must not hand anyone a
-# writable connection they did not ask for. The dev stack's own profiles,
-# which do need writes for the checks, live in dev/xdg/adit/config.toml.
+# Copy to ~/.config/adit/config.toml and set permissions to 600.
+# The three active profiles use the disposable Docker stack in dev/.
+# Run `mise run up` from the repository root to start it.
+# The sample password is public. Use password_env or a secret manager
+# for your own databases. Configured commands run as your OS user.
 
-# ---------------------------------------------------------------------------
-# Databases
-# ---------------------------------------------------------------------------
-
-# Read-only unless a profile says otherwise. The wrong default here is a
-# write to the wrong database; the right one costs one keystroke (␣r) to undo.
 default_access = "read-only"
-
 default_profile = "ch-dev"
 
 [profiles.ch-dev]
@@ -52,236 +16,90 @@ password_command = "printf adit"
 
 [profiles.pg-dev]
 backend = "postgres"
-# no credentials in the url: user and password_command are applied to the
-# connection, so the same three fields mean the same thing on every backend
 url = "postgres://127.0.0.1:15432/adit_dev"
 user = "adit"
 password_command = "printf adit"
 
 [profiles.my-dev]
 backend = "mysql"
-# these servers require TLS but present a self-signed certificate that
-# Rust's TLS stack rejects, so: encrypt, do not verify
+# The local fixture uses a self-signed certificate. REQUIRED encrypts
+# traffic without verifying the server identity. Use verified TLS remotely.
 url = "mysql://127.0.0.1:13306/adit_dev?ssl-mode=REQUIRED"
 user = "adit"
 password_command = "printf adit"
 
-# A real profile looks like this. read_only makes adit establish a
-# server-side guard and refuse to connect if the server will not confirm it;
-# production only changes how loudly the UI says so.
+# Connection settings
 #
-# [profiles.ch-prod]
-# backend = "clickhouse"
-# url = "https://clickhouse.example.internal:8443"
-# user = "reader"
-# database = "analytics"
-# password_command = "gopass show -o db/analytics-prod"
+# Choose one source per field. A command returns its value on stdout.
+# url       url_env       url_command
+# user      user_env      user_command
+#           password_env  password_command
+#
+# Use the mysql backend for MariaDB. ClickHouse needs an HTTP(S) endpoint.
+# For a complete connection string in a secret manager, use url_command.
+#
+# [profiles.reporting]
+# backend = "mysql"
+# url_command = "gopass show -o db/reporting"
+
+# Groups
+#
+# Add group = "dev" under each local profile to use `adit profiles -g dev`.
+# A read-only group locks all members. production adds a visual marker
+# and affects TUI confirmation when switching to writable access.
+#
+# [groups.production]
 # read_only = true
 # production = true
-
-# Groups put connections under a heading in the tree — demo, dev, prod —
-# and a group may say what every member is at least. A member can be
-# stricter than its group, never looser: a profile copied from a dev one and
-# dropped into prod is read-only because it is in prod, whatever its own
-# read_only says (adit warns about the mismatch and ignores it). A group
-# needs no table to exist; `group = "dev"` on a profile is enough.
 #
-# [groups.prod]
-# read_only = true
-# production = true
-#
-# [profiles.ch-prod]
-# group = "prod"
-#
-# `adit -g dev` limits a run to one group (repeat -g for several): nothing
-# outside it is loaded, so nothing outside it can be opened, listed or have
-# its password command run. `adit query -g dev` does the same for a script.
-
-# A real MySQL behind a tunnel. Two things these servers usually need:
-#
-#   ssl-mode=REQUIRED   encrypt, do not verify. require_secure_transport=ON
-#                       with an auto-generated self-signed certificate is
-#                       common, and Rust's TLS stack rejects it outright.
-#   connect-timeout=5   so a dropped route fails instead of hanging.
-#
-# [profiles.my-work]
-# backend = "mysql"
-# url = "mysql://mysql-dev.example.internal:3306/appdb?ssl-mode=REQUIRED&connect-timeout=5"
+# [profiles.shop]
+# group = "production"
+# backend = "postgres"
+# url = "postgres://db.example.org:5432/shop?sslmode=verify-full"
 # user = "reader"
-# password_command = "gopass show -o db/orders-dev"
-# # read_only is inherited from default_access above; say it here to differ
+# password_env = "SHOP_PASSWORD"
 
-# Every field comes in three spellings: the value, a `_command` whose stdout
-# is the value, or an `_env` naming a variable. Exactly one per field —
-# setting two is refused at connect time rather than silently preferring one.
+# SQLite opens an existing file. Paths starting with ~/ are supported.
 #
-#   url / url_command / url_env
-#   user / user_command / user_env
-#   password_command / password_env      (no literal: that is the point)
-#
-# So a store holding a whole DSN needs no restructuring:
-#
-# [profiles.orders-dev]
-# backend = "mysql"
-# url_command = "gopass show -o db/orders-dev"
-#
-# If the stored DSN lacks them, these two usually matter for MySQL behind a
-# tunnel: ssl-mode=REQUIRED (encrypt, do not verify — a self-signed cert from
-# require_secure_transport is rejected outright by Rust's TLS) and
-# connect-timeout=5 (so a dropped route fails instead of hanging). A stored
-# `jdbc:mysql://…` will be refused with advice; adit wants the driver scheme.
-
-
-# A SQLite file. No user and no password — a file has neither, so the three
-# credential spellings above simply do not apply here and are ignored.
-#
-# [profiles.local-sqlite]
+# [profiles.notes]
 # backend = "sqlite"
-# url = "~/notes/library.db"          # a path, or sqlite:// , or file:
-#
-# read_only is enforced by the file handle, not by adit: the file is opened
-# with SQLITE_OPEN_READONLY, so the write is refused whatever a statement
-# does. (PRAGMA query_only is set too, but a statement can clear it, so it
-# is not counted as a guard.) adit never creates a SQLite
-# file, so a typo in the path is an error rather than a new empty database.
-#
-# `adit --demo` opens a small invented one with no config at all.
+# url = "~/notes/library.db"
 
-
-# ---------------------------------------------------------------------------
 # Keyboard layouts
-# ---------------------------------------------------------------------------
 #
-# adit's commands are Latin letters. On a non-Latin keyboard the h key sends
-# a different character, so every binding goes quiet at once — and a key that
-# is not bound says nothing, which reads as a dead application.
-#
-# Russian and Ukrainian are built in and need no configuration. Other 1:1
-# layouts — Greek, Hebrew, Arabic, Thai, Armenian, Georgian, Serbian — go
-# here. Chinese, Japanese and Korean do not need this: they are input methods
-# over a Latin layout, and in alphanumeric mode h is already h.
-#
-# `from` is what your keyboard sends; `to` is the key each character sits on.
-# They are paired in order, so they must be the same length, and the shifted
-# characters are separate characters that need their own entries.
+# Russian and Ukrainian layouts are built in. Map additional layouts by
+# physical key position. Include shifted letters separately. Each character
+# in from maps to the character at the same position in to.
 #
 # [keys.layouts.greek]
 # from = "ςερτυθιοπασδφγηξκλζχψωβνμΣΕΡΤΥΘΙΟΠΑΣΔΦΓΗΞΚΛΖΧΨΩΒΝΜ"
 # to   = "wertyuiopasdfghjklzxcvbnmWERTYUIOPASDFGHJKLZXCVBNM"
-#
-# Entries win over the built-in table for the characters they name, so a
-# Cyrillic layout that disagrees with it — Bulgarian puts р on the r key —
-# corrects it by listing those keys. Two layouts that map one character two
-# different ways are refused: nothing in a keystroke says which keyboard it
-# came from.
-#
-# An ASCII character in `from` is refused too. The Windows Cyrillic layout
-# sends `.` from the / key, and translating `.` would open the filter for
-# someone on a US keyboard.
-#
-# `adit --key-probe` prints what your terminal actually reports per keypress,
-# which is the fastest way to work out what belongs here.
 
-
-# ---------------------------------------------------------------------------
-# Colours
-# ---------------------------------------------------------------------------
-
+# Theme
+#
+# The default uses the terminal palette. Built-in themes include
+# catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox-dark and nord.
+#
 # [theme]
 # name = "catppuccin-mocha"
 #
-# Built in: catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox-dark,
-# nord.
-#
-# Leave this out and adit uses your terminal's own sixteen colours, which
-# is the default on purpose rather than for want of a theme: if you have
-# spent an evening on your colour scheme, a tool that paints fixed RGB over
-# it is a tool you fight. Naming a theme is how you ask for that.
+# Override individual roles with a terminal color name or #rrggbb.
+# Roles: fg, bg, muted, accent, resting, success, warning, danger,
+# on_danger, keyword, string, number, comment.
 #
 # [theme.colors]
 # accent = "#89b4fa"
 # danger = "red"
-#
-# Your own theme, or a correction to one of the five above. This is how
-# adit does custom themes: there are thirteen colours and setting all
-# thirteen is a complete one, so a palette adit has never heard of needs
-# no pull request. Set beside `name` and these win; set alone and they
-# apply to the terminal default.
-#
-#   fg         ordinary text              bg         the background
-#   muted      type names, hints          accent     the focused pane
-#   resting    an unfocused cursor        success    ok, and `rw`
-#   warning    caution                    danger     errors, and PROD
-#   on_danger  text drawn on danger
-#   keyword    SQL keywords               string     SQL strings
-#   number     SQL numbers                comment    SQL comments
-#
-# Keyed by role rather than by widget, because every widget asks the
-# palette for a meaning rather than for a colour — so each one is decided
-# in exactly one place, and there is no pane whose border you have to find
-# separately.
-#
-# A value is either #rrggbb or a terminal colour name (cyan, dark-gray,
-# reset). A name adit does not know, a colour it cannot read, or a role
-# that does not exist is a line on the status bar and the default — never
-# a refusal to start.
 
-
-# ---------------------------------------------------------------------------
-# The connections tree
-# ---------------------------------------------------------------------------
+# Terminal UI
 #
 # [tree]
-# fold_others = true
-#
-# Close the previous database or schema when another is opened, so only one
-# path is unfolded at a time. Off by default, because closing something you
-# opened is the kind of help that is infuriating when it guesses wrong — but
-# on a server with twenty-five databases it is the difference between a tree
-# and a scroll.
-#
-# [tree]
-# focus_query = false
-#
-# Opening a table moves you to the query pane. On by default: ⏎ on a table
-# writes a SELECT and runs it, and the next thing you want is almost always
-# to edit that query. Turn it off if you browse schemas more than you edit.
-#
-# [tree]
-# group_order = ["demo", "dev", "prod"]
-#
-# The order group headings are drawn in. Groups not named here follow,
-# alphabetically, and connections in no group come last.
-
-
-# ---------------------------------------------------------------------------
-# Mouse
-# ---------------------------------------------------------------------------
+# fold_others = true             # collapse sibling databases and schemas
+# focus_query = false            # stay in the tree after opening a table
+# group_order = ["dev", "production"]
 #
 # [mouse]
-# enabled = false
-#
-# Opt in to pane/tab clicks, tree selection/double-click opening and wheel
-# scrolling. Capture is off by default so terminal text selection stays normal.
-# With capture on, hold Shift to select text in terminals that support it;
-# otherwise disable this setting. Restart adit after changing it.
-
-
-# ---------------------------------------------------------------------------
-# Query history
-# ---------------------------------------------------------------------------
+# enabled = true                 # takes effect on restart
 #
 # [history]
-# limit = 100
-#
-# `␣[` steps back through the queries you have run, `␣]` forward. The draft
-# you were writing is set aside when you step away and handed back when you
-# step past the newest, so going back never costs you anything.
-#
-# Not `u`: that is edtui's undo and it works on characters within one
-# buffer. One key doing both, chosen by invisible state, is the worst
-# available outcome.
-#
-# In memory only. Nothing is written to disk, because a query can hold an
-# inlined credential and this config design exists to keep those out of
-# files.
+# limit = 100                    # queries kept in memory during the session
