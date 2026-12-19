@@ -210,7 +210,10 @@ For `adit:gpg-blocked`, check the credential helper's access to its GPG agent.
 
 - **ClickHouse** uses `JSONCompactEachRowWithNamesAndTypes` internally.
   Omit the SQL `FORMAT` clause or use that exact format. Choose the CLI
-  output with `-f json` or `-f csv`.
+  output with `-f json` or `-f csv`. Adit reserves
+  `http_write_exception_in_output_format` for error reporting. A single
+  encoded record over 16 MiB fails the query before cell truncation.
+  Select fewer columns or shorten large values in SQL.
 - **MariaDB** uses the MySQL backend. Read-only statements must pass a
   server-side `EXPLAIN` preflight. This excludes `SHOW`, `SET`, `CALL`
   and compound commands. Use the catalog commands for inspection.

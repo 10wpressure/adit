@@ -164,6 +164,11 @@ indistinguishable from a log entry. Adit sets
 `SETTINGS`. The driver reports exceptions outside JSON. If the 25.8
 marker and message arrive separately, Adit handles the frame across reads.
 
+The reader scans each incoming chunk for LF and buffers one record at
+a time. It rejects a header or row over 16 MiB of encoded bytes excluding
+LF, even if the record never ends. This limit applies before JSON parsing.
+Decoded values and driver buffers can still raise peak memory above it.
+
 - Disable client compression for this text stream. Escape literal `?`
   as `??` before passing SQL through the client's placeholder parser.
 - Set `output_format_json_quote_decimals=1` and request quoted 64-bit

@@ -268,14 +268,9 @@ impl ClickHouseDb {
                 }
                 c = cursor.next() => c.context("reading result stream")?,
             };
-            if let Some(bytes) = &chunk {
-                pending.push(bytes);
-            } else if pending.start < pending.bytes.len() {
-                // A clean HTTP end also terminates the last JSON record.
-                pending.push(b"\n");
-            }
-
-            while let Some((line, lossy)) = pending.next_line() {
+            // A clean HTTP end also terminates the last JSON record.
+            for record in pending.lines(chunk.as_deref().unwrap_or(b"\n")) {
+                let (line, lossy) = record?;
                 let line = line.trim_end();
                 if line.is_empty() {
                     continue;
@@ -523,42 +518,33 @@ fn decode_row(
     Ok(())
 }
 
-/// The stream's bytes, cut into lines before they become text.
-///
-/// A chunk ends wherever the network ended it, which can be inside a
-/// multibyte character. Decoded chunk by chunk, both halves of one became
-/// U+FFFD, so `й` read as `��` in whichever cell a packet boundary fell —
-/// a changed value, intermittently, with nothing said. A newline byte is
-/// never part of a multibyte character, so a whole line is whole text.
+// Independent of the text retained after decoding and truncating cells.
+const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Default)]
 struct LineBuf {
     bytes: Vec<u8>,
-    /// where the next line starts: lines are read by moving this, and the
-    /// buffer is compacted once per chunk rather than once per line
-    start: usize,
 }
 
 impl LineBuf {
-    fn push(&mut self, chunk: &[u8]) {
-        self.bytes.drain(..self.start);
-        self.start = 0;
-        self.bytes.extend_from_slice(chunk);
-    }
-
-    /// The next whole line, with its newline, and whether any of it had to
-    /// be replaced: a `ClickHouse` `String` holds any bytes, and its JSON
-    /// passes them through. Replaced rather than refused, so one such value
-    /// does not cost the whole result; said, so it is not taken as data.
-    fn next_line(&mut self) -> Option<(String, bool)> {
-        let rest = &self.bytes[self.start..];
-        let nl = rest.iter().position(|&b| b == b'\n')?;
-        let raw = &rest[..=nl];
-        let line = match std::str::from_utf8(raw) {
-            Ok(text) => (text.to_owned(), false),
-            Err(_) => (String::from_utf8_lossy(raw).into_owned(), true),
-        };
-        self.start += nl + 1;
-        Some(line)
+    /// Scan only new bytes. Decode after framing since a chunk may end
+    /// inside a UTF-8 character and `ClickHouse` strings can hold arbitrary bytes.
+    fn lines(&mut self, chunk: &[u8]) -> impl Iterator<Item = Result<(String, bool)>> {
+        chunk.split_inclusive(|&b| b == b'\n').filter_map(|part| {
+            let complete = part.ends_with(b"\n");
+            if self.bytes.len() + part.len() > MAX_RECORD_BYTES + usize::from(complete) {
+                return Some(Err(anyhow::anyhow!("ClickHouse record exceeds 16 MiB")));
+            }
+            self.bytes.extend_from_slice(part);
+            if !complete {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&self.bytes);
+            let lossy = matches!(text, std::borrow::Cow::Owned(_));
+            let line = text.into_owned();
+            self.bytes.clear();
+            Some(Ok((line, lossy)))
+        })
     }
 }
 
@@ -568,7 +554,9 @@ mod tests {
     #[test]
     #[ignore = "measure one synthetic ClickHouse record in a fresh process"]
     fn wide_record_probe() -> Result<()> {
-        let size = std::env::var("ADIT_PROBE_CHUNK")?.parse::<usize>()?;
+        let size = std::env::var("ADIT_PROBE_CHUNK")
+            .unwrap_or_else(|_| "4096".into())
+            .parse::<usize>()?;
         let unfinished = std::env::var_os("ADIT_PROBE_UNFINISHED").is_some();
         let mut row = format!("[\"{}", "泰".repeat(87_381));
         if !unfinished {
@@ -582,8 +570,8 @@ mod tests {
         let mut budget = crate::db::Budget::default();
         let start = std::time::Instant::now();
         for chunk in row.as_bytes().chunks(size) {
-            pending.push(chunk);
-            while let Some((line, lossy)) = pending.next_line() {
+            for record in pending.lines(chunk) {
+                let (line, lossy) = record?;
                 decode_row(&line, lossy, &mut out, &mut budget)?;
             }
         }
@@ -635,9 +623,8 @@ mod tests {
                 let width = rng.random_range(1..=remaining.len().min(12));
                 let (chunk, rest) = remaining.split_at(width);
                 remaining = rest;
-                buffer.push(chunk);
-                while let Some(line) = buffer.next_line() {
-                    got.push(line);
+                for line in buffer.lines(chunk) {
+                    got.push(line.unwrap());
                     assert!(got.len() <= expected.len(), "seed={seed}, input={bytes:?}");
                 }
             }
@@ -655,8 +642,8 @@ mod tests {
             let mut buf = LineBuf::default();
             let mut got = String::new();
             for chunk in [&bytes[..cut], &bytes[cut..]] {
-                buf.push(chunk);
-                while let Some((line, lossy)) = buf.next_line() {
+                for record in buf.lines(chunk) {
+                    let (line, lossy) = record.unwrap();
                     assert!(
                         !lossy,
                         "cut at byte {cut} was taken for bytes that are not text"
@@ -666,14 +653,12 @@ mod tests {
             }
             assert_eq!(got, text, "cut at byte {cut}");
         }
-        // and one byte at a time: a character over three chunks, and the
-        // buffer compacted while a line is half read
+        // A character can span more than two chunks.
         let mut buf = LineBuf::default();
         let mut got = String::new();
         for b in bytes {
-            buf.push(std::slice::from_ref(b));
-            while let Some((line, _)) = buf.next_line() {
-                got.push_str(&line);
+            for record in buf.lines(std::slice::from_ref(b)) {
+                got.push_str(&record.unwrap().0);
             }
         }
         assert_eq!(got, text, "one byte at a time");
@@ -684,12 +669,26 @@ mod tests {
     #[test]
     fn bytes_that_are_not_text_are_replaced_not_fatal() {
         let mut buf = LineBuf::default();
-        buf.push(b"[\"a\xffb\"]\n");
+        let mut lines = buf.lines(b"[\"a\xffb\"]\n");
         assert_eq!(
-            buf.next_line(),
-            Some(("[\"a\u{FFFD}b\"]\n".to_owned(), true))
+            lines.next().unwrap().unwrap(),
+            ("[\"a\u{FFFD}b\"]\n".to_owned(), true)
         );
-        assert_eq!(buf.next_line(), None);
+        assert!(lines.next().is_none());
+    }
+
+    #[test]
+    fn record_limit_excludes_newline_and_applies_before_decoding() {
+        let mut buf = LineBuf::default();
+        let full = vec![b'x'; MAX_RECORD_BYTES];
+        assert!(buf.lines(&full).next().is_none());
+        for extra in [b"x".as_slice(), b"x\n"] {
+            assert!(buf.lines(extra).next().unwrap().is_err());
+            assert_eq!(buf.bytes.len(), MAX_RECORD_BYTES);
+        }
+        let mut lines = buf.lines(b"\nnext\n");
+        assert_eq!(lines.next().unwrap().unwrap().0.len(), MAX_RECORD_BYTES + 1);
+        assert_eq!(lines.next().unwrap().unwrap().0, "next\n");
     }
     use super::*;
 
