@@ -49,6 +49,28 @@ permitted option. An `AND` needs all its terms. Review changes to the list,
 scope exceptions to an exact crate version and inspect bundled assets
 separately. Adit remains licensed under MIT or Apache-2.0.
 
+### Binary notices
+
+From a clean checkout, use the same host, target and features as the release.
+Fetch dependencies once with `cargo fetch --locked`. The remaining steps
+run offline. Use fresh directories under `target/` for each release.
+
+```sh
+cargo vendor --frozen --versioned-dirs target/vendor >/dev/null
+cargo run --frozen --example notices -- x86_64-unknown-linux-gnu adit target/vendor target/cli-notices
+cargo run --frozen --example notices -- aarch64-apple-darwin adit-gui target/vendor target/gui-notices
+```
+
+The generator collects license files from the target's normal and build
+dependencies. It assumes default CLI features or `gui` for the desktop app.
+It includes nested notices, Lucide and Feather terms and the source of
+MPL-2.0 dependencies, ring and SeaHash in `sources/`. Ship this directory
+intact with `THIRD-PARTY-NOTICES.txt` and both Adit licenses. Inspect upstream
+terms and assets on upgrades, including any code with notices in its headers.
+Review [missing package texts](dev/notice-fallbacks.txt) against the upstream
+revision recorded in the crate. For a patched dependency, review its license
+and include the actual modified sources before distributing the binary.
+
 ## Changes and tests
 
 - Keep backend behavior in `src/db/`. Match the `Db` variants explicitly
