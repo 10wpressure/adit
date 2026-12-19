@@ -5,4 +5,4 @@
 # Starts a background install. The previous binary remains available
 # until the build succeeds. Inspect the log if the installed binary is stale.
 log="$(git rev-parse --git-dir)/adit-install.log"
-nohup cargo install --path . --locked --quiet >"$log" 2>&1 &
+nohup cargo install --path . --locked --bin adit --quiet >"$log" 2>&1 &
