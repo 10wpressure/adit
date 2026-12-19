@@ -71,6 +71,27 @@ Review [missing package texts](dev/notice-fallbacks.txt) against the upstream
 revision recorded in the crate. For a patched dependency, review its license
 and include the actual modified sources before distributing the binary.
 
+### Checking a binary archive
+
+Build each executable separately with `--locked --release --target TARGET`.
+Add `--features gui --bin adit-gui` for the standalone macOS client.
+With a fresh `target/vendor` as above, run these commands from the repo root.
+
+```sh
+target=aarch64-apple-darwin
+for bin in adit adit-gui; do
+  exe="target/$target/release/$bin"
+  archive="target/$bin-$target.tar.gz"
+  dev/package.sh pack "$target" "$exe" "$archive"
+  dev/package.sh check "$target" "$exe" "$archive"
+done
+```
+
+For Linux, select the matching target and run the CLI steps only. The script
+unpacks the local archive and compares the executable, both licenses, notices
+and corresponding sources with the release inputs. Use only trusted local
+artifacts. Check the target matches the build. No upload is performed.
+
 ## Changes and tests
 
 - Keep backend behavior in `src/db/`. Match the `Db` variants explicitly
