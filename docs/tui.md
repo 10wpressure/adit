@@ -58,6 +58,7 @@ the query to history. Use Space then `[` to recover it during the session.
 | --- | --- |
 | `j`, `k`, `g`, `G` | Move down, up, to the first row or to the last row |
 | Enter or `o` | Connect, expand, preview or retry a failed lookup |
+| `b` | Browse a PostgreSQL table in a new read-only tab |
 | `/` | Filter the tree by one or more space-separated terms |
 | `s`, `S` | Inspect columns and keys, or indexes |
 | `y` | Copy the qualified name or the error on a failed row |
@@ -76,6 +77,33 @@ use Ctrl+N and Ctrl+P to move, Enter to open. The preview shows metadata.
 metadata. PostgreSQL's `no access` label reflects the privileges reported
 by the server. Hiding a table only changes the tree. Search and completion
 can still find it. See [local state](../SECURITY.md#local-state) for storage paths.
+
+### Browse PostgreSQL rows
+
+Open the database read-only and press `b` on a table. The first page is
+unordered. The top pane shows the target, generated SQL, bound values and
+selected cell. Enter on a table still opens the usual SQL preview.
+
+1. Press `f`. Use Tab or ↑/↓ to move between fields and ←/→ to choose a
+   column or direction. Select `—` to clear a column.
+2. Choose an equality filter such as `symbol`, type `BTCUSDT` in the value
+   field and order by `snapshot_time` descending. Add a second sort column
+   to break ties. Enter applies the draft on page one. To switch symbols,
+   press `f`, Ctrl+U, type the new symbol and press Enter. The order stays.
+3. Use `[` and `]` to page, `r` to refresh and Esc to cancel. A failed or
+   cancelled request keeps the previous rows. Space then `[` or `]` still
+   navigates SQL history, opening a SQL tab from Browse.
+
+Equality supports text, varchar, smallint, integer, bigint, boolean
+(`true` or `false`) and UUID. Values are bound as data. Type text without
+SQL quotes. Sorting and filtering run on the server before the limit.
+Paging requires a sort. Ties and concurrent changes can shift page
+boundaries, and deep offsets cost more because PostgreSQL skips more rows.
+
+Each page shows up to 25 rows. Adit fetches one extra row to detect the
+next page. If the retention cap prevents that check, the next page is
+unknown and forward paging stops. Copy and CSV export use only the
+visible page, with the usual [result caveats](#editor-and-results).
 
 ### Editing profiles
 

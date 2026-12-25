@@ -13,6 +13,15 @@ use sqlx::{
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) enum PgStatement<'a> {
+    Sql(&'a str),
+    Page {
+        sql: &'a str,
+        offset: i64,
+        filter: Option<(&'a str, &'a str)>,
+    },
+}
+
 pub struct PgDb {
     pool: sqlx::PgPool,
     access: Access,
@@ -202,6 +211,38 @@ impl PgDb {
         cancel: &CancellationToken,
         deadline: Duration,
     ) -> Result<QueryResult> {
+        self.execute(conn, PgStatement::Sql(sql), query_id, cancel, deadline)
+            .await
+    }
+
+    pub(crate) async fn page(
+        &self,
+        statement: PgStatement<'_>,
+        id: &str,
+        cancel: &CancellationToken,
+        deadline: Duration,
+    ) -> Result<QueryResult> {
+        anyhow::ensure!(
+            self.access.is_read_only(),
+            "Browse requires read-only access"
+        );
+        let mut conn = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(QueryResult { cancelled: true, ..Default::default() }),
+            conn = self.acquire(deadline) => conn?,
+        };
+        self.execute(&mut conn, statement, id, cancel, deadline)
+            .await
+    }
+
+    async fn execute(
+        &self,
+        conn: &mut PgConnection,
+        statement: PgStatement<'_>,
+        query_id: &str,
+        cancel: &CancellationToken,
+        deadline: Duration,
+    ) -> Result<QueryResult> {
         if cancel.is_cancelled() {
             return Ok(QueryResult {
                 cancelled: true,
@@ -210,7 +251,9 @@ impl PgDb {
         }
 
         if !self.access.is_read_only() {
-            return self.run(conn, sql, query_id, cancel, deadline, None).await;
+            return self
+                .run(conn, statement, query_id, cancel, deadline, None)
+                .await;
         }
 
         let mut tx = conn
@@ -218,7 +261,7 @@ impl PgDb {
             .await
             .context("starting a read-only transaction")?;
         let out = self
-            .run(&mut tx, sql, query_id, cancel, deadline, None)
+            .run(&mut tx, statement, query_id, cancel, deadline, None)
             .await;
         // nothing was written, so a failure to roll back is not worth
         // replacing the query's own error with; dropping tx queues one too
@@ -229,7 +272,7 @@ impl PgDb {
     pub(super) async fn run(
         &self,
         conn: &mut PgConnection,
-        sql: &str,
+        statement: PgStatement<'_>,
         query_id: &str,
         cancel: &CancellationToken,
         deadline: Duration,
@@ -250,9 +293,25 @@ impl PgDb {
         // until this returns, `kill` can stop it from outside
         let _held = self.in_flight.hold(query_id, pid);
 
-        // sqlx 0.9 accepts only &'static str by default to discourage
-        // injection; this text is the user's own editor buffer
-        let mut rows = sqlx::query(AssertSqlSafe(sql.to_owned())).fetch(&mut *conn);
+        let sql = match statement {
+            PgStatement::Sql(sql) | PgStatement::Page { sql, .. } => sql,
+        };
+        let mut query = sqlx::query(AssertSqlSafe(sql.to_owned()));
+        if let PgStatement::Page { offset, filter, .. } = statement {
+            query = query.bind(offset);
+            if let Some((kind, value)) = filter {
+                query = match kind {
+                    "TEXT" | "VARCHAR" => query.bind(value),
+                    "INT2" => query.bind(value.parse::<i16>()?),
+                    "INT4" => query.bind(value.parse::<i32>()?),
+                    "INT8" => query.bind(value.parse::<i64>()?),
+                    "BOOL" => query.bind(value.parse::<bool>()?),
+                    "UUID" => query.bind(value.parse::<uuid::Uuid>()?),
+                    _ => anyhow::bail!("Browse cannot filter {kind} columns"),
+                };
+            }
+        }
+        let mut rows = query.fetch(&mut *conn);
         let read = async {
             let taken =
                 super::take_rows(&mut rows, |r, i, _| cell_to_string(r, i), is_null).await?;

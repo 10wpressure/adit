@@ -84,10 +84,15 @@ fn unreadable(r: &QueryResult) -> String {
     out
 }
 
+pub(super) enum Request {
+    Sql(String),
+    Browse(Box<super::browse::Browse>),
+}
+
 pub(super) fn spawn_query(
     db: &Arc<Db>,
     tx: &mpsc::Sender<Msg>,
-    sql: String,
+    request: Request,
     id: String,
     tab: tabs::TabId,
     cancel: CancellationToken,
@@ -95,10 +100,15 @@ pub(super) fn spawn_query(
 ) {
     let (db, tx) = (db.clone(), tx.clone());
     tokio::spawn(async move {
-        let mut out = match db
-            .query_session_cancellable(&sql, &id, &cancel, QUERY_TIMEOUT)
-            .await
-        {
+        let (result, page) = match request {
+            Request::Sql(sql) => (
+                db.query_session_cancellable(&sql, &id, &cancel, QUERY_TIMEOUT)
+                    .await,
+                None,
+            ),
+            Request::Browse(page) => (page.fetch(&db, &id, &cancel).await, Some(page)),
+        };
+        let mut out = match result {
             Ok(r) => Ok(r),
             Err(e) => {
                 cancel.cancel(); // a timeout leaves the server working
@@ -120,6 +130,7 @@ pub(super) fn spawn_query(
             });
         }
         let reply = QueryReply {
+            page,
             id,
             tab,
             result: out,
@@ -132,6 +143,10 @@ pub(super) fn spawn_query(
 }
 
 pub(super) fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
+    start(app, tx, Request::Sql(sql));
+}
+
+pub(super) fn start(app: &mut App, tx: &mpsc::Sender<Msg>, request: Request) {
     let Some(db) = app.db() else {
         app.status = "not connected · ⏎ a connection in the tree to open it".into();
         return;
@@ -144,14 +159,16 @@ pub(super) fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
         tok.cancel(); // supersede whatever is in flight
         app.superseded.insert(old);
     }
-    app.history.remember(&sql, &app.active);
+    if let Request::Sql(sql) = &request {
+        app.history.remember(sql, &app.active);
+    }
     let id = new_query_id();
     let cancel = CancellationToken::new();
     app.running = Some((id.clone(), cancel.clone()));
     let tab = app.current_tab_id();
     app.busy = true;
     app.status = "running… (esc cancels)".into();
-    spawn_query(&db, tx, sql, id, tab, cancel, app.origin(&app.active));
+    spawn_query(&db, tx, request, id, tab, cancel, app.origin(&app.active));
 }
 
 pub(super) fn run_at_cursor(app: &mut App, tx: &mpsc::Sender<Msg>) {
@@ -219,12 +236,35 @@ pub(super) fn query_replied(app: &mut App, conn: &str, reply: QueryReply) {
         }
         return;
     }
-    if app.running.as_ref().is_some_and(|(id, _)| *id == reply.id) {
+    let current = app.running.as_ref().is_some_and(|(id, _)| *id == reply.id);
+    if current {
         app.running = None;
     }
     app.busy = app.running.is_some();
+    if let Some(mut page) = reply.page {
+        if !current || !app.dbs.contains_key(conn) {
+            if reply.still_running
+                || reply
+                    .result
+                    .as_ref()
+                    .is_ok_and(|r| r.cancel_error.is_some())
+            {
+                app.status = format!("Browse cancellation unconfirmed on {conn}");
+            }
+            return;
+        }
+        match reply.result {
+            Ok(mut r) if !r.cancelled && r.cancel_error.is_none() => {
+                page.retain_visible(&mut r);
+                app.result_arrived(conn, reply.tab, r, Some(page));
+            }
+            Ok(r) => app.status = describe(&r),
+            Err(why) => app.status = why,
+        }
+        return;
+    }
     match reply.result {
-        Ok(r) => app.result_arrived(conn, reply.tab, r),
+        Ok(r) => app.result_arrived(conn, reply.tab, r, None),
         Err(why) => app.query_failed(conn, reply.tab, why),
     }
 }
@@ -272,9 +312,16 @@ impl App {
     ///
     /// A result can arrive after a tab switch. Park it on the original
     /// tab so the rows are there when the user returns.
-    pub(super) fn result_arrived(&mut self, conn: &str, tab: tabs::TabId, r: QueryResult) {
+    pub(super) fn result_arrived(
+        &mut self,
+        conn: &str,
+        tab: tabs::TabId,
+        r: QueryResult,
+        browse: Option<Box<super::browse::Browse>>,
+    ) {
         let note = describe(&r);
         let grid = tabs::Grid {
+            browse,
             widths: draw::column_widths(&r),
             result: r,
             from: conn.to_owned(),
@@ -298,6 +345,10 @@ impl App {
     /// asked for now, belonging to no query and no tab. Labelled with the
     /// connection it was read from, which need not be the editor's.
     pub(super) fn view_arrived(&mut self, conn: &str, r: Result<QueryResult, String>) {
+        if self.browse.is_some() {
+            self.status = "open a SQL tab to inspect structure or indexes".into();
+            return;
+        }
         let grid = match r {
             Ok(r) => {
                 self.status = describe(&r);
@@ -361,6 +412,7 @@ impl App {
     pub(super) fn clear_grid(&mut self) {
         self.result = QueryResult::default();
         self.result_error = None;
+        self.browse = None;
         self.result_epoch += 1;
         self.widths.clear();
         self.col_offset = 0;

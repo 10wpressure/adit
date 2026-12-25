@@ -123,6 +123,8 @@ jobs:
         env:
           XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg
         run: ./target/debug/adit --query-check
+      - name: read-only table paging in the terminal
+        run: cargo test --lib browse_postgres_pages -- --ignored
       - name: SQLite, which needs no server
         env:
           XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg

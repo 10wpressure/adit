@@ -8,6 +8,7 @@
 //! connection used to be, which looks like a glitch rather than the wrong
 //! server.
 
+mod browse;
 mod cache;
 mod catalog;
 mod catalog_load;
@@ -190,6 +191,7 @@ enum Work {
 /// newer one's handle, and a result from the connection you had just left
 /// was drawn under the one you had moved to.
 pub struct QueryReply {
+    page: Option<Box<browse::Browse>>,
     /// the id `running` holds while this query is in flight
     pub id: String,
     /// the tab it was run from, on its own connection: an id, since tab
@@ -338,6 +340,7 @@ struct App {
     /// the grid: the previous result left on screen under a failed query
     /// looks like that query's answer.
     result_error: Option<String>,
+    browse: Option<Box<browse::Browse>>,
     /// queries a newer one cancelled. Their replies are dropped: the newer
     /// query's answer is the one wanted, and an older reply landing after
     /// it would replace it. A query cancelled any other way — esc, a
@@ -596,7 +599,11 @@ impl App {
                 // asking for a tab is asking to be in it; from the results
                 // pane the only visible effect would otherwise be the
                 // title changing. A refused move does not steal focus.
-                self.focus = Focus::Editor;
+                self.focus = if self.browse.is_some() {
+                    Focus::Results
+                } else {
+                    Focus::Editor
+                };
                 self.status = format!("tab {at} of {of}");
             }
             Err(parked) => {
@@ -638,6 +645,7 @@ impl App {
             row_offset: std::mem::take(&mut self.row_offset),
             from: std::mem::take(&mut self.result_from),
             error: self.result_error.take(),
+            browse: self.browse.take(),
         }
     }
 
@@ -655,6 +663,7 @@ impl App {
         self.row_offset = grid.row_offset;
         self.result_from = grid.from;
         self.result_error = grid.error;
+        self.browse = grid.browse;
         // the pane is a different thing now, even if it is now empty
         self.result_epoch += 1;
     }
@@ -866,6 +875,7 @@ fn build_app(
         result: QueryResult::default(),
         result_from: active.to_owned(),
         result_error: None,
+        browse: None,
         superseded: HashSet::new(),
         switch_seq: 0,
         switching_to: None,
@@ -1167,6 +1177,13 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
     // swapped. Replies from *other* live connections are wanted, and are
     // routed to their own catalog below.
     if origin.epoch != app.epoch(&origin.profile) {
+        if let Work::Query(reply) = work
+            && reply.page.is_some()
+            && app.running.as_ref().is_some_and(|(id, _)| *id == reply.id)
+        {
+            app.running = None;
+            app.busy = false;
+        }
         return;
     }
     match work {

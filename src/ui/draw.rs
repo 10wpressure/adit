@@ -179,7 +179,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let right = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Percentage(35),
+            if app.browse.is_some() {
+                Constraint::Length(10)
+            } else {
+                Constraint::Percentage(35)
+            },
             Constraint::Min(3),
             Constraint::Length(3),
         ])
@@ -663,6 +667,22 @@ fn tab_title(app: &mut App, mode: &str, area: Rect) -> Line<'static> {
 }
 
 fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
+    if app.browse.is_some() {
+        let title = tab_title(app, "Browse", area);
+        if let Some(page) = &app.browse {
+            let text = page.summary(&app.result, app.row, app.col_offset);
+            f.render_widget(
+                Paragraph::new(text).wrap(Wrap { trim: false }).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(app.theme.border(app.editing_browse()))
+                        .title(title),
+                ),
+                area,
+            );
+        }
+        return;
+    }
     let mode = match app.editor.mode {
         EditorMode::Normal => "NORMAL",
         EditorMode::Insert => "INSERT",
@@ -1163,6 +1183,10 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     }
 
     let hints = match app.focus {
+        _ if app.editing_browse() => "Tab move  ←/→ choose  ⏎ apply  esc cancel",
+        Focus::Editor | Focus::Results if app.browse.is_some() => {
+            "f filter/order  [/] page  r refresh  esc cancel  y/Y copy  e/w CSV"
+        }
         Focus::Catalog => match app.workspace.filter.as_ref() {
             // while it is taking keys, `j`, `q` and `␣` are all characters
             // in the query, so advertising them would be a lie
@@ -1172,7 +1196,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 "- unhide  H stop showing hidden  j/k move  ⏎/o open  ␣ menu  q quit"
             }
             None => {
-                "j/k move  ⏎/o open  x close  s structure  / filter  m ★  - hide  H hidden  y copy  ␣ menu  q quit"
+                "j/k move  ⏎/o open  b browse  x close  s structure  / filter  m ★  - hide  H hidden  y copy  ␣ menu  q quit"
             }
         },
         Focus::Editor => match app.editor.mode {

@@ -2,6 +2,7 @@
 //! subject: tree shaping in `catalog`, scoring in `filter`, styles in
 //! `theme`. The helpers here are shared by the files below.
 
+mod browse;
 mod cache;
 mod completion;
 mod connections;
@@ -89,6 +90,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         result,
         result_from: "ch-dev".into(),
         result_error: None,
+        browse: None,
         superseded: HashSet::new(),
         switch_seq: 0,
         switching_to: None,
@@ -121,6 +123,7 @@ fn test_db() -> Arc<Db> {
 /// A query's reply, addressed as `spawn_query` addresses it.
 fn query_reply(id: &str, tab: crate::ui::tabs::TabId, result: Result<QueryResult, String>) -> Work {
     Work::Query(Box::new(QueryReply {
+        page: None,
         id: id.into(),
         tab,
         result,

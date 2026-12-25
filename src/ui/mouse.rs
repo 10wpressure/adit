@@ -50,6 +50,7 @@ pub(super) fn handle(
         || event.modifiers.contains(KeyModifiers::SHIFT)
         || app.confirm.is_some()
         || app.form.is_some()
+        || app.editing_browse()
         || app.picker.is_some()
     {
         return;

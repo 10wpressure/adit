@@ -735,7 +735,15 @@ impl SessionState {
                     .await
             }
             (Db::Postgres(p), Pinned::Postgres(c, pid)) if !p.access().is_read_only() => {
-                p.run(c, sql, id, cancel, deadline, Some(*pid)).await
+                p.run(
+                    c,
+                    postgres::PgStatement::Sql(sql),
+                    id,
+                    cancel,
+                    deadline,
+                    Some(*pid),
+                )
+                .await
             }
             (Db::Postgres(p), Pinned::Postgres(c, _)) => {
                 p.query_on(c, sql, id, cancel, deadline).await

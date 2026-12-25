@@ -70,6 +70,7 @@ pub struct Parked {
 /// pins the arithmetic so the number in this comment cannot drift.
 #[derive(Default)]
 pub struct Grid {
+    pub(super) browse: Option<Box<super::browse::Browse>>,
     pub result: crate::db::QueryResult,
     pub widths: Vec<u16>,
     pub col_offset: usize,

@@ -394,7 +394,7 @@ async fn a_failed_query_shows_the_reason_the_server_gave() {
     spawn_query(
         &db,
         &tx,
-        "SELECT * FROM missing_table".into(),
+        query::Request::Sql("SELECT * FROM missing_table".into()),
         "q1".into(),
         1,
         CancellationToken::new(),

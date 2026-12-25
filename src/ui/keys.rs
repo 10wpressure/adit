@@ -67,7 +67,7 @@ fn is_text(app: &App) -> bool {
     }
     // the picker's prompt and the form's rows are text fields over the
     // whole application, so they answer before the focused pane does
-    if app.picker.is_some() {
+    if app.picker.is_some() || app.editing_browse() {
         return true;
     }
     if let Some(f) = app.form.as_ref() {
@@ -167,11 +167,11 @@ fn esc_is_the_editors(app: &App) -> bool {
         || editor_waits(app) != Waits::Nothing
 }
 
-fn cancel_running(app: &mut App) {
+pub(super) fn cancel_running(app: &mut App) {
     match app.running.take() {
         Some((_, tok)) => {
             tok.cancel();
-            app.status = "cancelling…".into();
+            app.status = "cancellation requested".into();
         }
         None => app.status = "nothing running".into(),
     }
@@ -230,9 +230,24 @@ pub fn quits(app: &App, k: &KeyEvent) -> bool {
     app.confirm.is_none()
         && app.picker.is_none()
         && app.form.is_none()
+        && !app.editing_browse()
         && !typing
         && !filtering
         && editor_waits(app) == Waits::Nothing
+}
+
+fn leader_command(code: KeyCode) -> Option<super::leader::Cmd> {
+    match code {
+        KeyCode::Char(c) => crate::ui::leader::lookup(c),
+        KeyCode::Tab => Some(crate::ui::leader::NEXT_PANE),
+        // the arrows mean what hjkl mean; nothing is gained by
+        // insisting on the vim spelling for a direction
+        KeyCode::Left => crate::ui::leader::lookup('h'),
+        KeyCode::Down => crate::ui::leader::lookup('j'),
+        KeyCode::Up => crate::ui::leader::lookup('k'),
+        KeyCode::Right => crate::ui::leader::lookup('l'),
+        _ => None,
+    }
 }
 
 pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sender<Msg>) {
@@ -265,20 +280,14 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
         form_key(app, k, reg, tx, ctrl);
         return;
     }
+    if app.editing_browse() {
+        super::browse::key(app, tx, k.code, ctrl);
+        return;
+    }
     // a pending leader owns the next key, and esc takes it back
     if app.leader {
         app.leader = false;
-        let cmd = match k.code {
-            KeyCode::Char(c) => crate::ui::leader::lookup(c),
-            KeyCode::Tab => Some(crate::ui::leader::NEXT_PANE),
-            // the arrows mean what hjkl mean; nothing is gained by
-            // insisting on the vim spelling for a direction
-            KeyCode::Left => crate::ui::leader::lookup('h'),
-            KeyCode::Down => crate::ui::leader::lookup('j'),
-            KeyCode::Up => crate::ui::leader::lookup('k'),
-            KeyCode::Right => crate::ui::leader::lookup('l'),
-            _ => None,
-        };
+        let cmd = leader_command(k.code);
         if let Some(cmd) = cmd {
             run_leader(app, cmd, reg, tx);
         } else {
@@ -287,6 +296,13 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
         return;
     }
 
+    if app.browse.is_some() && app.focus != Focus::Catalog {
+        app.focus = Focus::Results;
+        if !ctrl && matches!(k.code, KeyCode::Char('f' | '[' | ']' | 'r')) {
+            super::browse::key(app, tx, k.code, ctrl);
+            return;
+        }
+    }
     if app.focus == Focus::Editor && k.code == KeyCode::Enter && k.modifiers == KeyModifiers::ALT {
         super::query::run_at_cursor(app, tx);
         return;
@@ -388,6 +404,15 @@ pub fn handle_paste(app: &mut App, text: &str, tx: &mpsc::Sender<Msg>) {
         }
         return;
     }
+    if app.editing_browse() {
+        if let Some(page) = &mut app.browse {
+            page.paste(text);
+        }
+        return;
+    }
+    if app.browse.is_some() && app.focus == Focus::Editor {
+        return;
+    }
     // a pending leader is waiting for a key, and a paste is not one
     app.leader = false;
     match app.focus {
@@ -448,6 +473,12 @@ fn global_chord(app: &mut App, code: KeyCode, tx: &mpsc::Sender<Msg>) -> bool {
 /// text, so a query lost this way was unrecoverable. Inserting goes
 /// through `Lines`, which leaves the history intact.
 pub fn open_table(app: &mut App, tx: &mpsc::Sender<Msg>, quoted: &str) {
+    if app.browse.is_some() {
+        app.tab(crate::ui::TabAction::New);
+        if app.browse.is_some() {
+            return;
+        }
+    }
     if app.replaceable() {
         let sql = format!("SELECT *\nFROM {quoted}\nLIMIT 200");
         app.editor = EditorState::new(Lines::from(sql.as_str()));
@@ -474,6 +505,12 @@ fn run_leader(
 ) {
     use crate::ui::leader::Cmd;
     app.status.clear();
+    if app.browse.is_some() && matches!(cmd, Cmd::HistoryBack | Cmd::HistoryForward) {
+        app.tab(crate::ui::TabAction::New);
+        if app.browse.is_some() {
+            return;
+        }
+    }
     match cmd {
         Cmd::PaneLeft | Cmd::PaneDown | Cmd::PaneUp | Cmd::PaneRight => {
             if let Some(to) = toward(app.focus, cmd) {
@@ -483,13 +520,7 @@ fn run_leader(
         Cmd::Profiles => offer_config(app, &crate::config::Config::path()),
         Cmd::SwapAccess => request_access(app, reg, tx, crate::ui::leader::other(app.access)),
 
-        Cmd::CancelQuery => match app.running.take() {
-            Some((_, tok)) => {
-                tok.cancel();
-                app.status = "cancelling…".into();
-            }
-            None => app.status = "nothing running".into(),
-        },
+        Cmd::CancelQuery => cancel_running(app),
         Cmd::NextPane => app.focus = next_focus(app.focus),
         Cmd::CopyMessage => {
             let status = app.status.clone();
@@ -558,17 +589,10 @@ fn complete_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>) -> bool {
     }
 }
 
-/// `s` on a table: its columns, types, nullability and keys.
-///
-/// It lands in the results pane rather than a pane of its own. The grid
-/// already scrolls, already copies with `y`, and already handles a table
-/// wider than the terminal — a second renderer for five columns would be
-/// one more thing to keep in step for no gain. The query buffer is left
-/// alone, so `^E` still re-runs whatever was written there.
-fn table_view(app: &mut App, tx: &mpsc::Sender<Msg>, what: crate::ui::Catalogue) {
+fn selected_table(app: &mut App, what: &str) -> Option<super::Preview> {
     let Some((profile, Some(idx))) = cursor(app) else {
-        app.status = format!("{} is for a table; ⏎ opens a connection", what.noun());
-        return;
+        app.status = format!("{what} is for a table; ⏎ opens a connection");
+        return None;
     };
     let node = app
         .catalogs
@@ -582,9 +606,38 @@ fn table_view(app: &mut App, tx: &mpsc::Sender<Msg>, what: crate::ui::Catalogue)
         ..
     }) = node
     else {
-        app.status = format!("{} is for a table; ⏎ opens a database", what.noun());
+        app.status = format!("{what} is for a table; ⏎ opens a database");
+        return None;
+    };
+    Some(super::Preview {
+        connection: profile,
+        database,
+        qualifier,
+        name,
+    })
+}
+
+/// `s` on a table: its columns, types, nullability and keys.
+///
+/// It lands in the results pane rather than a pane of its own. The grid
+/// already scrolls, already copies with `y`, and already handles a table
+/// wider than the terminal — a second renderer for five columns would be
+/// one more thing to keep in step for no gain. The query buffer is left
+/// alone, so `^E` still re-runs whatever was written there.
+fn table_view(app: &mut App, tx: &mpsc::Sender<Msg>, what: crate::ui::Catalogue) {
+    let Some(super::Preview {
+        connection: profile,
+        database,
+        qualifier,
+        name,
+    }) = selected_table(app, what.noun())
+    else {
         return;
     };
+    if app.browse.is_some() {
+        app.status = "open a SQL tab to inspect structure or indexes".into();
+        return;
+    }
     // that row's connection, not the editor's: reading a table's shape
     // must not move the query buffer to another database. And that row's
     // database's: on Postgres the profile's own connection would describe
@@ -742,6 +795,11 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
             match name {
                 Some(n) => copy_to_clipboard(app, "name", &n, false),
                 None => app.status = "nothing selected".into(),
+            }
+        }
+        KeyCode::Char('b') => {
+            if let Some(table) = selected_table(app, "Browse") {
+                super::browse::open(app, reg, tx, table);
             }
         }
         KeyCode::Char('s') => table_view(app, tx, crate::ui::Catalogue::Columns),
@@ -950,6 +1008,7 @@ pub(crate) fn go_to_table(
     if want != app.active {
         app.swap_buffer(&want);
         app.active = want;
+        app.access = db.access();
     }
     let quoted = db.quote(&[qualifier, name]);
     open_table(app, tx, &quoted);
