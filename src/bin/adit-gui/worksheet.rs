@@ -5,7 +5,7 @@ use super::{
 };
 use adit::{
     conn,
-    db::{Db, QUERY_TIMEOUT, QueryResult, ROW_CAP},
+    db::{Db, QUERY_TIMEOUT, QueryResult, ROW_CAP, TablePage},
     ui,
 };
 use gpui_kit::component::{
@@ -17,7 +17,7 @@ use gpui_kit::component::{
     table::{DataTable, TableState},
 };
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, IntoElement, PromptLevel, Render,
+    AppContext as _, ClipboardItem, Context, Entity, EntityId, IntoElement, PromptLevel, Render,
     ScrollHandle, SharedString, Window, div, prelude::*, px, uniform_list,
 };
 use std::{future::Future, ops::Range, sync::Arc, time::Instant};
@@ -243,16 +243,90 @@ impl Worksheet {
         }
     }
 
-    fn preview(
+    fn preview(&mut self, ns: String, name: String, w: &mut Window, cx: &mut Context<Self>) {
+        let index = Tab::open_preview(&mut self.tabs, format!("Preview · {ns}.{name}"));
+        self.select(index, w, cx);
+        self.load_page(TablePage::new(ns, name), w, cx);
+    }
+
+    pub(super) fn sort_preview(
         &mut self,
-        title: String,
-        sql: SharedString,
-        w: &mut Window,
+        id: EntityId,
+        name: &str,
+        w: &Window,
         cx: &mut Context<Self>,
     ) {
-        let index = Tab::open_preview(&mut self.tabs, title);
-        self.select(index, w, cx);
-        self.query(sql, w, cx);
+        let Some(table) = &self.tabs[self.active].table else {
+            return;
+        };
+        if table.entity_id() == id
+            && let Some(page) = table.read(cx).delegate().page()
+        {
+            self.load_page(page.sorted(name), w, cx);
+        }
+    }
+
+    fn load_page(&mut self, mut page: TablePage, w: &Window, cx: &mut Context<Self>) {
+        let Some(db) = self.db.clone() else { return };
+        let tab = &mut self.tabs[self.active];
+        if tab.running.is_some() || tab.editor.is_some() {
+            return;
+        }
+        let cancel = self.worker.stop.child_token();
+        let id = tab.begin(cancel.clone());
+        let requested = cancel.clone();
+        let started = Instant::now();
+        self.job(
+            async move {
+                let sql = page.sql(&db, &cancel).await?;
+                let result = db
+                    .query_cancellable(&sql, &id.to_string(), &cancel, QUERY_TIMEOUT)
+                    .await;
+                Ok((page, sql, result))
+            },
+            w,
+            cx,
+            move |this, result, w, cx| {
+                let Some(tab) = Tab::finish(&mut this.tabs, id) else {
+                    return;
+                };
+                let result = result.and_then(|(mut page, sql, result)| {
+                    if tab.table.is_none() {
+                        tab.sql = sql.clone().into();
+                    }
+                    let mut data = result?;
+                    if let Some(reason) = &data.cancel_error {
+                        anyhow::bail!("Cancellation unconfirmed · {reason}");
+                    }
+                    anyhow::ensure!(
+                        !data.cancelled && !requested.is_cancelled(),
+                        "Preview cancelled"
+                    );
+                    page.retain_visible(&mut data);
+                    tab.sql = sql.into();
+                    tab.status = result_status(&data, started);
+                    let grid = Grid::preview(data, page, cx.weak_entity());
+                    tab.table = Some(Self::table(grid, w, cx));
+                    Ok(())
+                });
+                if let Err(e) = result {
+                    tab.notice = if tab.table.is_some() {
+                        format!("Showing previous result · {}", ui::whole(&e))
+                    } else {
+                        ui::whole(&e)
+                    };
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    fn table(grid: Grid, w: &mut Window, cx: &mut Context<Self>) -> Entity<TableState<Grid>> {
+        cx.new(|cx| {
+            TableState::new(grid, w, cx)
+                .row_selectable(false)
+                .col_selectable(false)
+        })
     }
 
     fn run_editor(&mut self, w: &Window, cx: &mut Context<Self>) {
@@ -292,11 +366,7 @@ impl Worksheet {
                 match result {
                     Ok(data) => {
                         tab.status = result_status(&data, started);
-                        tab.table = Some(cx.new(|cx| {
-                            TableState::new(Grid::new(data), w, cx)
-                                .row_selectable(false)
-                                .col_selectable(false)
-                        }));
+                        tab.table = Some(Self::table(Grid::new(data), w, cx));
                     }
                     Err(e) => tab.status = ui::whole(&e),
                 }
@@ -484,7 +554,7 @@ impl Worksheet {
                         let tab = &mut this.tabs[this.active];
                         if let Some((_, token)) = &tab.running {
                             token.cancel();
-                            tab.status = "Cancelling…".into();
+                            tab.notice = "Cancelling…".into();
                             cx.notify();
                         }
                     }))
@@ -492,6 +562,7 @@ impl Worksheet {
                 Button::new("edit-preview")
                     .primary()
                     .label("Edit in worksheet")
+                    .disabled(tab.sql.is_empty())
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.new_draft(this.tabs[this.active].sql.clone(), w, cx);
                     }))
@@ -599,17 +670,8 @@ impl Worksheet {
                                         .child(div().flex_1().truncate().child(name.clone()))
                                         .disabled(this.loading)
                                         .on_click(cx.listener(move |this, _, w, cx| {
-                                            if let (Some(ns), Some(db)) =
-                                                (&this.namespace, &this.db)
-                                            {
-                                                let qualified = db.quote(&[ns, &name]);
-                                                this.preview(
-                                                    format!("Preview · {ns}.{name}"),
-                                                    format!("SELECT * FROM {qualified} LIMIT 200")
-                                                        .into(),
-                                                    w,
-                                                    cx,
-                                                );
+                                            if let Some(ns) = &this.namespace {
+                                                this.preview(ns.clone(), name.clone(), w, cx);
                                             } else {
                                                 this.load_catalog(Some(name.clone()), w, cx);
                                             }
@@ -803,8 +865,55 @@ impl Worksheet {
             })
     }
 
+    fn pager(&self, page: &TablePage, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.tabs[self.active].running.is_some();
+        let button = |label: &'static str, target: Option<TablePage>| {
+            Button::new(label)
+                .compact()
+                .label(label)
+                .disabled(busy || target.is_none())
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if let Some(page) = &target {
+                        this.load_page(page.clone(), w, cx);
+                    }
+                }))
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .py_1()
+            .text_sm()
+            .child(button("Previous", page.previous()))
+            .child(
+                div()
+                    .id("page-range")
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(page.range())
+                    .child(page.range()),
+            )
+            .child(button("Next", page.next()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .id("order-hint")
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(page.hint())
+                    .child(page.hint()),
+            )
+    }
+
     fn results(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = &self.tabs[self.active];
+        let page = tab
+            .table
+            .as_ref()
+            .and_then(|t| t.read(cx).delegate().page())
+            .cloned();
         div()
             .size_full()
             .flex()
@@ -827,6 +936,20 @@ impl Worksheet {
                         .child(tab.sql.clone()),
                 )
             })
+            .when_some(page, |d, page| d.child(self.pager(&page, cx)))
+            .when(!tab.notice.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id("query-notice")
+                        .role(gpui_kit::Role::Status)
+                        .aria_label(tab.notice.clone())
+                        .px_4()
+                        .py_1()
+                        .text_sm()
+                        .text_color(cx.theme().warning)
+                        .child(tab.notice.clone()),
+                )
+            })
             .when(!tab.status.is_empty(), |d| {
                 d.child(
                     div()
@@ -847,14 +970,17 @@ impl Worksheet {
                     .when_some(tab.table.as_ref(), |d, t| {
                         d.child(DataTable::new(t).bordered(false))
                     })
-                    .when(tab.table.is_none() && tab.status.is_empty(), |d| {
-                        d.flex()
-                            .items_center()
-                            .justify_center()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Run a query or select a table to preview rows.")
-                    }),
+                    .when(
+                        tab.table.is_none() && tab.status.is_empty() && tab.notice.is_empty(),
+                        |d| {
+                            d.flex()
+                                .items_center()
+                                .justify_center()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Run a query or select a table to preview rows.")
+                        },
+                    ),
             )
     }
 }

@@ -150,9 +150,16 @@ Each profile opens read-only. Use **+** or ⌘T in a worksheet to open another
 draft. Press ⌘Enter to run the selection or the entire worksheet. Each tab
 keeps its draft and results together until you close it or quit Adit.
 
-Click a table to open a reusable 200-row preview. **Copy SQL** copies the
-statement that produced the grid. **Edit in worksheet** opens that SQL in a
-new draft without running it. Drag across cells and press ⌘C to copy them.
+Click a table to open a reusable preview. **Previous** and **Next** move
+through 200 rows at a time. Click a preview header to cycle through
+ascending, descending and default order. Each change sorts the full table
+on the server and returns to the first page. Adit uses a declared primary
+key when available. Ties and live changes can shift rows between pages.
+
+**Copy SQL** copies the statement that produced the grid, including the
+extra row requested to detect another page. **Edit in worksheet** opens
+that SQL in a new draft without running it. Drag across cells and press
+⌘C to copy them.
 
 ## Project
 

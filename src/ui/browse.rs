@@ -48,27 +48,19 @@ impl Browse {
                 "Browse requires a read-only PostgreSQL connection to this database".into(),
             );
         }
-        let mut sql = format!(
-            "SELECT * FROM {}",
-            db.quote(&[&table.qualifier, &table.name])
-        );
-        if let Some((name, _)) = &applied.filter {
-            sql.push_str(" WHERE ");
-            sql.push_str(&db.quote(&[name]));
-            sql.push_str(" = $2");
-        }
         let [(first, _), (second, _)] = &applied.order;
         if second.is_some() && (first.is_none() || first == second) {
             return Err("choose a first sort column and a distinct tie-breaker".into());
         }
-        for (i, (column, desc)) in applied.order.iter().enumerate() {
-            if let Some((name, _)) = column {
-                sql.push_str(if i == 0 { " ORDER BY " } else { ", " });
-                sql.push_str(&db.quote(&[name]));
-                sql.push_str(if *desc { " DESC" } else { " ASC" });
-            }
-        }
-        let _ = write!(sql, " LIMIT {} OFFSET $1", SIZE + 1);
+        let sql = db.page_sql(
+            [&table.qualifier, &table.name],
+            applied.filter.as_ref().map(|(name, _)| name.as_str()),
+            applied.order.iter().filter_map(|(column, desc)| {
+                column.as_ref().map(|(name, _)| (name.as_str(), *desc))
+            }),
+            SIZE,
+            None,
+        );
         Ok(Self {
             table,
             applied,
@@ -111,19 +103,7 @@ impl Browse {
     }
 
     pub(super) fn retain_visible(&mut self, r: &mut QueryResult) {
-        self.next = if r.rows.len() > SIZE {
-            Some(true)
-        } else if r.truncated {
-            None
-        } else {
-            Some(false)
-        };
-        // Only remove a suffix, so every grid index remains its source index.
-        r.rows.truncate(SIZE);
-        r.nulls.truncate(r.rows.len());
-        for marks in [&mut r.unreadable, &mut r.not_text, &mut r.truncated_cells] {
-            marks.retain(|&(row, _)| row < r.rows.len());
-        }
+        self.next = r.retain_page(SIZE);
     }
 
     pub(super) fn paste(&mut self, text: &str) {

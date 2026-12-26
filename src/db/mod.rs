@@ -9,6 +9,7 @@ pub mod dsn;
 pub mod error;
 mod foreign_keys;
 pub mod mysql;
+mod page;
 pub mod pg_text;
 pub mod postgres;
 pub mod sqlite;
@@ -22,6 +23,7 @@ pub use clickhouse::ClickHouseDb;
 pub use error::{NotRun, ServerError};
 pub use foreign_keys::{ForeignKey, KeyTable};
 pub use mysql::MySqlDb;
+pub use page::TablePage;
 pub use postgres::PgDb;
 pub use sqlite::SqliteDb;
 
@@ -1349,7 +1351,7 @@ impl Db {
         match self {
             Db::ClickHouse(_) => parts
                 .iter()
-                .map(|p| format!("`{}`", p.replace('`', "``")))
+                .map(|p| format!("`{}`", p.replace('\\', "\\\\").replace('`', "``")))
                 .collect::<Vec<_>>()
                 .join("."),
             Db::Postgres(_) => parts

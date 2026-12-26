@@ -10,6 +10,14 @@ submitted SQL with its result grid. Replies match a live request ID.
 Closing a tab or replacing a preview cancels its pending request and
 discards any late reply.
 
+The desktop preview and terminal Browse share identifier quoting, server
+ordering and lookahead handling in [db/page.rs](../src/db/page.rs).
+The desktop requests 201 rows and displays at most 200. The grid owns
+the applied order and range. A failed or cancelled fetch leaves the
+previous grid and SQL available. Desktop previews can use a declared
+primary key to break ties. Terminal Browse keeps explicit user ordering
+and bound PostgreSQL filter values. Neither workflow requests a total count.
+
 ## Code map
 
 | Area | Responsibility |

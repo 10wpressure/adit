@@ -1,10 +1,12 @@
-use adit::db::QueryResult;
+use super::worksheet::Worksheet;
+use adit::db::{QueryResult, TablePage};
 use gpui_kit::component::{
     ActiveTheme as _,
+    button::{Button, ButtonVariants as _},
     table::{Column, TableDelegate, TableState},
 };
 use gpui_kit::{
-    App, Context, Focusable as _, IntoElement, MouseButton, Window, div, prelude::*, px,
+    App, Context, Focusable as _, IntoElement, MouseButton, WeakEntity, Window, div, prelude::*, px,
 };
 
 use unicode_width::UnicodeWidthChar as _;
@@ -13,6 +15,7 @@ type Cell = (usize, usize);
 
 pub(super) struct Grid {
     data: QueryResult,
+    preview: Option<(TablePage, WeakEntity<Worksheet>)>,
     selection: Option<(Cell, Cell)>,
 }
 
@@ -20,8 +23,20 @@ impl Grid {
     pub fn new(data: QueryResult) -> Self {
         Self {
             data,
+            preview: None,
             selection: None,
         }
+    }
+
+    pub fn preview(data: QueryResult, page: TablePage, owner: WeakEntity<Worksheet>) -> Self {
+        Self {
+            preview: Some((page, owner)),
+            ..Self::new(data)
+        }
+    }
+
+    pub fn page(&self) -> Option<&TablePage> {
+        self.preview.as_ref().map(|(page, _)| page)
     }
 
     fn column_width(&self, ix: usize) -> f32 {
@@ -87,6 +102,40 @@ impl TableDelegate for Grid {
             .cloned()
             .unwrap_or_default()
     }
+    // GPUI's built-in sort changes the arrow before the server accepts
+    // the request. Render the committed direction with the grid instead.
+    fn render_th(
+        &mut self,
+        col: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let name = self.data.columns[col].0.clone();
+        let Some((page, owner)) = &self.preview else {
+            return div().w_full().child(name).into_any_element();
+        };
+        let (arrow, action) = match page.direction(&name) {
+            None => ("↕", "Sort ascending"),
+            Some(false) => ("↑", "Sort descending"),
+            Some(true) => ("↓", "Clear sort"),
+        };
+        let owner = owner.clone();
+        let id = cx.entity_id();
+        let label = format!("{action} · {name}");
+        Button::new(("sort-preview", col))
+            .ghost()
+            .compact()
+            .w_full()
+            .accessibility_label(label.clone())
+            .tooltip(label)
+            .child(div().flex_1().truncate().child(name.clone()))
+            .child(arrow)
+            .on_click(move |_, w, cx| {
+                let _ = owner.update(cx, |sheet, cx| sheet.sort_preview(id, &name, w, cx));
+            })
+            .into_any_element()
+    }
+
     fn render_td(
         &mut self,
         row: usize,

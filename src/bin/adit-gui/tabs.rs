@@ -14,6 +14,7 @@ pub(super) struct Tab {
     pub sql: SharedString,
     pub table: Option<Entity<TableState<Grid>>>,
     pub status: String,
+    pub notice: String,
     pub running: Option<(Uuid, CancellationToken)>,
 }
 
@@ -25,6 +26,7 @@ impl Tab {
             sql: SharedString::default(),
             table: None,
             status: String::new(),
+            notice: String::new(),
             running: None,
         }
     }
@@ -52,10 +54,16 @@ impl Tab {
     }
 
     pub fn start(&mut self, sql: SharedString, cancel: CancellationToken) -> Uuid {
-        let id = Uuid::new_v4();
         self.sql = sql;
         self.table = None;
-        self.status = "Running…".into();
+        self.status.clear();
+        self.begin(cancel)
+    }
+
+    /// Paging leaves the committed SQL, grid and warnings untouched until success.
+    pub fn begin(&mut self, cancel: CancellationToken) -> Uuid {
+        let id = Uuid::new_v4();
+        self.notice = "Running…".into();
         self.running = Some((id, cancel));
         id
     }
@@ -69,6 +77,7 @@ impl Tab {
                 .is_some_and(|(pending, _)| *pending == id)
         })?;
         tab.running = None;
+        tab.notice.clear();
         Some(tab)
     }
 }
