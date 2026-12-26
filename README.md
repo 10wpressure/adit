@@ -146,9 +146,13 @@ cargo install adit-db --locked --features gui --bin adit-gui
 adit-gui
 ```
 
-Each profile has a read-only worksheet. Click a table for a 200-row preview.
-Press ⌘Enter to run the selection or the entire worksheet. Drag across cells
-and press ⌘C to copy them.
+Each profile opens read-only. Use **+** or ⌘T in a worksheet to open another
+draft. Press ⌘Enter to run the selection or the entire worksheet. Each tab
+keeps its draft and results together until you close it or quit Adit.
+
+Click a table to open a reusable 200-row preview. **Copy SQL** copies the
+statement that produced the grid. **Edit in worksheet** opens that SQL in a
+new draft without running it. Drag across cells and press ⌘C to copy them.
 
 ## Project
 

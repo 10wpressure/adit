@@ -16,7 +16,7 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::{runtime::Handle, sync::Mutex};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-gpui::actions!(adit_gui, [RunSql, CopyCells, Quit]);
+gpui::actions!(adit_gui, [RunSql, NewWorksheet, CopyCells, Quit]);
 
 #[derive(Clone)]
 pub(super) struct Worker {
@@ -66,6 +66,7 @@ pub(super) fn run() -> anyhow::Result<()> {
             apply_theme(mode, cx);
             cx.set_app_identity("io.adit.desktop", "Adit");
             cx.bind_keys([
+                KeyBinding::new("cmd-t", NewWorksheet, Some("AditWorksheet")),
                 KeyBinding::new("cmd-enter", RunSql, Some("AditWorksheet > Input")),
                 KeyBinding::new("cmd-c", CopyCells, Some("AditGrid")),
                 KeyBinding::new("cmd-q", Quit, None),

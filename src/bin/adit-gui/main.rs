@@ -4,6 +4,8 @@ mod desktop;
 #[cfg(target_os = "macos")]
 mod grid;
 #[cfg(target_os = "macos")]
+mod tabs;
+#[cfg(target_os = "macos")]
 mod worksheet;
 
 fn main() -> anyhow::Result<()> {

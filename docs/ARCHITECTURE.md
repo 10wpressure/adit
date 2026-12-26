@@ -3,7 +3,12 @@
 Adit has three entry points into the same database adapters. The CLI
 executes a command and exits. The terminal UI keeps connections, query
 tabs and results alive across interactions. The optional macOS GUI
-keeps one read-only worksheet per profile.
+keeps a read-only connection and catalog per profile. Each profile has
+independent worksheet tabs and one reusable table preview. A worksheet
+owns its editor, including selection and undo history. Each tab keeps the
+submitted SQL with its result grid. Replies match a live request ID.
+Closing a tab or replacing a preview cancels its pending request and
+discards any late reply.
 
 ## Code map
 

@@ -1,6 +1,7 @@
 use super::{
-    desktop::{CopyCells, RunSql, Worker},
+    desktop::{CopyCells, NewWorksheet, RunSql, Worker},
     grid::Grid,
+    tabs::Tab,
 };
 use adit::{
     conn,
@@ -10,26 +11,25 @@ use adit::{
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, StyledExt as _,
     button::{Button, ButtonVariants as _},
-    input::{Editor, EditorState},
+    input::Editor,
     resizable::{resizable_panel, v_resizable},
+    tab::{Tab as TabItem, TabBar},
     table::{DataTable, TableState},
 };
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, IntoElement, Render, Window, div, prelude::*,
-    px, uniform_list,
+    AppContext as _, ClipboardItem, Context, Entity, IntoElement, PromptLevel, Render,
+    ScrollHandle, SharedString, Window, div, prelude::*, px, uniform_list,
 };
 use std::{future::Future, ops::Range, sync::Arc, time::Instant};
-use tokio_util::sync::CancellationToken;
 
 pub(super) struct Worksheet {
     profile: String,
     worker: Worker,
     db: Option<Arc<Db>>,
-    editor: Entity<EditorState>,
-    table: Option<Entity<TableState<Grid>>>,
-    running: Option<CancellationToken>,
-    status: String,
-    origin: String,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_number: usize,
+    tab_scroll: ScrollHandle,
     namespace: Option<String>,
     namespaces: Vec<String>,
     tables: Vec<String>,
@@ -63,21 +63,14 @@ impl Render for CatalogView {
 
 impl Worksheet {
     pub fn new(profile: &str, worker: Worker, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("sql")
-                .placeholder("Write a SQL query…")
-                .line_number(true)
-        });
         let mut sheet = Self {
             profile: profile.to_owned(),
             worker,
             db: None,
-            editor,
-            table: None,
-            running: None,
-            status: String::new(),
-            origin: "Results".into(),
+            tabs: vec![Tab::draft(1, SharedString::default(), window, cx)],
+            active: 0,
+            next_number: 2,
+            tab_scroll: ScrollHandle::new(),
             namespace: None,
             namespaces: vec![],
             tables: vec![],
@@ -194,48 +187,118 @@ impl Worksheet {
         cx.notify();
     }
 
+    fn select(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.active = index;
+        self.tab_scroll.scroll_to_item(index);
+        if let Some(editor) = &self.tabs[index].editor {
+            editor.update(cx, |editor, cx| editor.focus(w, cx));
+        }
+        cx.notify();
+    }
+
+    fn new_draft(&mut self, sql: SharedString, w: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.push(Tab::draft(self.next_number, sql, w, cx));
+        self.next_number += 1;
+        self.select(self.tabs.len() - 1, w, cx);
+    }
+
+    fn close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let tab = &self.tabs[self.active];
+        if let Some(editor) = &tab.editor
+            && editor.read(cx).text().len() > 0
+        {
+            let id = editor.entity_id();
+            let answer = w.prompt(
+                PromptLevel::Warning,
+                &format!("Discard {}?", tab.title),
+                Some("Closing this worksheet discards its SQL and results."),
+                &["Cancel", "Discard"],
+                cx,
+            );
+            cx.spawn_in(w, async move |this, cx| {
+                if matches!(answer.await, Ok(1)) {
+                    let _ = this.update_in(cx, |this, w, cx| {
+                        if this.tabs[this.active]
+                            .editor
+                            .as_ref()
+                            .is_some_and(|e| e.entity_id() == id)
+                        {
+                            this.remove_active(w, cx);
+                        }
+                    });
+                }
+            })
+            .detach();
+        } else {
+            self.remove_active(w, cx);
+        }
+    }
+
+    fn remove_active(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.remove(self.active);
+        if self.tabs.is_empty() {
+            self.new_draft(SharedString::default(), w, cx);
+        } else {
+            self.select(self.active.min(self.tabs.len() - 1), w, cx);
+        }
+    }
+
+    fn preview(
+        &mut self,
+        title: String,
+        sql: SharedString,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = Tab::open_preview(&mut self.tabs, title);
+        self.select(index, w, cx);
+        self.query(sql, w, cx);
+    }
+
     fn run_editor(&mut self, w: &Window, cx: &mut Context<Self>) {
-        let editor = self.editor.read(cx);
-        let selected = editor.selected_text().to_string();
+        let Some(editor) = &self.tabs[self.active].editor else {
+            return;
+        };
+        let editor = editor.read(cx);
+        let selected = editor.selected_value();
         let sql = if selected.is_empty() {
-            editor.value().to_string()
+            editor.value()
         } else {
             selected
         };
-        self.query(sql, "Query results".into(), w, cx);
+        self.query(sql, w, cx);
     }
 
-    fn query(&mut self, sql: String, origin: String, w: &Window, cx: &mut Context<Self>) {
+    fn query(&mut self, sql: SharedString, w: &Window, cx: &mut Context<Self>) {
         let Some(db) = self.db.clone() else { return };
-        if self.running.is_some() || sql.trim().is_empty() {
+        let tab = &mut self.tabs[self.active];
+        if tab.running.is_some() || sql.trim().is_empty() {
             return;
         }
-        self.table = None;
-        self.origin = origin;
-        self.status = "Running…".into();
         let cancel = self.worker.stop.child_token();
-        self.running = Some(cancel.clone());
+        let id = tab.start(sql.clone(), cancel.clone());
         let started = Instant::now();
         self.job(
             async move {
-                let id = uuid::Uuid::new_v4().to_string();
-                db.query_cancellable(&sql, &id, &cancel, QUERY_TIMEOUT)
+                db.query_cancellable(&sql, &id.to_string(), &cancel, QUERY_TIMEOUT)
                     .await
             },
             w,
             cx,
             move |this, result, w, cx| {
-                this.running = None;
+                let Some(tab) = Tab::finish(&mut this.tabs, id) else {
+                    return;
+                };
                 match result {
                     Ok(data) => {
-                        this.status = result_status(&data, started);
-                        this.table = Some(cx.new(|cx| {
+                        tab.status = result_status(&data, started);
+                        tab.table = Some(cx.new(|cx| {
                             TableState::new(Grid::new(data), w, cx)
                                 .row_selectable(false)
                                 .col_selectable(false)
                         }));
                     }
-                    Err(e) => this.status = ui::whole(&e),
+                    Err(e) => tab.status = ui::whole(&e),
                 }
             },
         );
@@ -243,7 +306,7 @@ impl Worksheet {
     }
 
     fn copy(&self, row: bool, cx: &mut Context<Self>) {
-        if let Some(text) = self
+        if let Some(text) = self.tabs[self.active]
             .table
             .as_ref()
             .and_then(|t| t.read(cx).delegate().copy(row))
@@ -367,7 +430,13 @@ impl Worksheet {
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.running.is_some();
+        let tab = &self.tabs[self.active];
+        let busy = tab.running.is_some();
+        let mode = if tab.editor.is_some() {
+            "Read-only worksheet"
+        } else {
+            "Read-only table preview"
+        };
         let title = self
             .db
             .as_ref()
@@ -394,7 +463,7 @@ impl Worksheet {
                     .gap_3()
                     .id("worksheet-title")
                     .role(gpui_kit::Role::Label)
-                    .aria_label(format!("{title}, read-only worksheet"))
+                    .aria_label(format!("{title}, {mode}"))
                     .child(Icon::new(IconName::SquareTerminal).text_color(cx.theme().primary))
                     .child(
                         div()
@@ -404,7 +473,7 @@ impl Worksheet {
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("Read-only worksheet"),
+                                    .child(mode),
                             ),
                     ),
             )
@@ -412,11 +481,19 @@ impl Worksheet {
                 Button::new("cancel")
                     .label("Cancel")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(token) = &this.running {
+                        let tab = &mut this.tabs[this.active];
+                        if let Some((_, token)) = &tab.running {
                             token.cancel();
-                            this.status = "Cancelling…".into();
+                            tab.status = "Cancelling…".into();
                             cx.notify();
                         }
+                    }))
+            } else if tab.editor.is_none() {
+                Button::new("edit-preview")
+                    .primary()
+                    .label("Edit in worksheet")
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.new_draft(this.tabs[this.active].sql.clone(), w, cx);
                     }))
             } else {
                 Button::new("run")
@@ -520,17 +597,16 @@ impl Worksheet {
                                             IconName::FolderClosed
                                         })
                                         .child(div().flex_1().truncate().child(name.clone()))
-                                        .disabled(
-                                            this.loading || (tables && this.running.is_some()),
-                                        )
+                                        .disabled(this.loading)
                                         .on_click(cx.listener(move |this, _, w, cx| {
                                             if let (Some(ns), Some(db)) =
                                                 (&this.namespace, &this.db)
                                             {
                                                 let qualified = db.quote(&[ns, &name]);
-                                                this.query(
-                                                    format!("SELECT * FROM {qualified} LIMIT 200"),
+                                                this.preview(
                                                     format!("Preview · {ns}.{name}"),
+                                                    format!("SELECT * FROM {qualified} LIMIT 200")
+                                                        .into(),
                                                     w,
                                                     cx,
                                                 );
@@ -595,16 +671,20 @@ impl Render for Worksheet {
             .flex_col()
             .key_context("AditWorksheet")
             .on_action(cx.listener(|this, _: &RunSql, w, cx| this.run_editor(w, cx)))
+            .on_action(cx.listener(|this, _: &NewWorksheet, w, cx| {
+                this.new_draft(SharedString::default(), w, cx);
+            }))
             .child(self.toolbar(cx))
-            .child(
-                div().min_h_0().flex_1().child(
+            .child(self.tab_bar(cx))
+            .child(div().min_h_0().flex_1().child(
+                if let Some(editor) = &self.tabs[self.active].editor {
                     v_resizable("worksheet-panes")
                         .child(
                             resizable_panel()
                                 .size(px(250.))
                                 .size_range(px(80.)..gpui_kit::Pixels::MAX)
                                 .child(
-                                    Editor::new(&self.editor)
+                                    Editor::new(editor)
                                         .aria_label("SQL worksheet")
                                         .h_full()
                                         .appearance(false),
@@ -614,16 +694,63 @@ impl Render for Worksheet {
                             resizable_panel()
                                 .size_range(px(100.)..gpui_kit::Pixels::MAX)
                                 .child(self.results(cx)),
-                        ),
-                ),
-            )
+                        )
+                        .into_any_element()
+                } else {
+                    self.results(cx).into_any_element()
+                },
+            ))
             .into_any_element()
     }
 }
 
 impl Worksheet {
-    fn results(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bar = div()
+    fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        TabBar::new("worksheets")
+            .underline()
+            .menu(true)
+            .max_width(px(220.))
+            .track_scroll(&self.tab_scroll)
+            .selected_index(self.active)
+            .children(self.tabs.iter().map(|tab| {
+                let label = if tab.running.is_some() {
+                    format!("{} …", tab.title)
+                } else {
+                    tab.title.clone()
+                };
+                TabItem::new().label(label)
+            }))
+            .on_click(cx.listener(|this, &index, w, cx| this.select(index, w, cx)))
+            .suffix(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(
+                        Button::new("new-worksheet")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::Plus)
+                            .tooltip("New worksheet  ⌘T")
+                            .accessibility_label("New worksheet")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.new_draft(SharedString::default(), w, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("close-tab")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::Close)
+                            .tooltip("Close active tab")
+                            .accessibility_label("Close active tab")
+                            .on_click(cx.listener(|this, _, w, cx| this.close(w, cx))),
+                    ),
+            )
+    }
+
+    fn result_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = &self.tabs[self.active];
+        div()
             .flex()
             .items_center()
             .gap_2()
@@ -640,9 +767,25 @@ impl Worksheet {
                     .truncate()
                     .text_sm()
                     .font_semibold()
-                    .child(self.origin.clone()),
+                    .child(if tab.editor.is_none() {
+                        tab.title.clone()
+                    } else {
+                        "Query results".into()
+                    }),
             )
-            .when(self.table.is_some(), |d| {
+            .when(!tab.sql.is_empty(), |d| {
+                let sql = tab.sql.clone();
+                d.child(
+                    Button::new("copy-sql")
+                        .ghost()
+                        .compact()
+                        .label("Copy SQL")
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(sql.to_string()));
+                        }),
+                )
+            })
+            .when(tab.table.is_some(), |d| {
                 d.child(
                     Button::new("copy")
                         .ghost()
@@ -657,35 +800,54 @@ impl Worksheet {
                         .label("Copy row")
                         .on_click(cx.listener(|this, _, _, cx| this.copy(true, cx))),
                 )
-            });
+            })
+    }
+
+    fn results(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = &self.tabs[self.active];
         div()
             .size_full()
             .flex()
             .flex_col()
             .key_context("AditGrid")
             .on_action(cx.listener(|this, _: &CopyCells, _, cx| this.copy(false, cx)))
-            .child(bar)
-            .when(!self.status.is_empty(), |d| {
+            .child(self.result_bar(cx))
+            .when(!tab.sql.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id("executed-sql")
+                        .role(gpui_kit::Role::Label)
+                        .aria_label(tab.sql.clone())
+                        .max_h(px(82.))
+                        .overflow_y_scroll()
+                        .px_4()
+                        .py_1()
+                        .text_sm()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .child(tab.sql.clone()),
+                )
+            })
+            .when(!tab.status.is_empty(), |d| {
                 d.child(
                     div()
                         .id("query-status")
                         .role(gpui_kit::Role::Status)
-                        .aria_label(self.status.clone())
+                        .aria_label(tab.status.clone())
                         .px_4()
                         .py_1()
                         .text_xs()
                         .text_color(cx.theme().foreground)
-                        .child(self.status.clone()),
+                        .child(tab.status.clone()),
                 )
             })
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
-                    .when_some(self.table.as_ref(), |d, t| {
+                    .when_some(tab.table.as_ref(), |d, t| {
                         d.child(DataTable::new(t).bordered(false))
                     })
-                    .when(self.table.is_none() && self.status.is_empty(), |d| {
+                    .when(tab.table.is_none() && tab.status.is_empty(), |d| {
                         d.flex()
                             .items_center()
                             .justify_center()
