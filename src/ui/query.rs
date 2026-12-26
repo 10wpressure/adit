@@ -2,7 +2,7 @@
 
 use super::{App, Msg, Origin, QueryReply, Work, complete, draw, reason, spawn_columns, tabs};
 use crate::config::Backend;
-use crate::db::{Db, QUERY_TIMEOUT, QueryResult, SHUTDOWN_GRACE, new_query_id};
+use crate::db::{Db, PageResult, PgPage, QUERY_TIMEOUT, QueryResult, SHUTDOWN_GRACE, new_query_id};
 use edtui::{EditorMode, EditorState, Index2, Lines};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -86,7 +86,12 @@ fn unreadable(r: &QueryResult) -> String {
 
 pub(super) enum Request {
     Sql(String),
-    Browse(Box<super::browse::Browse>),
+    Browse(Arc<PgPage>),
+}
+
+pub(super) enum Outcome {
+    Sql(Result<QueryResult, String>),
+    Browse(Result<PageResult, String>),
 }
 
 pub(super) fn spawn_query(
@@ -100,46 +105,24 @@ pub(super) fn spawn_query(
 ) {
     let (db, tx) = (db.clone(), tx.clone());
     tokio::spawn(async move {
-        let (result, page) = match request {
-            Request::Sql(sql) => (
-                db.query_session_cancellable(&sql, &id, &cancel, QUERY_TIMEOUT)
-                    .await,
-                None,
-            ),
-            Request::Browse(mut page) => {
+        let (result, still_running) = match request {
+            Request::Sql(sql) => {
                 let result = db
-                    .fetch_page(&page.request, &id, &cancel, QUERY_TIMEOUT)
-                    .await
-                    .map(|result| page.received(result));
-                (result, Some(page))
+                    .query_session_cancellable(&sql, &id, &cancel, QUERY_TIMEOUT)
+                    .await;
+                let (out, running) = finish(&db, &id, &cancel, result).await;
+                (Outcome::Sql(out), running)
+            }
+            Request::Browse(page) => {
+                let result = db.fetch_page(&page, &id, &cancel, QUERY_TIMEOUT).await;
+                let (out, running) = finish(&db, &id, &cancel, result).await;
+                (Outcome::Browse(out), running)
             }
         };
-        let mut out = match result {
-            Ok(r) => Ok(r),
-            Err(e) => {
-                cancel.cancel(); // a timeout leaves the server working
-                Err(reason(&e))
-            }
-        };
-        // stopping our read does not stop the server; kill it explicitly
-        let mut still_running = false;
-        if cancel.is_cancelled()
-            && let Err(e) = db.kill(&id).await
-        {
-            still_running = true;
-            let unconfirmed = format!("the server may still be running it: {}", reason(&e));
-            // a statement that failed on its own keeps its reason: the
-            // kill is precautionary there, and its failure is the footnote
-            out = Err(match out {
-                Err(why) => format!("{why}\n{unconfirmed}"),
-                Ok(_) => format!("cancelled, but {unconfirmed}"),
-            });
-        }
         let reply = QueryReply {
-            page,
             id,
             tab,
-            result: out,
+            result,
             still_running,
         };
         let _ = tx
@@ -148,18 +131,48 @@ pub(super) fn spawn_query(
     });
 }
 
+async fn finish<T>(
+    db: &Db,
+    id: &str,
+    cancel: &CancellationToken,
+    result: anyhow::Result<T>,
+) -> (Result<T, String>, bool) {
+    let mut out = match result {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            cancel.cancel(); // a timeout leaves the server working
+            Err(reason(&e))
+        }
+    };
+    // stopping our read does not stop the server; kill it explicitly
+    let mut still_running = false;
+    if cancel.is_cancelled()
+        && let Err(e) = db.kill(id).await
+    {
+        still_running = true;
+        let unconfirmed = format!("the server may still be running it: {}", reason(&e));
+        // a statement that failed on its own keeps its reason: the
+        // kill is precautionary there, and its failure is the footnote
+        out = Err(match out {
+            Err(why) => format!("{why}\n{unconfirmed}"),
+            Ok(_) => format!("cancelled, but {unconfirmed}"),
+        });
+    }
+    (out, still_running)
+}
+
 pub(super) fn start_query(app: &mut App, tx: &mpsc::Sender<Msg>, sql: String) {
     start(app, tx, Request::Sql(sql));
 }
 
-pub(super) fn start(app: &mut App, tx: &mpsc::Sender<Msg>, request: Request) {
+pub(super) fn start(app: &mut App, tx: &mpsc::Sender<Msg>, request: Request) -> Option<String> {
     let Some(db) = app.db() else {
         app.status = "not connected · ⏎ a connection in the tree to open it".into();
-        return;
+        return None;
     };
     if db.keeps_session() && app.running.is_some() {
         app.status = "SQL session is busy · wait for its query or esc to cancel it".into();
-        return;
+        return None;
     }
     if let Some((old, tok)) = app.running.take() {
         tok.cancel(); // supersede whatever is in flight
@@ -174,7 +187,16 @@ pub(super) fn start(app: &mut App, tx: &mpsc::Sender<Msg>, request: Request) {
     let tab = app.current_tab_id();
     app.busy = true;
     app.status = "running… (esc cancels)".into();
-    spawn_query(&db, tx, request, id, tab, cancel, app.origin(&app.active));
+    spawn_query(
+        &db,
+        tx,
+        request,
+        id.clone(),
+        tab,
+        cancel,
+        app.origin(&app.active),
+    );
+    Some(id)
 }
 
 pub(super) fn run_at_cursor(app: &mut App, tx: &mpsc::Sender<Msg>) {
@@ -229,8 +251,8 @@ fn byte_at(sql: &str, index: Index2) -> usize {
 ///
 /// Only the reply to the query in `running` clears it: a superseded one
 /// clearing it left the newer query with nothing to cancel it by. A query
-/// superseded by a newer one is dropped outright; any other — cancelled
-/// with esc, left behind by a switch — is delivered to its own tab.
+/// superseded by a newer one is dropped outright. SQL can deliver partial
+/// rows after cancellation. Browse keeps its previous page instead.
 pub(super) fn query_replied(app: &mut App, conn: &str, reply: QueryReply) {
     if app.superseded.remove(&reply.id) {
         // the one thing about it still worth hearing: the newer query's
@@ -247,31 +269,26 @@ pub(super) fn query_replied(app: &mut App, conn: &str, reply: QueryReply) {
         app.running = None;
     }
     app.busy = app.running.is_some();
-    if let Some(page) = reply.page {
-        if !current || !app.dbs.contains_key(conn) {
-            if reply.still_running
-                || reply
-                    .result
-                    .as_ref()
-                    .is_ok_and(|r| r.cancel_error.is_some())
-            {
-                app.status = format!("Browse cancellation unconfirmed on {conn}");
-            }
-            return;
-        }
-        match reply.result {
-            Ok(r) if !r.cancelled && r.cancel_error.is_none() => {
-                app.result_arrived(conn, reply.tab, r, Some(page));
-            }
-            Ok(r) => app.status = describe(&r),
-            Err(why) => app.status = why,
+    let result = match reply.result {
+        Outcome::Sql(Ok(r)) => return app.result_arrived(conn, reply.tab, r, None),
+        Outcome::Sql(Err(why)) => return app.query_failed(conn, reply.tab, why),
+        Outcome::Browse(result) => result,
+    };
+    if !current || !app.dbs.contains_key(conn) {
+        if reply.still_running || result.as_ref().is_ok_and(|p| p.data.cancel_error.is_some()) {
+            app.status = format!("Browse cancellation unconfirmed on {conn}");
         }
         return;
     }
-    match reply.result {
-        Ok(r) => app.result_arrived(conn, reply.tab, r, None),
-        Err(why) => app.query_failed(conn, reply.tab, why),
-    }
+
+    let result = result.and_then(|page| {
+        if page.data.cancelled || page.data.cancel_error.is_some() {
+            Err(describe(&page.data))
+        } else {
+            Ok(page)
+        }
+    });
+    super::browse::replied(app, conn, reply.tab, &reply.id, result);
 }
 
 /// Step through the queries you have had.

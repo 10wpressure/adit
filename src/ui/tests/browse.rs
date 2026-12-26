@@ -25,12 +25,10 @@ fn table(db: Db, name: &str) -> App {
 
 fn pending(a: &mut App, result: Result<QueryResult, String>) -> Msg {
     let id = a.running.as_ref().expect("running").0.clone();
-    let mut page = a.browse.clone().expect("Browse");
-    let result = result.map(|r| page.received(PageResult::new(r)));
+    let result = query::Outcome::Browse(result.map(PageResult::new));
     Msg::Work(
         a.origin(&a.active),
         Work::Query(Box::new(QueryReply {
-            page: Some(page),
             id,
             tab: a.current_tab_id(),
             result,
@@ -91,6 +89,114 @@ async fn browse_keeps_sql_tabs_and_rejects_late_replies() {
     apply_t(&mut a, stale);
     assert!(a.running.is_none());
     assert_eq!(a.result.rows.len(), 0);
+}
+
+#[tokio::test]
+async fn browse_applies_settings_and_rows_together_in_the_parked_tab() {
+    let mut a = table(Db::postgres_offline("adit_dev"), "snapshots");
+    a.history.remember("select 42", "pg-dev");
+    a.result = grid("SQL row");
+    press(&mut a, "b");
+    let initial = pending(&mut a, Ok(grid("initial")));
+    apply_t(&mut a, initial);
+
+    press(&mut a, "f");
+    arrow(&mut a);
+    press(&mut a, "\tBTC\t");
+    arrow(&mut a);
+    press(&mut a, "\r");
+    assert_eq!(selected_cell(&a), Some("initial"));
+    assert!(!render(&mut a, 140, 28).contains("WHERE"));
+    let mut rows = grid("BTC");
+    rows.rows.resize(26, vec!["BTC".into()]);
+    rows.truncated_cells.push((1, 0));
+    let success = pending(&mut a, Ok(rows));
+    press(&mut a, " 1");
+    apply_t(&mut a, success);
+    assert_eq!(a.sql(), "SELECT 1");
+    assert_eq!(selected_cell(&a), Some("SQL row"));
+    press(&mut a, " 2j");
+    assert_eq!(a.row, 1);
+    assert_eq!(a.result.rows.len(), 25);
+    assert_eq!(a.result.truncated_cells, [(1, 0)]);
+    let applied = a.browse.as_ref().unwrap().summary(&a.result, 1, 0);
+    assert!(applied.contains(r#"$2 (TEXT) = "BTC""#));
+    assert!(applied.contains(r#"ORDER BY "symbol" ASC"#));
+
+    press(&mut a, "fX\r");
+    let failed = pending(&mut a, Err("rejected".into()));
+    press(&mut a, " 1");
+    apply_t(&mut a, failed);
+    assert_eq!(selected_cell(&a), Some("SQL row"));
+    assert!(!a.editing_browse());
+    press(&mut a, " 2Y");
+    assert!(a.editing_browse());
+    assert!(render(&mut a, 140, 28).contains("BTCXY"));
+    press(&mut a, "\x1b");
+    assert_eq!(a.browse.as_ref().unwrap().summary(&a.result, 1, 0), applied);
+    assert_eq!(a.row, 1);
+    assert_eq!(a.result.truncated_cells, [(1, 0)]);
+
+    press(&mut a, "]");
+    let mut partial = grid("partial");
+    partial.cancelled = true;
+    let cancelled = pending(&mut a, Ok(partial));
+    apply_t(&mut a, cancelled);
+    assert_eq!(a.row, 1);
+    assert_eq!(a.browse.as_ref().unwrap().summary(&a.result, 1, 0), applied);
+    press(&mut a, "]");
+    let late = pending(&mut a, Err("late error".into()));
+    press(&mut a, "\x1b]");
+    let retry = pending(&mut a, Ok(grid("last")));
+    apply_t(&mut a, late);
+    assert!(a.running.is_some());
+    assert_eq!(a.row, 1);
+    apply_t(&mut a, retry);
+    assert_eq!(a.row, 0);
+    assert_eq!(selected_cell(&a), Some("last"));
+    assert_eq!(a.result.truncated_cells, [] as [(usize, usize); 0]);
+    assert!(render(&mut a, 140, 28).contains("page 2 · next no"));
+    assert_eq!(a.history.len(), 1);
+    assert_eq!(a.history.back("", "pg-dev").unwrap().sql, "select 42");
+}
+
+#[tokio::test]
+async fn browse_drops_errors_for_reused_tabs_and_replies_from_before_reconnect() {
+    let mut a = table(Db::postgres_offline("adit_dev"), "snapshots");
+    press(&mut a, "b");
+    let closed = pending(&mut a, Err("closed tab".into()));
+    let id = a.current_tab_id();
+    press(&mut a, " x t");
+    assert_ne!(id, a.current_tab_id());
+    assert_eq!(a.tab_position(), (2, 2));
+    a.result = grid("new SQL tab");
+    apply_t(&mut a, closed);
+    assert_eq!(selected_cell(&a), Some("new SQL tab"));
+    assert!(a.result_error.is_none() && a.browse.is_none());
+    assert_ne!(a.status, "closed tab");
+
+    a.focus = Focus::Catalog;
+    press(&mut a, "b");
+    let initial = pending(&mut a, Ok(grid("old page")));
+    apply_t(&mut a, initial);
+    press(&mut a, "r");
+    let stale = pending(&mut a, Ok(grid("stale")));
+    let old_error = pending(&mut a, Err("replaced connection".into()));
+    let origin = a.invalidate("pg-dev");
+    let db = Arc::new(Db::postgres_offline("adit_dev"));
+    apply_t(
+        &mut a,
+        Msg::Work(origin, Work::Reopened(Access::ReadOnly, db)),
+    );
+    press(&mut a, "r");
+    let current = pending(&mut a, Ok(grid("reconnected")));
+    apply_t(&mut a, stale);
+    assert!(a.running.is_some());
+    assert_eq!(selected_cell(&a), Some("old page"));
+    apply_t(&mut a, current);
+    apply_t(&mut a, old_error);
+    assert_ne!(a.status, "replaced connection");
+    assert_eq!(selected_cell(&a), Some("reconnected"));
 }
 
 #[tokio::test]
@@ -228,7 +334,9 @@ async fn browse_postgres_pages() {
     check_page(&a, "BTCUSDT", 14, 38);
     let page = a.browse.as_ref().unwrap();
     let summary = page.summary(&a.result, 0, 0);
-    assert!(summary.contains(page.request.sql()));
+    assert!(
+        summary.contains(r#"WHERE "symbol" = $2 ORDER BY "snapshot_time" DESC LIMIT 26 OFFSET $1"#)
+    );
     assert!(summary.contains(r#"$1 = 25 · $2 (TEXT) = "BTCUSDT""#));
     fetch(&mut a, ']').await;
     check_page(&a, "BTCUSDT", 1, 13);

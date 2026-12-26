@@ -15,20 +15,31 @@ struct Conditions {
     order: [(Option<Column>, bool); 2],
 }
 
-#[derive(Clone)]
 struct Draft {
     fields: Conditions,
     at: usize,
 }
 
 #[derive(Clone)]
+struct Page {
+    fields: Conditions,
+    offset: usize,
+    request: Arc<PgPage>,
+}
+
+struct Pending {
+    id: String,
+    page: Page,
+    // Restore the same editor field on a server-side rejection.
+    cursor: Option<usize>,
+}
+
 pub(super) struct Browse {
     table: Preview,
-    applied: Conditions,
-    offset: usize,
-    pub(super) request: PgPage,
+    applied: Page,
     next: NextPage,
     draft: Option<Draft>,
+    pending: Option<Pending>,
 }
 
 impl App {
@@ -37,19 +48,19 @@ impl App {
     }
 }
 
-impl Browse {
-    fn build(db: &Db, table: Preview, applied: Conditions, offset: usize) -> Result<Self, String> {
+impl Page {
+    fn build(db: &Db, table: &Preview, fields: Conditions, offset: usize) -> Result<Self, String> {
         let request = db
             .prepare_page(PageRequest {
                 database: &table.database,
                 schema: &table.qualifier,
                 table: &table.name,
-                filter: applied.filter.as_ref().map(|(column, kind)| Equality {
+                filter: fields.filter.as_ref().map(|(column, kind)| Equality {
                     column,
                     kind,
-                    value: &applied.value,
+                    value: &fields.value,
                 }),
-                order: applied.order.each_ref().map(|(key, descending)| {
+                order: fields.order.each_ref().map(|(key, descending)| {
                     key.as_ref().map(|(column, _)| SortKey {
                         column,
                         descending: *descending,
@@ -59,20 +70,70 @@ impl Browse {
             })
             .map_err(|e| super::reason(&e))?;
         Ok(Self {
-            table,
-            applied,
+            fields,
             offset,
-            request,
-            next: NextPage::Unknown,
-            draft: None,
+            request: Arc::new(request),
         })
     }
+}
 
-    pub(super) fn received(&mut self, result: PageResult) -> QueryResult {
-        self.next = result.next;
-        result.data
+fn submit(app: &mut App, tx: &mpsc::Sender<Msg>, page: Page) {
+    let request = query::Request::Browse(page.request.clone());
+    if let Some(id) = query::start(app, tx, request)
+        && let Some(browse) = &mut app.browse
+    {
+        browse.pending = Some(Pending {
+            id,
+            page,
+            cursor: browse.draft.take().map(|draft| draft.at),
+        });
     }
+}
 
+/// A tab number can be reused. Only the original tab can hold the matching
+/// settings, even if it is parked while the result is in flight.
+pub(super) fn replied(
+    app: &mut App,
+    conn: &str,
+    tab: tabs::TabId,
+    id: &str,
+    result: Result<PageResult, String>,
+) {
+    let Some(tabs) = app.tabs.get_mut(conn) else {
+        return;
+    };
+    let slot = if conn == app.active && tabs.current_id() == tab {
+        &mut app.browse
+    } else if let Some(grid) = tabs.parked_grid_mut(tab) {
+        &mut grid.browse
+    } else {
+        app.status = "a Browse result was dropped: its tab was closed".into();
+        return;
+    };
+    let Some(browse) = slot else { return };
+    let Some(pending) = browse.pending.take_if(|p| p.id == id) else {
+        return;
+    };
+    match result {
+        Ok(page) => {
+            browse.applied = pending.page;
+            browse.next = page.next;
+            let browse = slot.take();
+            app.result_arrived(conn, tab, page.data, browse);
+        }
+        Err(why) => {
+            if let Some(at) = pending.cursor {
+                browse.draft = Some(Draft {
+                    fields: pending.page.fields,
+                    at,
+                });
+            }
+            app.status = why;
+        }
+    }
+}
+
+impl Browse {
     pub(super) fn paste(&mut self, text: &str) {
         if let Some(draft) = &mut self.draft
             && draft.at == 1
@@ -92,7 +153,7 @@ impl Browse {
             "{} / {} · read-only · page {} · next {next}",
             display(&table.connection),
             display(&table.database),
-            self.offset / PgPage::SIZE + 1
+            self.applied.offset / PgPage::SIZE + 1
         );
         if let Some(d) = &self.draft {
             let field = |i, text: String| {
@@ -124,8 +185,8 @@ impl Browse {
                 sort(1)
             );
         }
-        let binds = display(self.request.bindings());
-        let hint = if self.applied.order[0].0.is_none() {
+        let binds = display(self.applied.request.bindings());
+        let hint = if self.applied.fields.order[0].0.is_none() {
             "Unordered · f to choose server order before paging"
         } else {
             "Ties or live changes can shift rows · deep OFFSET costs more"
@@ -151,7 +212,7 @@ impl Browse {
                 });
         format!(
             "{heading}\n{}\n{binds}\n{hint}\n{detail}",
-            display(self.request.sql())
+            display(self.applied.request.sql())
         )
     }
 }
@@ -167,8 +228,8 @@ pub(super) fn open(
         app.status = super::not_open(&table.connection, &conn, &table.database);
         return;
     };
-    let page = match Browse::build(&db, table, Conditions::default(), 0) {
-        Ok(p) => Box::new(p),
+    let page = match Page::build(&db, &table, Conditions::default(), 0) {
+        Ok(p) => p,
         Err(why) => {
             app.status = why;
             return;
@@ -191,8 +252,14 @@ pub(super) fn open(
     app.focus = Focus::Results;
     app.menu = None;
     app.result_from.clone_from(&app.active);
-    app.browse = Some(page.clone());
-    query::start(app, tx, query::Request::Browse(page));
+    app.browse = Some(Box::new(Browse {
+        table,
+        applied: page.clone(),
+        next: NextPage::Unknown,
+        draft: None,
+        pending: None,
+    }));
+    submit(app, tx, page);
 }
 
 fn cycle(column: &mut Option<Column>, columns: &[Column], right: bool) {
@@ -252,17 +319,17 @@ pub(super) fn key(app: &mut App, tx: &mpsc::Sender<Msg>, code: KeyCode, ctrl: bo
         }
         (d.fields.clone(), 0)
     } else {
-        let mut offset = page.offset;
+        let mut offset = page.applied.offset;
         match code {
             KeyCode::Char('f') => {
                 page.draft = Some(Draft {
-                    fields: page.applied.clone(),
-                    at: usize::from(page.applied.filter.is_some()),
+                    fields: page.applied.fields.clone(),
+                    at: usize::from(page.applied.fields.filter.is_some()),
                 });
                 app.status.clear();
                 return;
             }
-            KeyCode::Char('[' | ']') if page.applied.order[0].0.is_none() => {
+            KeyCode::Char('[' | ']') if page.applied.fields.order[0].0.is_none() => {
                 app.status = "choose a server order with f first".into();
                 return;
             }
@@ -273,18 +340,17 @@ pub(super) fn key(app: &mut App, tx: &mpsc::Sender<Msg>, code: KeyCode, ctrl: bo
             KeyCode::Char('r') => {}
             _ => return,
         }
-        (page.applied.clone(), offset)
+        (page.applied.fields.clone(), offset)
     };
     if fields.filter.is_none() {
         fields.value.clear();
     }
-    let table = page.table.clone();
-    let Some(db) = app.db() else {
+    let Some(db) = app.dbs.get(&app.active) else {
         app.status = "not connected".into();
         return;
     };
-    match Browse::build(&db, table, fields, offset) {
-        Ok(page) => query::start(app, tx, query::Request::Browse(Box::new(page))),
+    match Page::build(db, &page.table, fields, offset) {
+        Ok(page) => submit(app, tx, page),
         Err(why) => app.status = why,
     }
 }

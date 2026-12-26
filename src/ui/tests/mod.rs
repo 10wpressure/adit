@@ -123,10 +123,9 @@ fn test_db() -> Arc<Db> {
 /// A query's reply, addressed as `spawn_query` addresses it.
 fn query_reply(id: &str, tab: crate::ui::tabs::TabId, result: Result<QueryResult, String>) -> Work {
     Work::Query(Box::new(QueryReply {
-        page: None,
         id: id.into(),
         tab,
-        result,
+        result: query::Outcome::Sql(result),
         still_running: false,
     }))
 }

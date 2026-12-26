@@ -191,13 +191,12 @@ enum Work {
 /// newer one's handle, and a result from the connection you had just left
 /// was drawn under the one you had moved to.
 pub struct QueryReply {
-    page: Option<Box<browse::Browse>>,
     /// the id `running` holds while this query is in flight
     pub id: String,
     /// the tab it was run from, on its own connection: an id, since tab
     /// numbers are reused
     pub tab: tabs::TabId,
-    pub result: Result<QueryResult, String>,
+    result: query::Outcome,
     /// it was cancelled and the server did not confirm the kill
     pub still_running: bool,
 }
@@ -1178,7 +1177,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
     // routed to their own catalog below.
     if origin.epoch != app.epoch(&origin.profile) {
         if let Work::Query(reply) = work
-            && reply.page.is_some()
+            && matches!(reply.result, query::Outcome::Browse(_))
             && app.running.as_ref().is_some_and(|(id, _)| *id == reply.id)
         {
             app.running = None;

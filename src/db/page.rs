@@ -39,7 +39,6 @@ pub(crate) struct PageRequest<'a> {
 
 /// Only the adapter can prepare a page. SQL and arguments stay together
 /// from the read-only check through execution and display.
-#[derive(Clone)]
 pub(crate) struct PgPage {
     database: String,
     sql: String,

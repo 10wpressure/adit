@@ -25,6 +25,13 @@ returns at most 25 rows with matching cell metadata. Forward paging
 requires explicit ordering and a retained extra row. A retention limit
 can leave the next page unknown.
 
+Each Browse tab keeps its draft, cursor, submitted settings and last
+successful page. The worker receives a shared, immutable `PgPage` and
+returns a `PageResult` or an error. A reply must match the connection
+generation, stable tab ID and current request ID. Only a successful
+reply replaces the grid and its settings together. A rejected filter
+reopens in the same field, even if the tab was parked.
+
 ## Code map
 
 | Area | Responsibility |

@@ -190,6 +190,11 @@ impl Tabs {
         Ok(n)
     }
 
+    pub(super) fn parked_grid_mut(&mut self, tab: TabId) -> Option<&mut Grid> {
+        let number = self.number_of(tab)?;
+        Some(&mut self.parked.get_mut(&number)?.grid)
+    }
+
     /// Drop every parked grid, keeping the text: for a connection whose
     /// rows came from a server it no longer points at.
     pub fn clear_grids(&mut self) {

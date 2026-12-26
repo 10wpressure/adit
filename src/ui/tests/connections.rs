@@ -1577,10 +1577,11 @@ async fn a_superseded_query_the_server_kept_running_is_said() {
         start_query(&mut a, &tx, "SELECT 2".into());
 
         let reply = Work::Query(Box::new(QueryReply {
-            page: None,
             id: old,
             tab: 1,
-            result: Err("cancelled, but the server may still be running it: refused".into()),
+            result: query::Outcome::Sql(Err(
+                "cancelled, but the server may still be running it: refused".into(),
+            )),
             still_running,
         }));
         apply_t(&mut a, Msg::Work(origin, reply));
