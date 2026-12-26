@@ -1,14 +1,11 @@
 //! PostgreSQL table pages. The grid and its applied conditions travel together.
 use super::{App, Focus, Msg, Preview, TabAction, draw::display, query, tabs, which_connection};
-use crate::db::{Db, QUERY_TIMEOUT, QueryResult, postgres::PgStatement};
+use crate::db::{Db, Equality, NextPage, PageRequest, PageResult, PgPage, QueryResult, SortKey};
 use crossterm::event::KeyCode;
-use std::fmt::Write;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 
-const SIZE: usize = 25;
 type Column = (String, String);
 
 #[derive(Clone, Default)]
@@ -29,8 +26,8 @@ pub(super) struct Browse {
     table: Preview,
     applied: Conditions,
     offset: usize,
-    sql: String,
-    next: Option<bool>,
+    pub(super) request: PgPage,
+    next: NextPage,
     draft: Option<Draft>,
 }
 
@@ -42,68 +39,38 @@ impl App {
 
 impl Browse {
     fn build(db: &Db, table: Preview, applied: Conditions, offset: usize) -> Result<Self, String> {
-        if !matches!(db, Db::Postgres(pg) if pg.database() == table.database && pg.access().is_read_only())
-        {
-            return Err(
-                "Browse requires a read-only PostgreSQL connection to this database".into(),
-            );
-        }
-        let [(first, _), (second, _)] = &applied.order;
-        if second.is_some() && (first.is_none() || first == second) {
-            return Err("choose a first sort column and a distinct tie-breaker".into());
-        }
-        let sql = db.page_sql(
-            [&table.qualifier, &table.name],
-            applied.filter.as_ref().map(|(name, _)| name.as_str()),
-            applied.order.iter().filter_map(|(column, desc)| {
-                column.as_ref().map(|(name, _)| (name.as_str(), *desc))
-            }),
-            SIZE,
-            None,
-        );
+        let request = db
+            .prepare_page(PageRequest {
+                database: &table.database,
+                schema: &table.qualifier,
+                table: &table.name,
+                filter: applied.filter.as_ref().map(|(column, kind)| Equality {
+                    column,
+                    kind,
+                    value: &applied.value,
+                }),
+                order: applied.order.each_ref().map(|(key, descending)| {
+                    key.as_ref().map(|(column, _)| SortKey {
+                        column,
+                        descending: *descending,
+                    })
+                }),
+                offset,
+            })
+            .map_err(|e| super::reason(&e))?;
         Ok(Self {
             table,
             applied,
             offset,
-            sql,
-            next: None,
+            request,
+            next: NextPage::Unknown,
             draft: None,
         })
     }
 
-    pub(super) async fn fetch(
-        &self,
-        db: &Db,
-        id: &str,
-        cancel: &CancellationToken,
-    ) -> anyhow::Result<QueryResult> {
-        let Db::Postgres(pg) = db else {
-            anyhow::bail!("Browse requires PostgreSQL")
-        };
-        anyhow::ensure!(
-            pg.database() == self.table.database,
-            "Browse database changed"
-        );
-        let filter = self
-            .applied
-            .filter
-            .as_ref()
-            .map(|(_, kind)| (kind.as_str(), self.applied.value.as_str()));
-        pg.page(
-            PgStatement::Page {
-                sql: &self.sql,
-                offset: i64::try_from(self.offset)?,
-                filter,
-            },
-            id,
-            cancel,
-            QUERY_TIMEOUT,
-        )
-        .await
-    }
-
-    pub(super) fn retain_visible(&mut self, r: &mut QueryResult) {
-        self.next = r.retain_page(SIZE);
+    pub(super) fn received(&mut self, result: PageResult) -> QueryResult {
+        self.next = result.next;
+        result.data
     }
 
     pub(super) fn paste(&mut self, text: &str) {
@@ -117,15 +84,15 @@ impl Browse {
     pub(super) fn summary(&self, result: &QueryResult, row: usize, col: usize) -> String {
         let table = &self.table;
         let next = match self.next {
-            None => "unknown",
-            Some(true) => "yes",
-            Some(false) => "no",
+            NextPage::Unknown => "unknown",
+            NextPage::More => "yes",
+            NextPage::End => "no",
         };
         let heading = format!(
             "{} / {} · read-only · page {} · next {next}",
             display(&table.connection),
             display(&table.database),
-            self.offset / SIZE + 1
+            self.offset / PgPage::SIZE + 1
         );
         if let Some(d) = &self.draft {
             let field = |i, text: String| {
@@ -157,15 +124,7 @@ impl Browse {
                 sort(1)
             );
         }
-        let mut binds = format!("$1 = {}", self.offset);
-        if let Some((_, kind)) = &self.applied.filter {
-            let _ = write!(
-                binds,
-                " · $2 ({}) = {:?}",
-                display(kind),
-                self.applied.value
-            );
-        }
+        let binds = display(self.request.bindings());
         let hint = if self.applied.order[0].0.is_none() {
             "Unordered · f to choose server order before paging"
         } else {
@@ -192,7 +151,7 @@ impl Browse {
                 });
         format!(
             "{heading}\n{}\n{binds}\n{hint}\n{detail}",
-            display(&self.sql)
+            display(self.request.sql())
         )
     }
 }
@@ -307,8 +266,10 @@ pub(super) fn key(app: &mut App, tx: &mpsc::Sender<Msg>, code: KeyCode, ctrl: bo
                 app.status = "choose a server order with f first".into();
                 return;
             }
-            KeyCode::Char('[') if offset > 0 => offset -= SIZE,
-            KeyCode::Char(']') if page.next == Some(true) => offset = offset.saturating_add(SIZE),
+            KeyCode::Char('[') if offset > 0 => offset -= PgPage::SIZE,
+            KeyCode::Char(']') if page.next == NextPage::More => {
+                offset = offset.saturating_add(PgPage::SIZE);
+            }
             KeyCode::Char('r') => {}
             _ => return,
         }

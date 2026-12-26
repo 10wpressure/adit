@@ -4,7 +4,7 @@
 //! values are converted to text here rather than parsed out of a stream.
 
 use super::access::{Access, PG_BEGIN_READ_ONLY};
-use super::{QueryResult, Relation, Schema};
+use super::{PgPage, QueryResult, Relation, Schema};
 use anyhow::{Context, Result};
 use sqlx::{
     AssertSqlSafe, Connection, Executor, PgConnection, Postgres, Row, SqlSafeStr, Statement,
@@ -13,13 +13,9 @@ use sqlx::{
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) enum PgStatement<'a> {
+pub(super) enum PgStatement<'a> {
     Sql(&'a str),
-    Page {
-        sql: &'a str,
-        offset: i64,
-        filter: Option<(&'a str, &'a str)>,
-    },
+    Page(&'a PgPage),
 }
 
 pub struct PgDb {
@@ -215,9 +211,9 @@ impl PgDb {
             .await
     }
 
-    pub(crate) async fn page(
+    pub(super) async fn page(
         &self,
-        statement: PgStatement<'_>,
+        page: &PgPage,
         id: &str,
         cancel: &CancellationToken,
         deadline: Duration,
@@ -231,7 +227,7 @@ impl PgDb {
             () = cancel.cancelled() => return Ok(QueryResult { cancelled: true, ..Default::default() }),
             conn = self.acquire(deadline) => conn?,
         };
-        self.execute(&mut conn, statement, id, cancel, deadline)
+        self.execute(&mut conn, PgStatement::Page(page), id, cancel, deadline)
             .await
     }
 
@@ -293,24 +289,13 @@ impl PgDb {
         // until this returns, `kill` can stop it from outside
         let _held = self.in_flight.hold(query_id, pid);
 
-        let sql = match statement {
-            PgStatement::Sql(sql) | PgStatement::Page { sql, .. } => sql,
+        let (sql, query) = match statement {
+            PgStatement::Sql(sql) => (sql, sqlx::query(AssertSqlSafe(sql.to_owned()))),
+            PgStatement::Page(page) => (
+                page.sql(),
+                sqlx::query_with(AssertSqlSafe(page.sql().to_owned()), page.arguments.clone()),
+            ),
         };
-        let mut query = sqlx::query(AssertSqlSafe(sql.to_owned()));
-        if let PgStatement::Page { offset, filter, .. } = statement {
-            query = query.bind(offset);
-            if let Some((kind, value)) = filter {
-                query = match kind {
-                    "TEXT" | "VARCHAR" => query.bind(value),
-                    "INT2" => query.bind(value.parse::<i16>()?),
-                    "INT4" => query.bind(value.parse::<i32>()?),
-                    "INT8" => query.bind(value.parse::<i64>()?),
-                    "BOOL" => query.bind(value.parse::<bool>()?),
-                    "UUID" => query.bind(value.parse::<uuid::Uuid>()?),
-                    _ => anyhow::bail!("Browse cannot filter {kind} columns"),
-                };
-            }
-        }
         let mut rows = query.fetch(&mut *conn);
         let read = async {
             let taken =

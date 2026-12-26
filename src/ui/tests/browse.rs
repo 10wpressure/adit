@@ -1,6 +1,6 @@
 use super::selection::{on, reply};
 use super::*;
-use crate::db::Creds;
+use crate::db::{Creds, PageResult};
 
 fn table(db: Db, name: &str) -> App {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
@@ -25,10 +25,12 @@ fn table(db: Db, name: &str) -> App {
 
 fn pending(a: &mut App, result: Result<QueryResult, String>) -> Msg {
     let id = a.running.as_ref().expect("running").0.clone();
+    let mut page = a.browse.clone().expect("Browse");
+    let result = result.map(|r| page.received(PageResult::new(r)));
     Msg::Work(
         a.origin(&a.active),
         Work::Query(Box::new(QueryReply {
-            page: Some(a.browse.clone().expect("Browse")),
+            page: Some(page),
             id,
             tab: a.current_tab_id(),
             result,
@@ -196,7 +198,7 @@ async fn browse_postgres_pages() {
     press(&mut refused, "b");
     assert!(refused.browse.is_none() && refused.running.is_none());
     let fixture = sqlx::PgPool::connect(URL).await.expect("dev postgres");
-    let name = crate::db::new_query_id();
+    let name = format!("{}\"quoted", crate::db::new_query_id());
     let db = Db::postgres(URL, Creds::default(), Access::ReadOnly)
         .await
         .expect("verified read-only");
@@ -224,6 +226,10 @@ async fn browse_postgres_pages() {
     check_page(&a, "BTCUSDT", 39, 63);
     fetch(&mut a, ']').await;
     check_page(&a, "BTCUSDT", 14, 38);
+    let page = a.browse.as_ref().unwrap();
+    let summary = page.summary(&a.result, 0, 0);
+    assert!(summary.contains(page.request.sql()));
+    assert!(summary.contains(r#"$1 = 25 · $2 (TEXT) = "BTCUSDT""#));
     fetch(&mut a, ']').await;
     check_page(&a, "BTCUSDT", 1, 13);
     press(&mut a, "]");
@@ -241,6 +247,13 @@ async fn browse_postgres_pages() {
     fetch(&mut a, '\r').await;
     assert_eq!(a.result.rows.len(), 0);
     assert_eq!(a.result.columns.len(), 3);
+    assert!(
+        a.browse
+            .as_ref()
+            .unwrap()
+            .summary(&a.result, 0, 0)
+            .contains("next no")
+    );
     press(&mut a, "f");
     press_keys(
         &mut a,
@@ -256,8 +269,8 @@ async fn browse_postgres_pages() {
     assert_eq!(a.result.rows.len(), 2, "{}", a.status);
     assert_eq!(a.result.rows[0][0], "BTCUSDT");
     assert_eq!(a.result.rows[1][0], "ETHUSDT");
-    press(&mut a, "fx");
-    fetch(&mut a, '\r').await;
+    press(&mut a, "fx\r");
+    assert!(a.running.is_none(), "invalid filters fail before checkout");
     assert!(a.editing_browse());
     assert_eq!(a.result.rows.len(), 2);
     press(&mut a, "\x1b");

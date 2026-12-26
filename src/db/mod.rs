@@ -24,6 +24,7 @@ pub use error::{NotRun, ServerError};
 pub use foreign_keys::{ForeignKey, KeyTable};
 pub use mysql::MySqlDb;
 pub use page::TablePage;
+pub(crate) use page::{Equality, NextPage, PageRequest, PageResult, PgPage, SortKey};
 pub use postgres::PgDb;
 pub use sqlite::SqliteDb;
 

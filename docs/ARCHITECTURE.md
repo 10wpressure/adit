@@ -15,8 +15,15 @@ ordering and lookahead handling in [db/page.rs](../src/db/page.rs).
 The desktop requests 201 rows and displays at most 200. The grid owns
 the applied order and range. A failed or cancelled fetch leaves the
 previous grid and SQL available. Desktop previews can use a declared
-primary key to break ties. Terminal Browse keeps explicit user ordering
-and bound PostgreSQL filter values. Neither workflow requests a total count.
+primary key to break ties. Neither workflow requests a total count.
+
+For terminal Browse, `Db::prepare_page` checks the read-only PostgreSQL
+target, validates the two sort slots and encodes the offset and optional
+equality value. SQL placeholders and the displayed bindings come from
+the same argument list. `Db::fetch_page` checks the target again and
+returns at most 25 rows with matching cell metadata. Forward paging
+requires explicit ordering and a retained extra row. A retention limit
+can leave the next page unknown.
 
 ## Code map
 

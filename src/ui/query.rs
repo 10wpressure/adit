@@ -106,7 +106,13 @@ pub(super) fn spawn_query(
                     .await,
                 None,
             ),
-            Request::Browse(page) => (page.fetch(&db, &id, &cancel).await, Some(page)),
+            Request::Browse(mut page) => {
+                let result = db
+                    .fetch_page(&page.request, &id, &cancel, QUERY_TIMEOUT)
+                    .await
+                    .map(|result| page.received(result));
+                (result, Some(page))
+            }
         };
         let mut out = match result {
             Ok(r) => Ok(r),
@@ -241,7 +247,7 @@ pub(super) fn query_replied(app: &mut App, conn: &str, reply: QueryReply) {
         app.running = None;
     }
     app.busy = app.running.is_some();
-    if let Some(mut page) = reply.page {
+    if let Some(page) = reply.page {
         if !current || !app.dbs.contains_key(conn) {
             if reply.still_running
                 || reply
@@ -254,8 +260,7 @@ pub(super) fn query_replied(app: &mut App, conn: &str, reply: QueryReply) {
             return;
         }
         match reply.result {
-            Ok(mut r) if !r.cancelled && r.cancel_error.is_none() => {
-                page.retain_visible(&mut r);
+            Ok(r) if !r.cancelled && r.cancel_error.is_none() => {
                 app.result_arrived(conn, reply.tab, r, Some(page));
             }
             Ok(r) => app.status = describe(&r),
