@@ -302,6 +302,24 @@ pub(super) fn which_connection(app: &App, profile: &str, database: &str) -> Stri
     }
 }
 
+/// A cached catalog can outlive the connection. Table navigation never
+/// opens a replacement or falls back to another PostgreSQL database.
+pub(super) fn table_connection(
+    app: &mut App,
+    profile: &str,
+    database: &str,
+) -> Option<(String, Arc<Db>)> {
+    let name = which_connection(app, profile, database);
+    let Some(db) = app.dbs.get(&name).filter(|db| {
+        db.connected_database()
+            .is_none_or(|bound| bound == database)
+    }) else {
+        app.status = not_open(profile, &name, database);
+        return None;
+    };
+    Some((name, db.clone()))
+}
+
 /// What to say when the connection [`which_connection`] chose is not open.
 pub(super) fn not_open(profile: &str, conn: &str, database: &str) -> String {
     if conn == profile {

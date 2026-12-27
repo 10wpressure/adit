@@ -154,9 +154,7 @@ async fn an_idle_profile_keeps_its_open_secondary_database_reachable() {
             .insert("pg-dev/other".into(), a.index["pg-dev"].clone());
         on_widgets(&mut a);
         apply_t(&mut a, Msg::Closed(vec!["pg-dev".into()], ClosedBy::Idle));
-        let reg = Arc::new(Mutex::new(crate::conn::Registry::new(
-            crate::config::Config::default(),
-        )));
+        let reg = open_registry(&a);
         let (tx, mut rx) = mpsc::channel::<Msg>(8);
 
         for ch in action.chars() {
@@ -198,6 +196,8 @@ async fn an_idle_profile_keeps_its_open_secondary_database_reachable() {
 async fn opening_a_table_in_another_database_keeps_the_profile_s_text() {
     let mut a = bound();
     a.active = "pg-dev".into();
+    a.tab(TabAction::New);
+    let selected = a.current_tab_id();
     a.dbs.insert(
         "pg-dev/other".into(),
         Arc::new(Db::postgres_offline("other")),
@@ -205,16 +205,158 @@ async fn opening_a_table_in_another_database_keeps_the_profile_s_text() {
     a.editor = EditorState::new(Lines::from("SELECT mine"));
     let (tx, _rx) = mpsc::channel::<Msg>(8);
 
-    keys::go_to_table(&mut a, &tx, "pg-dev", "other", "public", "widgets");
+    let reg = open_registry(&a);
+    keys::go_to_table(&mut a, &reg, &tx, "pg-dev", "other", "public", "widgets");
     assert_eq!(a.active, "pg-dev/other");
     assert!(a.sql().contains("widgets"), "{}", a.sql());
 
+    press(&mut a, "\x1b");
     let db = a.dbs["pg-dev"].clone();
-    let g = a.invalidate("pg-dev");
-    apply(
+    assert!(super::super::profiles::activate_open(
         &mut a,
-        Msg::Work(g, Work::Connected("pg-dev".into(), db)),
-        &tx,
-    );
+        &reg,
+        "pg-dev".into(),
+        &db
+    ));
+    assert_eq!(a.current_tab_id(), selected);
     assert_eq!(a.sql(), "SELECT mine");
+    assert_eq!(reg.lock().await.switched_to(), Some("pg-dev"));
+}
+
+fn open_widgets() -> App {
+    let mut a = bound();
+    a.access = a.dbs[&a.active].access();
+    a.dbs.insert(
+        "pg-dev/other".into(),
+        Arc::new(Db::postgres_offline("other")),
+    );
+    on_widgets(&mut a);
+    a
+}
+
+fn navigate(a: &mut App, reg: &Arc<Mutex<Registry>>, keys: &str) {
+    let (tx, _rx) = mpsc::channel(8);
+    for ch in keys.chars() {
+        keys::handle_key(a, key_for(ch), reg, &tx);
+    }
+}
+
+#[tokio::test]
+async fn table_navigation_overtakes_a_switch_before_the_next_idle_sweep() {
+    for action in ["\r", " fwidgets\r", "b"] {
+        let mut a = open_widgets();
+        let reg = open_registry(&a);
+        let (tx, _rx) = mpsc::channel(8);
+        reg.lock().await.switched("ch-dev", 0);
+        request_switch(&mut a, &reg, &tx, "slow".into());
+        let late = a.origin("slow");
+        let seq = a.switch_seq;
+        navigate(&mut a, &reg, action);
+        assert_eq!(a.active, "pg-dev/other", "{action:?}: {}", a.status);
+        assert_eq!(a.access, Access::ReadOnly);
+        assert_eq!(a.browse.is_some(), action == "b");
+        let running = a.running.as_ref().unwrap().0.clone();
+        let slow = test_db();
+        {
+            let mut registry = reg.lock().await;
+            registry.insert("slow", slow.clone());
+            registry.switched("slow", seq);
+            assert_eq!(registry.switched_to(), Some(a.active.as_str()));
+            let (mut idle, _) = registry.take_idle(std::time::Duration::ZERO);
+            idle.sort();
+            assert_eq!(idle, ["ch-dev", "pg-dev", "slow"]);
+            assert!(registry.is_open(&a.active));
+        }
+        apply_t(
+            &mut a,
+            Msg::Work(late.clone(), Work::Connected("slow".into(), slow)),
+        );
+        apply_t(
+            &mut a,
+            Msg::Work(
+                late,
+                Work::SwitchFailed(
+                    "slow".into(),
+                    "late".into(),
+                    crate::db::ServerError::default(),
+                ),
+            ),
+        );
+        let origin = a.origin("pg-dev/other");
+        let db = a.dbs["pg-dev/other"].clone();
+        apply_t(
+            &mut a,
+            Msg::Work(origin, Work::Connected("pg-dev/other".into(), db)),
+        );
+        assert_eq!(a.active, "pg-dev/other");
+        assert_eq!(a.running.as_ref().unwrap().0, running);
+        assert!(a.busy && !a.status.contains("late"));
+    }
+}
+
+#[tokio::test]
+async fn table_navigation_keeps_the_running_query_on_its_owner() {
+    for action in ["\r", " fwidgets\r", "b"] {
+        let mut a = open_widgets();
+        let reg = open_registry(&a);
+        reg.lock().await.switched("ch-dev", 0);
+        let token = tokio_util::sync::CancellationToken::new();
+        a.running = Some(("original".into(), token.clone()));
+        navigate(&mut a, &reg, action);
+        assert_eq!(a.active, "ch-dev");
+        assert_eq!(a.sql(), "SELECT 1");
+        assert_eq!(a.running.as_ref().unwrap().0, "original");
+        assert!(!token.is_cancelled());
+        assert_eq!(reg.lock().await.switched_to(), Some("ch-dev"));
+        navigate(&mut a, &reg, "\x1b");
+        assert!(token.is_cancelled());
+    }
+}
+
+#[tokio::test]
+async fn unavailable_table_targets_leave_the_current_tab_and_switch_intact() {
+    for action in ["\r", " fwidgets\r", "b"] {
+        let mut a = open_widgets();
+        a.tab(TabAction::New);
+        a.editor = EditorState::new(Lines::from("SELECT mine"));
+        a.focus = Focus::Catalog;
+        a.switching_to = Some("pending".into());
+        let reg = open_registry(&a);
+        // The idle sweep detached this pool. Its notification has not arrived.
+        let mut registry = reg.lock().await;
+        registry.switched("ch-dev", 0);
+        registry.take_idle(std::time::Duration::ZERO);
+        drop(registry);
+        navigate(&mut a, &reg, action);
+        assert!(a.status.contains("no longer available"), "{}", a.status);
+        assert_eq!(a.active, "ch-dev");
+        assert_eq!(a.access, Access::ReadWrite);
+        assert_eq!(a.tab_position(), (2, 2));
+        assert_eq!(a.sql(), "SELECT mine");
+        assert!(a.running.is_none());
+        assert_eq!(a.switching_to.as_deref(), Some("pending"));
+        assert_eq!(reg.lock().await.switched_to(), Some("ch-dev"));
+    }
+}
+
+#[tokio::test]
+async fn activation_requires_the_same_pool_and_database_even_when_the_key_matches() {
+    let mut a = open_widgets();
+    let reg = open_registry(&a);
+    let mut registry = reg.lock().await;
+    navigate(&mut a, &reg, "\r");
+    assert!(a.status.contains("try again"));
+    assert_eq!(a.active, "ch-dev");
+    registry.insert("pg-dev/other", Arc::new(Db::postgres_offline("other")));
+    drop(registry);
+    navigate(&mut a, &reg, "\r");
+    assert!(a.status.contains("no longer available"));
+    let wrong = Arc::new(Db::postgres_offline("adit_dev"));
+    a.dbs.insert("pg-dev/other".into(), wrong.clone());
+    reg.lock().await.insert("pg-dev/other", wrong);
+    navigate(&mut a, &reg, "\r");
+    assert!(a.status.contains("other is not open"));
+    assert_eq!(a.active, "ch-dev");
+    assert!(a.running.is_none());
+    assert_eq!(reg.lock().await.switched_to(), None);
 }

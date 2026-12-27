@@ -212,6 +212,12 @@ origin and connection generation. A reconnect invalidates replies
 from the older generation. A query also targets a stable tab identity
 so reusing a tab number cannot redirect an old result.
 
+Opening a table from the tree, picker or Browse activates its existing
+connection. The registry verifies the exact pool and clears its idle timer
+under one short lock. The UI then restores the connection’s current tab
+and access badge. The same switch sequence orders these choices and
+asynchronous opens, so a late open cannot change the active connection.
+
 The disk cache can draw a previous catalog while a refresh runs.
 Cached entries never initiate a connection. A changed target invalidates
 the old listing. User favorites and hidden entries live separately.

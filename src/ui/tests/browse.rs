@@ -258,11 +258,10 @@ async fn browse_requires_the_tables_own_read_only_postgres_connection() {
         "pg-dev/adit_dev".into(),
         Arc::new(Db::postgres_offline("adit_dev")),
     );
-    let reg = Arc::new(Mutex::new(Registry::new(crate::config::Config::default())));
+    let reg = open_registry(&a);
     let (tx, _rx) = mpsc::channel(8);
     a.switching_to = Some("other".into());
     keys::handle_key(&mut a, key_for('b'), &reg, &tx);
-    tokio::task::yield_now().await;
     assert_eq!(reg.lock().await.switched_to(), Some("pg-dev/adit_dev"));
     assert!(a.overtaken("other"));
     assert_eq!(a.active, "pg-dev/adit_dev");
@@ -270,7 +269,7 @@ async fn browse_requires_the_tables_own_read_only_postgres_connection() {
 }
 
 async fn fetch(a: &mut App, ch: char) {
-    let reg = Arc::new(Mutex::new(Registry::new(crate::config::Config::default())));
+    let reg = open_registry(a);
     let (tx, mut rx) = mpsc::channel(8);
     keys::handle_key(a, key_for(ch), &reg, &tx);
     assert!(a.running.is_some(), "{}", a.status);

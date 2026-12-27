@@ -1230,9 +1230,7 @@ async fn a_failed_swap_leaves_the_ui_and_the_registry_agreeing() {
 #[tokio::test]
 async fn a_switch_overtaken_by_a_later_one_moves_nothing() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
-    let reg = Arc::new(Mutex::new(crate::conn::Registry::new(
-        crate::config::Config::default(),
-    )));
+    let reg = open_registry(&a);
     let (tx, _rx) = mpsc::channel::<Msg>(8);
     crate::ui::profiles::request_switch(&mut a, &reg, &tx, "pg-dev".into());
     let late = a.origin("pg-dev");
@@ -1280,13 +1278,6 @@ async fn every_switch_tells_the_registry_where_it_left_you() {
         drop(tx);
         while let Some(msg) = rx.recv().await {
             apply_t(&mut a, msg);
-        }
-        // the "already on" report is spawned with nothing to wait on
-        for _ in 0..50 {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            if reg.lock().await.switched_to().is_some() {
-                break;
-            }
         }
         // a switch to `slow` asked for before this one, finishing now
         let mut reg = reg.lock().await;

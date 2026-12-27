@@ -1,5 +1,5 @@
 //! PostgreSQL table pages. The grid and its applied conditions travel together.
-use super::{App, Focus, Msg, Preview, TabAction, draw::display, query, tabs, which_connection};
+use super::{App, Focus, Msg, Preview, TabAction, draw::display, query, tabs};
 use crate::db::{Db, Equality, NextPage, PageRequest, PageResult, PgPage, QueryResult, SortKey};
 use crossterm::event::KeyCode;
 use std::sync::Arc;
@@ -219,13 +219,13 @@ impl Browse {
 
 pub(super) fn open(
     app: &mut App,
-    reg: &Arc<Mutex<crate::conn::Registry>>,
+    reg: &Mutex<crate::conn::Registry>,
     tx: &mpsc::Sender<Msg>,
     table: Preview,
 ) {
-    let conn = which_connection(app, &table.connection, &table.database);
-    let Some(db) = app.dbs.get(&conn).cloned() else {
-        app.status = super::not_open(&table.connection, &conn, &table.database);
+    let Some((conn, db)) =
+        super::catalog_load::table_connection(app, &table.connection, &table.database)
+    else {
         return;
     };
     let page = match Page::build(&db, &table, Conditions::default(), 0) {
@@ -243,11 +243,9 @@ pub(super) fn open(
         app.status = format!("{} tabs is the limit", tabs::MAX);
         return;
     }
-    app.swap_buffer(&conn);
-    app.active.clone_from(&conn);
-    // Keep this open database off the idle list and supersede pending switches.
-    super::request_switch(app, reg, tx, conn);
-    app.access = db.access();
+    if !super::profiles::activate_open(app, reg, conn, &db) {
+        return;
+    }
     app.tab(TabAction::New);
     app.focus = Focus::Results;
     app.menu = None;

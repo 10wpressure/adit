@@ -657,6 +657,22 @@ impl Registry {
         }
     }
 
+    /// The UI can still hold a pool while its idle-close or access-swap
+    /// notification is in flight. Check identity and stop its idle clock
+    /// under the same lock, without acquiring or opening a connection.
+    pub(crate) fn activate_open(&mut self, name: &str, db: &Arc<Db>, seq: u64) -> bool {
+        if !self
+            .open
+            .get(name)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.db, db))
+            || self.pending.get(name).is_some_and(|p| p.swap)
+        {
+            return false;
+        }
+        self.switched(name, seq);
+        true
+    }
+
     /// A switch to `name`, the `seq`th, has its connection. The latest
     /// switch starts everything else's idle clock; one overtaken by a later
     /// switch starts its own, so a connection nobody ended up on is swept.

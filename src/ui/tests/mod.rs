@@ -191,14 +191,20 @@ impl Tap {
         n
     }
 }
+fn open_registry(a: &App) -> Arc<Mutex<Registry>> {
+    let mut registry = Registry::new(crate::config::Config::default());
+    for (name, db) in &a.dbs {
+        registry.insert(name, db.clone());
+    }
+    Arc::new(Mutex::new(registry))
+}
+
 /// The event loop's own path — translate, quit-check, dispatch — so a test
 /// about key handling exercises the sequence the application actually runs.
 /// Returns whether the keys quit.
 fn press(a: &mut App, keys: &str) -> bool {
     let (tx, _rx) = mpsc::channel::<Msg>(8);
-    let reg = Arc::new(Mutex::new(crate::conn::Registry::new(
-        crate::config::Config::default(),
-    )));
+    let reg = open_registry(a);
     for ch in keys.chars() {
         let k = key_for(ch);
         let t = keys::translate(a, k);
@@ -216,9 +222,7 @@ fn press(a: &mut App, keys: &str) -> bool {
 /// `press`, but for chords. Same path: translate, quit-check, dispatch.
 fn press_keys(a: &mut App, keys: &[KeyEvent]) {
     let (tx, _rx) = mpsc::channel::<Msg>(8);
-    let reg = Arc::new(Mutex::new(crate::conn::Registry::new(
-        crate::config::Config::default(),
-    )));
+    let reg = open_registry(a);
     for k in keys {
         let t = keys::translate(a, *k);
         if let Some(note) = t.note {
@@ -230,9 +234,7 @@ fn press_keys(a: &mut App, keys: &[KeyEvent]) {
 
 fn press_catalog(a: &mut App, keys: &str) {
     let (tx, _rx) = mpsc::channel::<Msg>(8);
-    let reg = Arc::new(Mutex::new(crate::conn::Registry::new(
-        crate::config::Config::default(),
-    )));
+    let reg = open_registry(a);
     for ch in keys.chars() {
         keys::handle_key(a, key_for(ch), &reg, &tx);
     }

@@ -706,13 +706,16 @@ impl App {
         }
     }
 
-    /// Invalidate everything in flight for one connection, without
-    /// disturbing the others.
-    /// Whether a later switch than the one to `name` was asked for.
+    /// Choosing an open connection also supersedes an outstanding open
+    /// for that same name. Its reply would clear the new query's handle.
     fn overtaken(&self, name: &str) -> bool {
-        self.switching_to.as_deref().is_some_and(|to| to != name)
+        self.switching_to
+            .as_deref()
+            .is_some_and(|to| to != name || (self.active == name && self.dbs.contains_key(name)))
     }
 
+    /// Invalidate everything in flight for one connection, without
+    /// disturbing the others.
     fn invalidate(&mut self, profile: &str) -> Origin {
         let next = self.epoch(profile).next();
         self.epochs.insert(profile.to_owned(), next);

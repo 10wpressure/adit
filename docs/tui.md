@@ -22,6 +22,10 @@ With no config, press Space then `p` to create the example file.
 3. Press Space then `j` to move down to results. Use `h` and `l` to scroll
    columns. Press `y` to copy a cell or `Y` to copy a row.
 
+To open a table on another connection while a query runs, wait for it
+to finish or press Esc to cancel it first. Each PostgreSQL database has
+its own connection.
+
 Opening another table replaces an untouched generated preview. Once
 you edit the query or supply SQL at startup, opening a table inserts
 its name into your text instead.

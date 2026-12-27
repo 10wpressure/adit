@@ -273,7 +273,7 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
     // letter you search for and `␣` is nucleo's "and", so neither can mean
     // what it means elsewhere while this is up
     if app.picker.is_some() {
-        picker_key(app, k, tx, ctrl);
+        picker_key(app, k, reg, tx, ctrl);
         return;
     }
     if app.form.is_some() {
@@ -924,7 +924,13 @@ fn cycle(app: &mut App, forward: bool) {
 /// move here because they are letters being typed, so the vertical keys
 /// are the arrows and the vim-adjacent `^N`/`^P` that every completion
 /// menu already uses.
-fn picker_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>, ctrl: bool) {
+fn picker_key(
+    app: &mut App,
+    k: KeyEvent,
+    reg: &Mutex<Registry>,
+    tx: &mpsc::Sender<Msg>,
+    ctrl: bool,
+) {
     match k.code {
         KeyCode::Esc => app.picker = None,
         KeyCode::Down => app.picker_move(false, tx),
@@ -948,7 +954,7 @@ fn picker_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>, ctrl: bool) {
                         qualifier,
                         name,
                     } = c.target;
-                    go_to_table(app, tx, &connection, &database, &qualifier, &name);
+                    go_to_table(app, reg, tx, &connection, &database, &qualifier, &name);
                 }
                 // closing on a miss would throw away the query that found
                 // nothing, which is the one you want to correct
@@ -974,12 +980,19 @@ fn picker_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>, ctrl: bool) {
 /// to the same act drift, and the one that drifts is the one used less.
 pub(crate) fn go_to_table(
     app: &mut App,
+    reg: &Mutex<Registry>,
     tx: &mpsc::Sender<Msg>,
     profile: &str,
     database: &str,
     qualifier: &str,
     name: &str,
 ) {
+    let Some((conn, db)) = super::catalog_load::table_connection(app, profile, database) else {
+        return;
+    };
+    if !super::profiles::activate_open(app, reg, conn, &db) {
+        return;
+    }
     // The filter has done its job: hold it, so the tree stays narrowed but
     // `␣` is the leader again rather than a character in the query. Only
     // here, not on a schema or a connection — expanding those is still
@@ -992,23 +1005,6 @@ pub(crate) fn go_to_table(
     // to edit it
     if app.focus_query {
         app.focus = Focus::Editor;
-    }
-    // Opening a table is a deliberate act, so this is one of the places
-    // `active` may move — and moving it carries the query buffer, which is
-    // why the cursor alone never does.
-    //
-    // Postgres cannot reach another database from this connection, so the
-    // table's own database decides which connection the editor runs
-    // against from here.
-    let want = which_connection(app, profile, database);
-    let Some(db) = app.dbs.get(&want).cloned() else {
-        app.status = format!("{database} is not open yet — ⏎ it first");
-        return;
-    };
-    if want != app.active {
-        app.swap_buffer(&want);
-        app.active = want;
-        app.access = db.access();
     }
     let quoted = db.quote(&[qualifier, name]);
     open_table(app, tx, &quoted);
@@ -1265,7 +1261,7 @@ pub(super) fn open_row(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sen
             qualifier,
             name,
             ..
-        }) => go_to_table(app, tx, &profile, &database, &qualifier, &name),
+        }) => go_to_table(app, reg, tx, &profile, &database, &qualifier, &name),
         None => {}
     }
     app.rebuild_workspace();

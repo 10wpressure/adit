@@ -294,6 +294,38 @@ pub(super) fn close_now(
     });
 }
 
+/// Commit an already-open choice before moving any editor state. A query's
+/// cancellation handle belongs to the connection it started on.
+pub(super) fn activate_open(
+    app: &mut App,
+    reg: &Mutex<Registry>,
+    name: String,
+    db: &Arc<Db>,
+) -> bool {
+    if name != app.active && app.running.is_some() {
+        app.status = "wait for the current query or press Esc to cancel".into();
+        return false;
+    }
+    let seq = app.switch_seq + 1;
+    {
+        let Ok(mut registry) = reg.try_lock() else {
+            app.status = "connections are changing · try again".into();
+            return false;
+        };
+        if !registry.activate_open(&name, db, seq) {
+            app.status = format!("{name} is no longer available · reopen it first");
+            return false;
+        }
+    }
+    app.switch_seq = seq;
+    app.switching_to = Some(name.clone());
+    app.busy = app.running.is_some();
+    app.swap_buffer(&name);
+    app.active = name;
+    app.access = db.access();
+    true
+}
+
 /// Move to another profile. The in-flight query is cancelled server-side
 /// first: leaving one running against a connection the user has navigated
 /// away from is the abandoned-query problem again.
@@ -303,29 +335,18 @@ pub(super) fn request_switch(
     tx: &mpsc::Sender<Msg>,
     name: String,
 ) {
-    // "Already on it" is only true while it is actually open. After `x`
-    // the active connection is a name with nothing behind it, and ⏎ on
-    // its row has to reconnect rather than congratulate you on being
-    // there already.
-    // counted before "already on": staying put is a choice too, and a
-    // slower switch still on its way must not move you off it
+    if name == app.active
+        && let Some(db) = app.db()
+    {
+        if activate_open(app, reg, name, &db) {
+            app.status = format!("already on {}", app.active);
+        }
+        return;
+    }
     app.switch_seq += 1;
     let seq = app.switch_seq;
     app.switching_to = Some(name.clone());
-    // and the registry hears of every switch, whatever its outcome, with
-    // where it left you: a slower one finishing afterwards must not mark
-    // that connection idle
     let staying = app.active.clone();
-    if name == app.active && app.dbs.contains_key(&name) {
-        app.status = format!("already on {name}");
-        // a switch still on its way was overtaken by this one, and it was
-        // what kept the spinner going
-        app.busy = app.running.is_some();
-        let reg = reg.clone();
-        tokio::spawn(async move { reg.lock().await.switched(&name, seq) });
-        return;
-    }
-
     let leaving = (app.running.take(), app.db(), app.active.clone());
 
     // the connection being opened is invalidated before the task starts, so
