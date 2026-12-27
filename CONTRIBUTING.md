@@ -77,29 +77,27 @@ git push origin refs/tags/v0.1.0
 The [release workflow](.github/workflows/release.yml) checks the version,
 builds both CLI archives, verifies their contents and drafts a GitHub
 Release with `SHA256SUMS`. Check the downloaded archives and edit the
-draft notes. Publish the crate manually from the same commit, verify
-the registry version, then publish the GitHub Release. Keep registry
-credentials out of the repository and workflows.
+draft notes before starting publication.
 
 ## Publishing to crates.io
 
-The package is `adit-db`. The CLI and library are both named `adit`.
-Publishing makes the source archive public even if the repository is private.
-Use a clean checkout of the reviewed commit with green CI. Check the version
-in `Cargo.toml` and review the files Cargo will ship.
+Run [Publish Adit](https://github.com/10wpressure/adit/actions/workflows/publish.yml)
+from `master`. Enter the signed tag, for example `v0.1.0`. Leave the publish
+box unchecked to verify the package and test authentication without
+uploading anything. This also works with an already published version.
 
-```sh
-cargo package --list --locked
-cargo publish --dry-run --locked --registry crates-io
-```
+For a new version, review the draft and the files listed by
+`cargo package --list --locked` on the tagged commit. Run the workflow
+with the publish box checked to publish `adit-db` and then make the GitHub
+draft public. The CLI and library are both named `adit`. If only the final step fails,
+verify the version on crates.io and publish the matching draft on GitHub
+without repeating the upload.
 
-For the first release, verify your email on [crates.io](https://crates.io/me)
-and create a [short-lived token](https://crates.io/settings/tokens) with
-`publish-new` permission scoped to `adit-db`. For later releases, use
-`publish-update` for that crate. Enter the token at the
-`cargo login --registry crates-io` prompt.
-When ready to publish, run `cargo publish --locked --registry crates-io`.
-Each release needs a new version. See the [Cargo publishing guide](https://doc.rust-lang.org/cargo/reference/publishing.html).
+[Trusted Publishing](https://crates.io/docs/trusted-publishing) links
+`adit-db` to `10wpressure/adit`, workflow `publish.yml`, and the
+`crates-io` environment. Restrict this environment to the `master` branch.
+The registry job obtains a temporary token with GitHub OIDC. Keep registry
+credentials out of repository secrets and source files.
 
 ## Dependency licenses
 
