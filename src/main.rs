@@ -37,6 +37,8 @@ Options:
     -V, --version
     -h, --help
 
+Option values may begin with a dash.
+
 Config lives in ~/.config/adit/config.toml, and adit offers to write one
 when there is none. It holds references to credentials — a command to run
 or an environment variable — never the credentials themselves.";
@@ -52,109 +54,76 @@ async fn main() -> Result<()> {
         std::process::exit(code);
     }
 
-    if args.iter().any(|a| a == "--demo") {
-        // the demo has no config and so no groups; a limit it cannot
-        // honour is refused, not ignored
-        if args.iter().any(|a| a == "-g" || a == "--group") {
-            eprintln!("adit: --demo has no groups, so -g has nothing to limit");
-            std::process::exit(query::USAGE);
+    let startup = or_usage(Startup::parse(&args));
+    match startup.mode {
+        Mode::Demo => {
+            let (path, db) = demo::open().await?;
+            eprintln!("adit: demo database at {}, read-only", path.display());
+            let settings = Settings {
+                read_only_lock: true,
+                ..Settings::default()
+            };
+            let db = Arc::new(db);
+            let reg = Registry::with_connection("demo", db.clone()).read_only();
+            adit::ui::run(reg, "demo", settings, Some(db), None, started).await
         }
-        let (path, db) = demo::open().await?;
-        eprintln!("adit: demo database at {}, read-only", path.display());
-        let settings = Settings {
-            read_only_lock: true,
-            ..Settings::default()
-        };
-        let db = Arc::new(db);
-        let reg = Registry::with_connection("demo", db.clone()).read_only();
-        return adit::ui::run(reg, "demo", settings, Some(db), None, started).await;
-    }
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("{HELP}");
-        return Ok(());
-    }
-    if args.iter().any(|a| a == "-V" || a == "--version") {
-        println!("adit {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
-
-    // before `open`, which would otherwise spend its own deadline on a
-    // default profile pointing at the stopped stack
-    if std::env::args().any(|a| checks::NEEDS_STACK.contains(&a.as_str())) {
-        checks::stack_is_up().await?;
-    }
-    let dump_requested = args.iter().any(|a| a == "--dump");
-    // Diagnostics own their connections. Opening the user's profile can run a secret helper.
-    if !dump_requested {
-        if args.iter().any(|a| a == "--sqlite-check") {
-            return checks::sqlite_file::sqlite_check().await;
+        Mode::Help => {
+            println!("{HELP}");
+            Ok(())
         }
-        if args.iter().any(|a| a == "--cancel-check") {
-            // starts from ClickHouse because the first phases read
-            // system.processes; the Postgres and MySQL phases connect themselves
-            let ch = Db::clickhouse(checks::CH_URL, checks::dev_creds(), Access::ReadWrite).await?;
-            return checks::cancel::cancel_check(&ch).await;
+        Mode::Version => {
+            println!("adit {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
         }
-        if args.iter().any(|a| a == "--key-probe") {
-            let flags = flag(&args, "--key-probe")
-                .and_then(|a| a.parse().ok())
-                .unwrap_or(checks::key_probe::DEFAULT_FLAGS);
-            return checks::key_probe::key_probe(flags);
-        }
-        if args.iter().any(|a| a == "--switch-check") {
-            return checks::switch::switch_check().await;
-        }
-        if args.iter().any(|a| a == "--cross-engine-check") {
-            return checks::cross_engine::cross_engine_check().await;
-        }
-        if args.iter().any(|a| a == "--flood-one") {
-            let mut args = std::env::args().skip_while(|a| a != "--flood-one").skip(1);
-            let engine = args.next().unwrap_or_default();
-            let rows = args.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-            let access = args.next().unwrap_or_default();
-            return checks::stream::flood_one(&engine, rows, &access).await;
-        }
-        if args.iter().any(|a| a == "--stream-check") {
-            return checks::stream::stream_check().await;
-        }
-        if args.iter().any(|a| a == "--query-check") {
-            return checks::query_cli::query_check().await;
-        }
-        if args.iter().any(|a| a == "--index-check") {
-            return checks::index::index_check().await;
-        }
-        if args.iter().any(|a| a == "--structure-check") {
-            return checks::structure::structure_check().await;
-        }
-        if args.iter().any(|a| a == "--readonly-check") {
-            return checks::read_only::read_only_check().await;
+        Mode::Profile | Mode::Dump => run_profile(startup, started).await,
+        // Diagnostics own their connections. Opening a profile can run a secret helper.
+        Mode::KeyProbe(flags) => checks::key_probe::key_probe(flags),
+        Mode::Flood(engine, rows, access) => checks::stream::flood_one(engine, rows, access).await,
+        Mode::Sqlite => checks::sqlite_file::sqlite_check().await,
+        Mode::Stack(check) => {
+            checks::stack_is_up().await?;
+            match check {
+                "--cancel-check" => {
+                    let ch = Db::clickhouse(checks::CH_URL, checks::dev_creds(), Access::ReadWrite)
+                        .await?;
+                    checks::cancel::cancel_check(&ch).await
+                }
+                "--switch-check" => checks::switch::switch_check().await,
+                "--cross-engine-check" => checks::cross_engine::cross_engine_check().await,
+                "--stream-check" => checks::stream::stream_check().await,
+                "--query-check" => checks::query_cli::query_check().await,
+                "--index-check" => checks::index::index_check().await,
+                "--structure-check" => checks::structure::structure_check().await,
+                "--readonly-check" => checks::read_only::read_only_check().await,
+                _ => anyhow::bail!("unknown diagnostic"),
+            }
         }
     }
-    run_profile(&args, dump_requested, started).await
 }
 
-async fn run_profile(
-    args: &[String],
-    dump_requested: bool,
-    started: std::time::Instant,
-) -> Result<()> {
-    let profile = flag(args, "--profile").or_else(|| flag(args, "-p"));
-    let groups = flags(args, &["-g", "--group"]);
-    // A floor for this run, not a remembered preference: a persisted
-    // permission outlives the reason for it. There is no `--read-write` to
-    // match it on purpose — loosening stays a deliberate keystroke on the
-    // connection itself.
-    let read_only = args.iter().any(|a| a == "--read-only");
-    // What the editor starts with. For `adit.nvim`, which hands over the
-    // visual selection — a file rather than an argument, because a long
-    // statement on argv is shell-quoting misery and lands in the process
-    // table besides.
-    let initial_sql = match starting_sql(args) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("adit: {}", adit::ui::whole(&e));
-            std::process::exit(query::USAGE);
-        }
+fn or_usage<T>(result: Result<T>) -> T {
+    result.unwrap_or_else(|error| {
+        eprintln!("adit: {}", adit::ui::whole(&error));
+        std::process::exit(query::USAGE)
+    })
+}
+
+async fn run_profile(startup: Startup<'_>, started: std::time::Instant) -> Result<()> {
+    let Startup {
+        mode,
+        profile,
+        groups,
+        read_only,
+        sql,
+        sql_file,
+        expect_precision,
+    } = startup;
+    let initial_sql = if let Some(path) = sql_file {
+        Some(or_usage(
+            std::fs::read_to_string(path).with_context(|| format!("reading {path}")),
+        ))
+    } else {
+        sql
     };
     let (reg, active, opened, mut settings) = open(profile.as_deref(), read_only, &groups).await?;
     // set here rather than inside `open`, which has four exits and no
@@ -174,7 +143,7 @@ async fn run_profile(
 
     // `adit --dump` prints catalog and a sample query without a TTY, so the
     // data path can be exercised in CI and from scripts.
-    if dump_requested {
+    if mode == Mode::Dump {
         // headless, so a connection that will not open is fatal here even
         // though it is survivable in the TUI
         // ...but report why, rather than stashing the reason for a status
@@ -182,7 +151,7 @@ async fn run_profile(
         let Some(db) = db.as_ref() else {
             anyhow::bail!("{}", opening_failed.unwrap_or_default());
         };
-        return dump(db).await;
+        return dump(db, expect_precision).await;
     }
     adit::ui::run(reg, &active, settings, db, opening_failed, started).await
 }
@@ -262,40 +231,117 @@ async fn subcommand(args: &[String]) -> Option<i32> {
     })
 }
 
-/// Every value of a flag that may be given more than once.
-fn flags(args: &[String], names: &[&str]) -> Vec<String> {
-    args.windows(2)
-        .filter(|w| names.contains(&w[0].as_str()))
-        .map(|w| w[1].clone())
-        .collect()
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Mode<'a> {
+    #[default]
+    Profile,
+    Dump,
+    Demo,
+    Help,
+    Version,
+    Sqlite,
+    KeyProbe(u8),
+    Flood(&'a str, usize, &'a str),
+    Stack(&'a str),
 }
 
-/// Value of `--name value`, if present.
-fn flag(args: &[String], name: &str) -> Option<String> {
-    let i = args.iter().position(|a| a == name)?;
-    args.get(i + 1).cloned()
+impl Mode<'_> {
+    // Preserve the precedence of genuine modes regardless of argument order.
+    fn priority(&self) -> u8 {
+        match self {
+            Self::Demo => 5,
+            Self::Help => 4,
+            Self::Version => 3,
+            Self::Dump => 2,
+            Self::Sqlite | Self::KeyProbe(_) | Self::Stack(_) | Self::Flood(..) => 1,
+            Self::Profile => 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Startup<'a> {
+    mode: Mode<'a>,
+    profile: Option<String>,
+    groups: Vec<String>,
+    read_only: bool,
+    sql: Option<String>,
+    sql_file: Option<&'a str>,
+    expect_precision: bool,
+}
+
+impl<'a> Startup<'a> {
+    fn parse(args: &'a [String]) -> Result<Self> {
+        let mut opts = Self::default();
+        let mut words = args.iter().skip(1).map(String::as_str).peekable();
+        while let Some(arg) = words.next() {
+            // A required value belongs to its option even when it resembles a mode.
+            let mut value = || words.next().with_context(|| format!("{arg} needs a value"));
+            let mode = match arg {
+                "-p" | "--profile" => {
+                    opts.profile.get_or_insert(value()?.to_owned());
+                    continue;
+                }
+                "-g" | "--group" => {
+                    opts.groups.push(value()?.to_owned());
+                    continue;
+                }
+                "--sql" => {
+                    opts.sql.get_or_insert(value()?.to_owned());
+                    continue;
+                }
+                "--sql-file" => {
+                    opts.sql_file.get_or_insert(value()?);
+                    continue;
+                }
+                "--read-only" => {
+                    opts.read_only = true;
+                    continue;
+                }
+                "--expect-precision" => {
+                    opts.expect_precision = true;
+                    continue;
+                }
+                "--demo" => Mode::Demo,
+                "-h" | "--help" => Mode::Help,
+                "-V" | "--version" => Mode::Version,
+                "--dump" => Mode::Dump,
+                "--sqlite-check" => Mode::Sqlite,
+                "--key-probe" => {
+                    let flags = words.peek().and_then(|s| s.parse().ok());
+                    if flags.is_some() {
+                        let _ = words.next();
+                    }
+                    Mode::KeyProbe(flags.unwrap_or(checks::key_probe::DEFAULT_FLAGS))
+                }
+                "--flood-one" => Mode::Flood(
+                    words.next().unwrap_or_default(),
+                    words.next().and_then(|n| n.parse().ok()).unwrap_or(0),
+                    words.next().unwrap_or_default(),
+                ),
+                check if checks::NEEDS_STACK.contains(&check) => Mode::Stack(check),
+                _ => continue,
+            };
+            if mode.priority() > opts.mode.priority() {
+                opts.mode = mode;
+            }
+        }
+        anyhow::ensure!(
+            opts.mode != Mode::Demo || opts.groups.is_empty(),
+            "--demo has no groups, so -g has nothing to limit"
+        );
+        anyhow::ensure!(
+            opts.sql.is_none() || opts.sql_file.is_none(),
+            "--sql and --sql-file are alternatives, not a pair"
+        );
+        Ok(opts)
+    }
 }
 
 /// The registry of profiles, plus the one connection to open now. Opening the
 /// first profile eagerly keeps startup honest: a config that cannot connect
 /// should say so at the prompt, not from inside the TUI.
 type Opened = (Registry, String, Result<Arc<Db>>, Settings);
-
-/// `--sql TEXT` or `--sql-file PATH`, for a caller that has a statement
-/// already — `adit.nvim` handing over the visual selection, in practice.
-fn starting_sql(args: &[String]) -> Result<Option<String>> {
-    let literal = flag(args, "--sql");
-    let path = flag(args, "--sql-file");
-    anyhow::ensure!(
-        !(literal.is_some() && path.is_some()),
-        "--sql and --sql-file are alternatives, not a pair"
-    );
-    if let Some(p) = path {
-        let text = std::fs::read_to_string(&p).with_context(|| format!("reading {p}"))?;
-        return Ok(Some(text));
-    }
-    Ok(literal)
-}
 
 /// The registry of profiles, plus an attempt at the first connection. The
 /// attempt's failure comes back rather than propagating: only a broken
@@ -432,7 +478,7 @@ fn pick(from: &[String], preferred: &str) -> String {
         .unwrap_or_else(|| preferred.to_string())
 }
 
-async fn dump(db: &Db) -> Result<()> {
+async fn dump(db: &Db, expect_precision: bool) -> Result<()> {
     // first, because it is the thing a diagnostic is most often run to
     // settle — and the only way to see from a shell that `--read-only`
     // actually took effect
@@ -490,7 +536,7 @@ async fn dump(db: &Db) -> Result<()> {
     let has_precision = tables.iter().any(|t| t.name == "types_precision");
     if !has_precision {
         anyhow::ensure!(
-            !std::env::args().any(|a| a == "--expect-precision"),
+            !expect_precision,
             "no types_precision under {target:?}, so the precision check cannot run"
         );
         println!("\nprecision check: not run (no types_precision under {target})");
@@ -584,7 +630,7 @@ mod tests {
     #[test]
     fn groups_can_be_repeated_under_either_spelling() {
         let args = argv(&["-g", "dev", "-p", "x", "--group", "demo"]);
-        assert_eq!(flags(&args, &["-g", "--group"]), ["dev", "demo"]);
+        assert_eq!(Startup::parse(&args).unwrap().groups, ["dev", "demo"]);
     }
 
     #[test]
@@ -600,11 +646,55 @@ mod tests {
     #[test]
     fn sql_and_sql_file_are_alternatives() {
         let both = argv(&["--sql", "x", "--sql-file", "y"]);
-        assert!(starting_sql(&both).is_err());
+        assert!(Startup::parse(&both).is_err());
         assert_eq!(
-            starting_sql(&argv(&["--sql", "SELECT 1"])).ok().flatten(),
-            Some("SELECT 1".to_string())
+            Startup::parse(&argv(&["--sql", "SELECT 1"]))
+                .unwrap()
+                .sql
+                .as_deref(),
+            Some("SELECT 1")
         );
-        assert_eq!(starting_sql(&argv(&[])).ok().flatten(), None);
+        assert!(Startup::parse(&argv(&[])).unwrap().sql.is_none());
+    }
+
+    #[test]
+    fn startup_values_cannot_choose_a_mode_or_change_access() {
+        for flag in [
+            "--help",
+            "--version",
+            "--dump",
+            "--demo",
+            "--read-only",
+            "--query-check",
+            "--sqlite-check",
+            "--key-probe",
+            "--expect-precision",
+        ] {
+            let args = argv(&["--profile", flag, "--group", flag, "--sql-file", flag]);
+            let parsed = Startup::parse(&args).unwrap();
+            assert_eq!(parsed.mode, Mode::Profile);
+            assert_eq!(parsed.profile.as_deref(), Some(flag));
+            assert_eq!(parsed.groups, [flag]);
+            assert_eq!(parsed.sql_file, Some(flag));
+            assert!(!parsed.read_only && !parsed.expect_precision);
+            let args = argv(&["--sql", flag, "--read-only"]);
+            let parsed = Startup::parse(&args).unwrap();
+            assert_eq!(parsed.mode, Mode::Profile);
+            assert_eq!(parsed.sql.as_deref(), Some(flag));
+            assert!(parsed.read_only);
+        }
+        assert_eq!(
+            Startup::parse(&argv(&["--profile", "--demo", "--help"]))
+                .unwrap()
+                .mode,
+            Mode::Help
+        );
+        assert_eq!(
+            Startup::parse(&argv(&["--sql", "--help", "-V"]))
+                .unwrap()
+                .mode,
+            Mode::Version
+        );
+        assert!(Startup::parse(&argv(&["--demo", "-g", "dev"])).is_err());
     }
 }
