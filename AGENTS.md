@@ -2,6 +2,17 @@
 
 Follow the [local checks](CONTRIBUTING.md#local-checks) for the code you change.
 
+## Branches and pull requests
+
+Start each change on a short-lived branch from up-to-date `master`, such
+as `fix/query-deadline`. Keep private tracker IDs out of branch names,
+commits and pull requests. Sign commits with GPG and use Conventional Commits.
+
+Push the branch and open a pull request against `master`. Wait for
+`check`, `licenses`, `msrv` and `databases` on the latest revision.
+Use a merge commit to retain the original signatures. Verify the merge on
+`master`, then remove the merged branch. Keep releases separate from merges.
+
 ## CLI changes
 
 When changing commands, flags, access rules, output, exit codes or batch
