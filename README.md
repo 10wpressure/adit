@@ -19,8 +19,12 @@ Empty or comment-only SQL exits with code 3 before connecting.
 
 ## Install
 
-Adit requires Rust 1.98 or later to build. Once a release is on crates.io,
-install the `adit-db` package to get the `adit` command.
+Download the CLI and TUI for macOS on Apple Silicon or x86-64 Linux
+from [GitHub Releases](https://github.com/10wpressure/adit/releases).
+Verify the archive against `SHA256SUMS` before extracting it into a new
+directory.
+
+With Rust 1.98 or later, install the `adit-db` package to get the `adit` command.
 
 ```sh
 cargo install adit-db --locked
