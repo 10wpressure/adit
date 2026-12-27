@@ -94,32 +94,32 @@ fn an_unfocused_cursor_is_drawn_more_quietly() {
 fn the_editor_keymap_is_what_we_think_it_is() {
     fn ctrl(keys: &str, c: char) -> String {
         let mut a = app(Focus::Editor, EditorMode::Normal);
-        a.editor = EditorState::new(Lines::from("hello world"));
+        a.content = Content::sql("hello world");
         for ch in keys.chars() {
             a.events.on_key_event(
                 KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
-                &mut a.editor,
+                a.content.editor(),
             );
         }
         a.events.on_key_event(
             KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
-            &mut a.editor,
+            a.content.editor(),
         );
         a.sql()
     }
 
     fn after(keys: &str) -> (String, EditorMode) {
         let mut a = app(Focus::Editor, EditorMode::Normal);
-        a.editor = EditorState::new(Lines::from("hello world"));
+        a.content = Content::sql("hello world");
         for ch in keys.chars() {
             let k = if ch.is_ascii_uppercase() {
                 KeyEvent::new(KeyCode::Char(ch), KeyModifiers::SHIFT)
             } else {
                 KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)
             };
-            a.events.on_key_event(k, &mut a.editor);
+            a.events.on_key_event(k, a.content.editor());
         }
-        (a.sql(), a.editor.mode)
+        (a.sql(), a.content.editor().mode)
     }
 
     // present, and expected to stay so
@@ -194,9 +194,9 @@ fn space_is_text_in_insert_mode() {
         crate::config::Config::default(),
     )));
     let mut a = app(Focus::Editor, EditorMode::Insert);
-    a.editor = EditorState::new(Lines::from("SELECT"));
+    a.content = Content::sql("SELECT");
     // EditorState::new resets to Normal, so say it after replacing the buffer
-    a.editor.mode = EditorMode::Insert;
+    a.content.editor().mode = EditorMode::Insert;
     keys::handle_key(
         &mut a,
         KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
@@ -233,7 +233,7 @@ fn the_leader_reaches_the_commands_the_chords_could_not() {
 #[test]
 fn u_still_undoes_a_character_not_the_history() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
-    a.editor = EditorState::new(Lines::from("hello world"));
+    a.content = Content::sql("hello world");
     // a query in the history, so there is something `u` could wrongly reach
     press(&mut a, " ]");
     a.history.remember("SELECT 1", "ch-dev");
@@ -252,7 +252,7 @@ fn the_leader_steps_through_whole_buffers_and_back_to_the_draft() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
     a.history.remember("SELECT 1", "ch-dev");
     a.history.remember("SELECT 2", "ch-dev");
-    a.editor = EditorState::new(Lines::from("half written"));
+    a.content = Content::sql("half written");
 
     press(&mut a, " [");
     assert_eq!(a.sql(), "SELECT 2");
@@ -286,13 +286,13 @@ fn a_recalled_query_is_not_overwritten_by_opening_a_table() {
 #[tokio::test]
 async fn running_a_query_is_what_records_it() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
-    a.editor = EditorState::new(Lines::from("SELECT 41 + 1"));
+    a.content = Content::sql("SELECT 41 + 1");
     assert!(a.history.is_empty());
 
     press_keys(&mut a, &[key('e', true)]);
     assert_eq!(a.history.len(), 1, "^E should have recorded it");
 
-    a.editor = EditorState::new(Lines::from("something else"));
+    a.content = Content::sql("something else");
     press(&mut a, " [");
     assert_eq!(a.sql(), "SELECT 41 + 1");
 }
@@ -309,10 +309,10 @@ async fn alt_enter_skips_blank_and_comment_only_visual_selections() {
         for (visual, modifiers) in [('v', KeyModifiers::NONE), ('V', KeyModifiers::SHIFT)] {
             let mut a = holding(sql);
             press(&mut a, "j");
-            assert_eq!(a.editor.cursor.row, 1, "{sql:?}");
+            assert_eq!(a.content.editor().cursor.row, 1, "{sql:?}");
             press_keys(&mut a, &[KeyEvent::new(KeyCode::Char(visual), modifiers)]);
-            assert_eq!(a.editor.mode, EditorMode::Visual, "{visual}");
-            assert!(a.editor.selection.is_some(), "{visual}");
+            assert_eq!(a.content.editor().mode, EditorMode::Visual, "{visual}");
+            assert!(a.content.editor().selection.is_some(), "{visual}");
 
             press_keys(&mut a, &[alt_enter]);
             assert_eq!(a.status, "nothing to run", "{visual} on {sql:?}");
@@ -327,7 +327,7 @@ async fn alt_enter_runs_the_utf8_selection_and_ctrl_e_runs_the_buffer() {
     let mut a = holding(sql);
     let alt_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
     press(&mut a, "j$v0");
-    assert_eq!(a.editor.mode, EditorMode::Visual);
+    assert_eq!(a.content.editor().mode, EditorMode::Visual);
     press_keys(&mut a, &[alt_enter]);
     assert_eq!(a.sql(), sql);
     assert_eq!(a.history.back("", "ch-dev").unwrap().sql, "SELECT '東京'");
@@ -346,16 +346,16 @@ async fn alt_enter_refuses_multiple_selected_statements_and_runs_at_the_insert_c
     assert!(a.history.is_empty() && a.running.is_none());
 
     press(&mut a, "\u{1b}i");
-    assert_eq!(a.editor.mode, EditorMode::Insert);
+    assert_eq!(a.content.editor().mode, EditorMode::Insert);
     press_keys(&mut a, &[alt_enter]);
-    assert_eq!(a.editor.mode, EditorMode::Insert);
+    assert_eq!(a.content.editor().mode, EditorMode::Insert);
     assert_eq!(a.history.back("", "ch-dev").unwrap().sql, "SELECT 2");
 }
 
 /// The editor holding `text`, cursor at the start, in Normal mode.
 fn holding(text: &str) -> App {
     let mut a = app(Focus::Editor, EditorMode::Normal);
-    a.editor = EditorState::new(Lines::from(text));
+    a.content = Content::sql(text);
     a
 }
 
@@ -366,7 +366,7 @@ fn holding(text: &str) -> App {
 fn q_after_a_motion_that_waits_for_a_character_is_that_character() {
     let mut a = holding("select q, 1 from t");
     assert!(!press(&mut a, "fq"), "fq quit");
-    assert_eq!(a.editor.cursor.col, 7, "fq did not find the q");
+    assert_eq!(a.content.editor().cursor.col, 7, "fq did not find the q");
 
     let mut a = holding("select q, 1 from t");
     assert!(!press(&mut a, "dfq"), "dfq quit");
@@ -401,7 +401,7 @@ fn space_after_f_is_found_not_the_leader() {
     let mut a = holding("select q");
     press(&mut a, "f ");
     assert!(!a.leader, "f<space> opened the leader");
-    assert_eq!(a.editor.cursor.col, 6);
+    assert_eq!(a.content.editor().cursor.col, 6);
 }
 
 /// Esc gives up an `f` in the editor rather than cancelling a query, or
@@ -418,7 +418,8 @@ fn esc_gives_up_an_f_and_the_next_key_is_a_command() {
     );
     assert!(!press(&mut a, "j"));
     assert_eq!(
-        a.editor.cursor.row, 1,
+        a.content.editor().cursor.row,
+        1,
         "j was taken as the character to find"
     );
 }
@@ -429,7 +430,7 @@ fn esc_gives_up_an_f_and_the_next_key_is_a_command() {
 fn a_cyrillic_character_after_f_is_not_translated() {
     let mut a = holding("select 'й', q");
     press(&mut a, "fй");
-    assert_eq!(a.editor.cursor.col, 8, "fй was read as fq");
+    assert_eq!(a.content.editor().cursor.col, 8, "fй was read as fq");
 }
 
 /// edtui has no `F` or `T`. Their character is dropped, not read as a
@@ -465,7 +466,7 @@ fn asked_to_quit(a: &App) -> bool {
 fn ctrl_c_asks_before_losing_typed_sql() {
     for mode in [EditorMode::Normal, EditorMode::Insert] {
         let mut a = holding("select mine");
-        a.editor.mode = mode;
+        a.content.editor().mode = mode;
         assert!(!keys::quits(&a, &key('c', true)), "quit over typed SQL");
         ctrl_c(&mut a);
         assert!(asked_to_quit(&a), "did not ask in {mode:?}");
@@ -532,7 +533,7 @@ fn ctrl_c_counts_buffers_parked_on_other_connections() {
     a.swap_buffer("pg-dev");
     assert_eq!(a.unsaved(), 1, "the parked buffer was not counted");
     assert!(!keys::quits(&a, &key('c', true)));
-    a.editor = EditorState::new(Lines::from("select theirs too"));
+    a.content = Content::sql("select theirs too");
     ctrl_c(&mut a);
     let question = &a.confirm.as_ref().expect("asked").question;
     assert!(question.contains("2 buffers"), "{question}");
@@ -591,7 +592,7 @@ fn ctrl_c_over_startup_sql_asks_only_once_it_is_edited() {
     assert_eq!(a.unsaved(), 0);
     a.swap_buffer("pg-dev");
     assert_eq!(a.unsaved(), 0, "the parked original counted");
-    a.editor = EditorState::new(Lines::from("select 'edited'"));
+    a.content = Content::sql("select 'edited'");
     assert_eq!(a.unsaved(), 1);
 }
 

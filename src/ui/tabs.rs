@@ -40,23 +40,70 @@ pub const MAX: usize = 9;
 /// not asked for it. An id is never given out twice on one connection.
 pub type TabId = u64;
 
-/// Everything a tab holds while you are not looking at it.
-///
-/// The grid travels with the buffer. It used to be shared, and switching
-/// tabs cleared it — which made the second tab useless for the thing
-/// people open one for: comparing two results.
-pub struct Parked {
+pub(super) struct Sql {
     pub editor: EditorState,
-    /// the text adit wrote, while it may still be replaced: see `App::ours`
+    /// Generated SQL can be replaced until an edit changes its text.
     pub ours: Option<String>,
+}
+
+pub(super) enum Content {
+    Sql(Box<Sql>),
+    Browse(Box<super::browse::Browse>),
+    /// The connection went away. Keep the tab ID, discard the target and filters.
+    ExpiredBrowse,
+}
+
+impl Content {
+    pub fn sql(text: &str) -> Self {
+        Self::Sql(Box::new(Sql {
+            editor: EditorState::new(Lines::from(text)),
+            ours: None,
+        }))
+    }
+
+    pub fn as_sql(&self) -> Option<&Sql> {
+        match self {
+            Self::Sql(sql) => Some(sql),
+            _ => None,
+        }
+    }
+
+    pub fn as_sql_mut(&mut self) -> Option<&mut Sql> {
+        match self {
+            Self::Sql(sql) => Some(sql),
+            _ => None,
+        }
+    }
+
+    pub fn is_browse(&self) -> bool {
+        !matches!(self, Self::Sql(_))
+    }
+
+    pub fn text(&self) -> String {
+        self.as_sql()
+            .map_or_else(String::new, |sql| super::text_of(&sql.editor))
+    }
+
+    pub fn expire_browse(&mut self) -> bool {
+        if !matches!(self, Self::Browse(_)) {
+            return false;
+        }
+        *self = Self::ExpiredBrowse;
+        true
+    }
+}
+
+/// Content and its grid move together on tab and connection switches.
+/// Result delivery replaces only the grid.
+pub struct Parked {
+    pub(super) content: Content,
     pub grid: Grid,
 }
 
 /// The result pane's whole state.
 ///
-/// Bundled rather than six fields parked one at a time, so adding a
-/// seventh cannot be half-done — and `clear_grid` is `Grid::default()`
-/// rather than six assignments that could drift apart.
+/// Clearing a grid resets the selection and cell metadata without
+/// changing the tab's content or its identity.
 ///
 /// **Memory.** Each grid is bounded by `db::TOTAL_BYTES_CAP`, so one
 /// connection's nine tabs hold at most 144 MiB. That is per connection,
@@ -70,7 +117,6 @@ pub struct Parked {
 /// pins the arithmetic so the number in this comment cannot drift.
 #[derive(Default)]
 pub struct Grid {
-    pub(super) browse: Option<Box<super::browse::Browse>>,
     pub result: crate::db::QueryResult,
     pub widths: Vec<u16>,
     pub col_offset: usize,
@@ -85,8 +131,7 @@ pub struct Grid {
     pub error: Option<String>,
 }
 
-/// One connection's buffers. The current one is live in `App.editor`
-/// rather than here, so there is one place a buffer can be being edited.
+/// One connection's tabs. Its selected tab lives in `App` while active.
 pub struct Tabs {
     parked: BTreeMap<usize, Parked>,
     current: usize,
@@ -101,9 +146,7 @@ pub struct Tabs {
 /// A tab nobody has visited: no text, no grid.
 fn blank() -> Parked {
     Parked {
-        editor: EditorState::new(Lines::from("")),
-        // empty, which opening a table replaces anyway
-        ours: None,
+        content: Content::sql(""),
         grid: Grid::default(),
     }
 }
@@ -149,7 +192,7 @@ impl Tabs {
         self.ids.iter().find(|(_, i)| **i == id).map(|(n, _)| *n)
     }
 
-    /// Every tab but the live one, which is in `App.editor`.
+    /// Every tab but the live one, which is in `App.content`.
     pub fn parked(&self) -> impl Iterator<Item = &Parked> {
         self.parked.values()
     }
@@ -190,9 +233,17 @@ impl Tabs {
         Ok(n)
     }
 
-    pub(super) fn parked_grid_mut(&mut self, tab: TabId) -> Option<&mut Grid> {
+    pub(super) fn parked_content_mut(&mut self, tab: TabId) -> Option<&mut Content> {
         let number = self.number_of(tab)?;
-        Some(&mut self.parked.get_mut(&number)?.grid)
+        Some(&mut self.parked.get_mut(&number)?.content)
+    }
+
+    pub(super) fn expire_browse(&mut self) {
+        for tab in self.parked.values_mut() {
+            if tab.content.expire_browse() {
+                tab.grid = Grid::default();
+            }
+        }
     }
 
     /// Drop every parked grid, keeping the text: for a connection whose
@@ -281,8 +332,7 @@ mod tests {
 
     fn buffer(text: &str) -> Parked {
         Parked {
-            editor: EditorState::new(Lines::from(text)),
-            ours: None,
+            content: Content::sql(text),
             grid: Grid::default(),
         }
     }
@@ -307,7 +357,7 @@ mod tests {
     /// `EditorState` is not. `.ok()`/`.err()` first, then `Option::expect`,
     /// which wants nothing.
     fn text(p: &Parked) -> String {
-        p.editor.lines.flatten(&Some('\n')).into_iter().collect()
+        p.content.text()
     }
 
     #[test]

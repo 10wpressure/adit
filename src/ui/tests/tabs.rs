@@ -8,13 +8,13 @@
 use super::*;
 
 /// Replace the buffer, keeping the mode. `EditorState::new` starts in
-/// normal mode, so assigning `a.editor` directly silently un-set insert
+/// normal mode, so assigning `a.content` directly silently un-set insert
 /// mode — which is what made the insert-mode test below pass a leader
 /// sequence into the editor on its first writing.
 fn set_buffer(a: &mut App, text: &str) {
-    let mode = a.editor.mode;
-    a.editor = EditorState::new(Lines::from(text));
-    a.editor.mode = mode;
+    let mode = a.content.editor().mode;
+    a.content = Content::sql(text);
+    a.content.editor().mode = mode;
 }
 
 /// The whole point: two queries on one connection, both kept.
@@ -468,7 +468,7 @@ fn the_reported_sequence_brings_the_query_back() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
     set_buffer(&mut a, "");
     press(&mut a, "i");
-    assert_eq!(a.editor.mode, EditorMode::Insert);
+    assert_eq!(a.content.editor().mode, EditorMode::Insert);
     press(&mut a, "SELECT mine");
     press_keys(&mut a, &[KeyEvent::from(KeyCode::Esc)]);
     assert_eq!(a.sql(), "SELECT mine");

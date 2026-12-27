@@ -202,7 +202,7 @@ async fn opening_a_table_in_another_database_keeps_the_profile_s_text() {
         "pg-dev/other".into(),
         Arc::new(Db::postgres_offline("other")),
     );
-    a.editor = EditorState::new(Lines::from("SELECT mine"));
+    a.content = Content::sql("SELECT mine");
     let (tx, _rx) = mpsc::channel::<Msg>(8);
 
     let reg = open_registry(&a);
@@ -254,7 +254,7 @@ async fn table_navigation_overtakes_a_switch_before_the_next_idle_sweep() {
         navigate(&mut a, &reg, action);
         assert_eq!(a.active, "pg-dev/other", "{action:?}: {}", a.status);
         assert_eq!(a.access, Access::ReadOnly);
-        assert_eq!(a.browse.is_some(), action == "b");
+        assert_eq!(a.content.is_browse(), action == "b");
         let running = a.running.as_ref().unwrap().0.clone();
         let slow = test_db();
         {
@@ -318,7 +318,7 @@ async fn unavailable_table_targets_leave_the_current_tab_and_switch_intact() {
     for action in ["\r", " fwidgets\r", "b"] {
         let mut a = open_widgets();
         a.tab(TabAction::New);
-        a.editor = EditorState::new(Lines::from("SELECT mine"));
+        a.content = Content::sql("SELECT mine");
         a.focus = Focus::Catalog;
         a.switching_to = Some("pending".into());
         let reg = open_registry(&a);

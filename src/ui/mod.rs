@@ -37,10 +37,11 @@ pub mod workspace;
 
 use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyEventKind};
-use edtui::{EditorEventHandler, EditorState, Lines};
+use edtui::{EditorEventHandler, EditorState};
 use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use tabs::Content;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -306,26 +307,9 @@ struct App {
     pub(crate) preview_fetching: Option<Preview>,
     /// whole buffers you have had, which is not edtui's undo
     history: history::History,
-    /// The active connection's query. The others are parked.
-    editor: EditorState,
-    /// One buffer per connection, so a query survives a trip to another
-    /// server. Keyed by profile rather than by table: a join over three
-    /// tables belongs to no one of them, and any rule that picks one sends
-    /// you looking for the query where it is not.
-    ///
-    /// The `EditorState` is moved rather than copied, so each connection
-    /// keeps its own undo history too.
-    /// several buffers per connection; the live one is `editor`
+    /// The live tab. Other tabs and connections park their content and grid together.
+    content: Content,
     tabs: HashMap<String, tabs::Tabs>,
-    /// The text adit wrote into the buffer: a table's preview, the
-    /// placeholder, a query carried to a new connection. While the buffer
-    /// still reads exactly this it is adit's to replace; once it differs,
-    /// by any edit at all, it is the user's.
-    ///
-    /// Text rather than a flag, because a flag has to be cleared by every
-    /// path that edits — typing, `dd`, `p`, undo — and the one that was
-    /// missed lost the user's query for good.
-    ours: Option<String>,
     events: EditorEventHandler,
     /// `F` or `T` was pressed, which edtui does not have: the next key is
     /// the character they would have found, and is dropped rather than
@@ -339,7 +323,6 @@ struct App {
     /// the grid: the previous result left on screen under a failed query
     /// looks like that query's answer.
     result_error: Option<String>,
-    browse: Option<Box<browse::Browse>>,
     /// queries a newer one cancelled. Their replies are dropped: the newer
     /// query's answer is the one wanted, and an older reply landing after
     /// it would replace it. A query cancelled any other way — esc, a
@@ -438,15 +421,21 @@ impl App {
         self.catalogs.get(&self.active)
     }
 
+    fn editor_mode(&self) -> Option<edtui::EditorMode> {
+        self.content.as_sql().map(|sql| sql.editor.mode)
+    }
+
     fn sql(&self) -> String {
-        text_of(&self.editor)
+        self.content.text()
     }
 
     /// The buffer is adit's from here on, as it reads now: read back from
     /// the editor rather than taken from the string it was built from, so
     /// anything `Lines` does to that string cannot make the two differ.
     fn wrote(&mut self) {
-        self.ours = Some(self.sql());
+        if let Content::Sql(sql) = &mut self.content {
+            sql.ours = Some(text_of(&sql.editor));
+        }
     }
 
     /// How many buffers hold SQL the user wrote, which quitting loses:
@@ -455,18 +444,21 @@ impl App {
     /// text that exists elsewhere already — what `␣w` last wrote, or what
     /// `--sql` and `--sql-file` gave.
     pub(crate) fn unsaved(&self) -> usize {
-        let theirs = |text: &str, ours: Option<&str>| {
-            !text.trim().is_empty() && ours != Some(text) && text != self.saved_sql
-        };
-        let sql = self.sql();
-        let live = theirs(&sql, self.ours.as_deref());
-        let parked = self
-            .tabs
-            .values()
-            .flat_map(tabs::Tabs::parked)
-            .filter(|p| theirs(&text_of(&p.editor), p.ours.as_deref()))
-            .count();
-        usize::from(live) + parked
+        std::iter::once(&self.content)
+            .chain(
+                self.tabs
+                    .values()
+                    .flat_map(tabs::Tabs::parked)
+                    .map(|tab| &tab.content),
+            )
+            .filter_map(Content::as_sql)
+            .filter(|sql| {
+                let text = text_of(&sql.editor);
+                !text.trim().is_empty()
+                    && sql.ours.as_ref() != Some(&text)
+                    && text != self.saved_sql
+            })
+            .count()
     }
 
     /// `^C` with SQL that quitting would lose: ask, in place of whatever
@@ -490,8 +482,10 @@ impl App {
     /// Whether opening a table may replace the buffer: it is empty, or it
     /// is still exactly what adit wrote.
     fn replaceable(&self) -> bool {
-        let sql = self.sql();
-        sql.trim().is_empty() || self.ours.as_deref() == Some(sql.as_str())
+        self.content.as_sql().is_some_and(|sql| {
+            let text = text_of(&sql.editor);
+            text.trim().is_empty() || sql.ours.as_ref() == Some(&text)
+        })
     }
 
     /// Recompute the drawn tree. Cheap, and done every frame and before
@@ -513,7 +507,7 @@ impl App {
         }
         let live = self.take_live();
         // read after `take_live`, which may have restored an abandoned draft
-        let carried = text_of(&live.editor);
+        let carried = live.content.text();
         self.tabs.entry(self.active.clone()).or_default().park(live);
 
         // A connection never visited inherits what is on screen rather
@@ -526,15 +520,12 @@ impl App {
             .or_default()
             .take_current()
             .unwrap_or_else(|| {
-                let editor = EditorState::new(Lines::from(carried.as_str()));
+                let mut content = Content::sql(&carried);
+                if let Content::Sql(sql) = &mut content {
+                    sql.ours = Some(carried);
+                }
                 tabs::Parked {
-                    // adit put it there, so until it is edited a table
-                    // opened here may replace it, as it always could
-                    ours: Some(text_of(&editor)),
-                    editor,
-                    // the text carries over; the grid does not. It belongs
-                    // to the connection that produced it, which is the one
-                    // being left.
+                    content,
                     grid: tabs::Grid::default(),
                 }
             });
@@ -575,6 +566,15 @@ impl App {
         self.tab(TabAction::Close);
     }
 
+    /// SQL previews and history must leave the Browse tab intact, even
+    /// when the tab limit prevents opening an editor.
+    fn ensure_sql_tab(&mut self) -> bool {
+        if self.content.is_browse() {
+            self.tab(TabAction::New);
+        }
+        self.content.as_sql().is_some()
+    }
+
     /// Move within this connection's tabs. `what` decides which.
     ///
     /// The live buffer is handed to `tabs` and comes back either way: a
@@ -598,7 +598,7 @@ impl App {
                 // asking for a tab is asking to be in it; from the results
                 // pane the only visible effect would otherwise be the
                 // title changing. A refused move does not steal focus.
-                self.focus = if self.browse.is_some() {
+                self.focus = if self.content.is_browse() {
                     Focus::Results
                 } else {
                     Focus::Editor
@@ -622,14 +622,13 @@ impl App {
     /// history walk is not something each caller has to remember: see
     /// `History::end_walk` for what a walk left open would do.
     fn take_live(&mut self) -> tabs::Parked {
-        if let Some(draft) = self.history.end_walk(&self.sql()) {
-            self.editor = EditorState::new(Lines::from(draft.as_str()));
-            // the draft is the user's own text, not something adit wrote
-            self.ours = None;
+        if let Content::Sql(sql) = &self.content
+            && let Some(draft) = self.history.end_walk(&text_of(&sql.editor))
+        {
+            self.content = Content::sql(&draft);
         }
         tabs::Parked {
-            editor: std::mem::replace(&mut self.editor, EditorState::new(Lines::from(""))),
-            ours: self.ours.take(),
+            content: std::mem::replace(&mut self.content, Content::sql("")),
             grid: self.take_grid(),
         }
     }
@@ -644,13 +643,12 @@ impl App {
             row_offset: std::mem::take(&mut self.row_offset),
             from: std::mem::take(&mut self.result_from),
             error: self.result_error.take(),
-            browse: self.browse.take(),
         }
     }
 
     fn put_live(&mut self, parked: tabs::Parked) {
-        self.editor = parked.editor;
-        self.ours = parked.ours;
+        self.content = parked.content;
+        self.menu = None;
         self.put_grid(parked.grid);
     }
 
@@ -662,7 +660,6 @@ impl App {
         self.row_offset = grid.row_offset;
         self.result_from = grid.from;
         self.result_error = grid.error;
-        self.browse = grid.browse;
         // the pane is a different thing now, even if it is now empty
         self.result_epoch += 1;
     }
@@ -869,15 +866,13 @@ fn build_app(
         preview_generation: 0,
         preview_fetching: None,
         history: history::History::with_limit(history_limit),
-        editor: EditorState::new(Lines::from(initial_sql.as_deref().unwrap_or("SELECT 1"))),
+        content: Content::sql(initial_sql.as_deref().unwrap_or("SELECT 1")),
         tabs: HashMap::new(),
-        ours: None,
         events: EditorEventHandler::default(),
         skip_char: false,
         result: QueryResult::default(),
         result_from: active.to_owned(),
         result_error: None,
-        browse: None,
         superseded: HashSet::new(),
         switch_seq: 0,
         switching_to: None,
@@ -1250,27 +1245,8 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
         Work::Connected(name, db) => connected(app, &name, &db, tx),
         Work::SwitchFailed(name, why, server) => switch_failed(app, name, why, &server),
         Work::ListFailed(u) => list_failed(app, &origin.profile, &u),
-        // a swap no longer holds up a switch, so it can finish after you
-        // left: its connection is filed under its own name, and the screen
-        // is someone else's
-        Work::Reopened(_, db) if origin.profile != app.active => {
-            app.dbs.insert(origin.profile, db);
-        }
         Work::ReopenFailed(..) if origin.profile != app.active => {}
-        Work::Reopened(access, db) => {
-            app.busy = false;
-            app.running = None;
-            app.access = access;
-            app.dbs.insert(app.active.clone(), db);
-            // the grid is deliberately left alone. A profile switch clears it
-            // because the rows came from another server; a swap is the same
-            // profile, the same database and the same rows, with only the
-            // write permission changed, so throwing them away just costs the
-            // user their place.
-            app.status = format!("{} is now {}", app.active, verbose(access));
-            // the swap replaced the connection the first fetch was made on
-            load_catalog_if_needed(app, tx);
-        }
+        Work::Reopened(access, db) => profiles::reopened(app, origin.profile, access, db, tx),
         Work::ReopenFailed(access, why) => {
             app.busy = false;
             // the attempt dropped a database list still on its way from

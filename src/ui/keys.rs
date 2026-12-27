@@ -2,16 +2,16 @@
 //! panes do.
 
 use super::{
-    App, Msg, accept_completion, after_typing, answer, copy_row, copy_to_clipboard, disconnect,
-    export_clipboard, export_file, offer_config, open_menu, request_access, request_switch,
-    seed_from_cache, spawn_databases, spawn_schemas, spawn_tables, start_query, step_history,
-    which_connection, yank_target,
+    App, Content, Msg, accept_completion, after_typing, answer, copy_row, copy_to_clipboard,
+    disconnect, export_clipboard, export_file, offer_config, open_menu, request_access,
+    request_switch, seed_from_cache, spawn_databases, spawn_schemas, spawn_tables, start_query,
+    step_history, which_connection, yank_target,
 };
 use crate::conn::Registry;
 use crate::ui::catalog::Node;
 use crate::ui::marks::Mark;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use edtui::{EditorMode, EditorState, Lines};
+use edtui::EditorMode;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 
@@ -75,8 +75,10 @@ fn is_text(app: &App) -> bool {
     }
     match app.focus {
         Focus::Editor => {
-            matches!(app.editor.mode, EditorMode::Insert | EditorMode::Search)
-                || editor_waits(app) == Waits::ForChar
+            matches!(
+                app.editor_mode(),
+                Some(EditorMode::Insert | EditorMode::Search)
+            ) || editor_waits(app) == Waits::ForChar
         }
         Focus::Catalog => app.workspace.filter.as_ref().is_some_and(|f| f.typing),
         Focus::Results => false,
@@ -134,7 +136,10 @@ pub(crate) enum Waits {
 /// where `q` quits, which an unreadable `Debug` would make never quit.
 pub(crate) fn editor_waits(app: &App) -> Waits {
     if app.focus != Focus::Editor
-        || !matches!(app.editor.mode, EditorMode::Normal | EditorMode::Visual)
+        || !matches!(
+            app.editor_mode(),
+            Some(EditorMode::Normal | EditorMode::Visual)
+        )
     {
         return Waits::Nothing;
     }
@@ -151,20 +156,18 @@ pub(crate) fn editor_waits(app: &App) -> Waits {
     }
 }
 
-/// Space opens the leader, but only where it is not a character being
-/// typed: not in insert mode, not into an open filter, and not as the
-/// character `f` is waiting for, or the rest of a `d`.
-fn space_is_text(app: &App) -> bool {
-    (app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal)
-        || (app.focus == Focus::Catalog && app.workspace.filter.as_ref().is_some_and(|f| f.typing))
+/// A mode or unfinished command owns Space, Esc and q until it ends.
+fn editor_owns_input(app: &App) -> bool {
+    (app.focus == Focus::Editor
+        && app
+            .editor_mode()
+            .is_some_and(|mode| mode != EditorMode::Normal))
         || editor_waits(app) != Waits::Nothing
 }
 
-/// Esc cancels a query, unless the editor needs it to leave a mode or to
-/// give up a command it is waiting to finish.
-fn esc_is_the_editors(app: &App) -> bool {
-    (app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal)
-        || editor_waits(app) != Waits::Nothing
+fn space_is_text(app: &App) -> bool {
+    editor_owns_input(app)
+        || (app.focus == Focus::Catalog && app.workspace.filter.as_ref().is_some_and(|f| f.typing))
 }
 
 pub(super) fn cancel_running(app: &mut App) {
@@ -185,10 +188,16 @@ fn editor_key(app: &mut App, k: KeyEvent, tx: &mpsc::Sender<Msg>, ctrl: bool) {
     }
     let backwards = matches!(k.code, KeyCode::Char('F' | 'T'))
         && !ctrl
-        && matches!(app.editor.mode, EditorMode::Normal | EditorMode::Visual)
+        && matches!(
+            app.editor_mode(),
+            Some(EditorMode::Normal | EditorMode::Visual)
+        )
         && editor_waits(app) != Waits::ForChar;
     // still edtui's, so a `d` waiting before it is given up
-    app.events.on_key_event(k, &mut app.editor);
+    let Some(tab) = app.content.as_sql_mut() else {
+        return;
+    };
+    app.events.on_key_event(k, &mut tab.editor);
     if backwards && editor_waits(app) == Waits::Nothing {
         app.skip_char = true;
         app.status = "F and T (find backwards) are not supported yet".into();
@@ -224,16 +233,14 @@ pub fn quits(app: &App, k: &KeyEvent) -> bool {
     if k.code != KeyCode::Char('q') {
         return false;
     }
-    let typing = app.focus == Focus::Editor && app.editor.mode != EditorMode::Normal;
     let filtering =
         app.focus == Focus::Catalog && app.workspace.filter.as_ref().is_some_and(|f| f.typing);
     app.confirm.is_none()
         && app.picker.is_none()
         && app.form.is_none()
         && !app.editing_browse()
-        && !typing
         && !filtering
-        && editor_waits(app) == Waits::Nothing
+        && !editor_owns_input(app)
 }
 
 fn leader_command(code: KeyCode) -> Option<super::leader::Cmd> {
@@ -296,7 +303,7 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
         return;
     }
 
-    if app.browse.is_some() && app.focus != Focus::Catalog {
+    if app.content.is_browse() && app.focus != Focus::Catalog {
         app.focus = Focus::Results;
         if !ctrl && matches!(k.code, KeyCode::Char('f' | '[' | ']' | 'r')) {
             super::browse::key(app, tx, k.code, ctrl);
@@ -312,7 +319,7 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
     // before the global chords: in insert mode `^N`/`^P` are the vim
     // spelling of "next/previous completion". Elsewhere `^P` is unbound.
     if app.focus == Focus::Editor
-        && app.editor.mode == EditorMode::Insert
+        && app.editor_mode() == Some(EditorMode::Insert)
         && complete_key(app, k, tx)
     {
         return;
@@ -335,7 +342,7 @@ pub fn handle_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &m
         return;
     }
 
-    if k.code == KeyCode::Esc && !esc_is_the_editors(app) {
+    if k.code == KeyCode::Esc && !editor_owns_input(app) {
         cancel_running(app);
         return;
     }
@@ -405,25 +412,25 @@ pub fn handle_paste(app: &mut App, text: &str, tx: &mpsc::Sender<Msg>) {
         return;
     }
     if app.editing_browse() {
-        if let Some(page) = &mut app.browse {
+        if let Content::Browse(page) = &mut app.content {
             page.paste(text);
         }
-        return;
-    }
-    if app.browse.is_some() && app.focus == Focus::Editor {
         return;
     }
     // a pending leader is waiting for a key, and a paste is not one
     app.leader = false;
     match app.focus {
         Focus::Editor => {
-            paste::into_editor(&mut app.editor, text);
+            let Some(tab) = app.content.as_sql_mut() else {
+                return;
+            };
+            paste::into_editor(&mut tab.editor, text);
             // no completion: the menu is for what is being typed, and a
             // newline in the paste must not have accepted it either
             app.menu = None;
             // the user's own text now, so opening a table must not
             // replace it
-            app.ours = None;
+            tab.ours = None;
             app.status.clear();
         }
         Focus::Catalog if app.workspace.filter.as_ref().is_some_and(|f| f.typing) => {
@@ -473,27 +480,27 @@ fn global_chord(app: &mut App, code: KeyCode, tx: &mpsc::Sender<Msg>) -> bool {
 /// text, so a query lost this way was unrecoverable. Inserting goes
 /// through `Lines`, which leaves the history intact.
 pub fn open_table(app: &mut App, tx: &mpsc::Sender<Msg>, quoted: &str) {
-    if app.browse.is_some() {
-        app.tab(crate::ui::TabAction::New);
-        if app.browse.is_some() {
-            return;
-        }
+    if !app.ensure_sql_tab() {
+        return;
     }
     if app.replaceable() {
         let sql = format!("SELECT *\nFROM {quoted}\nLIMIT 200");
-        app.editor = EditorState::new(Lines::from(sql.as_str()));
+        app.content = Content::sql(&sql);
         app.wrote();
         start_query(app, tx, sql);
         return;
     }
     // a Vec inserts whole rows; one char at a time inserts into the row,
     // which is what a cursor position means here
-    let mut at = app.editor.cursor;
+    let Some(tab) = app.content.as_sql_mut() else {
+        return;
+    };
+    let mut at = tab.editor.cursor;
     for c in quoted.chars() {
-        app.editor.lines.insert(at, c);
+        tab.editor.lines.insert(at, c);
         at.col += 1;
     }
-    app.editor.cursor = at;
+    tab.editor.cursor = at;
     app.status = format!("inserted {quoted} · ^E to run");
 }
 
@@ -505,12 +512,6 @@ fn run_leader(
 ) {
     use crate::ui::leader::Cmd;
     app.status.clear();
-    if app.browse.is_some() && matches!(cmd, Cmd::HistoryBack | Cmd::HistoryForward) {
-        app.tab(crate::ui::TabAction::New);
-        if app.browse.is_some() {
-            return;
-        }
-    }
     match cmd {
         Cmd::PaneLeft | Cmd::PaneDown | Cmd::PaneUp | Cmd::PaneRight => {
             if let Some(to) = toward(app.focus, cmd) {
@@ -634,7 +635,7 @@ fn table_view(app: &mut App, tx: &mpsc::Sender<Msg>, what: crate::ui::Catalogue)
     else {
         return;
     };
-    if app.browse.is_some() {
+    if app.content.is_browse() {
         app.status = "open a SQL tab to inspect structure or indexes".into();
         return;
     }

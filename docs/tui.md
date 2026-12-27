@@ -84,6 +84,15 @@ can still find it. See [local state](../SECURITY.md#local-state) for storage pat
 
 ### Browse PostgreSQL rows
 
+Each Browse tab keeps its own filter and sort settings. Opening a SQL
+preview or recalling history from Browse uses a new SQL tab. At the
+nine-tab limit, close a tab first.
+
+If the connection closes, changes access or points to a different
+target, its Browse tabs discard their rows and filters. The tab stays
+visible. Press `b` on the table to browse again or Space then `x` to
+close the old tab. SQL buffers keep their text.
+
 Open the database read-only and press `b` on a table. The first page is
 unordered. The top pane shows the target, generated SQL, bound values and
 selected cell. Enter on a table still opens the usual SQL preview.

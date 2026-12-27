@@ -111,11 +111,11 @@ fn mouse_tab_controls_follow_the_drawn_title_and_preserve_close_guards() {
 
     click_tab(&mut a, 55, TabAction::New, '+');
     assert_eq!(a.tab_position(), (2, 2));
-    a.editor = EditorState::new(Lines::from("SELECT 2"));
+    a.content = Content::sql("SELECT 2");
     let origin = a.invalidate(&a.active.clone());
     let closed = a.current_tab_id();
     click_tab(&mut a, 100, TabAction::New, '+');
-    a.editor = EditorState::new(Lines::from("SELECT 3"));
+    a.content = Content::sql("SELECT 3");
     click_tab(&mut a, 55, TabAction::Go(2), '2');
     assert_eq!(a.sql(), "SELECT 2");
 

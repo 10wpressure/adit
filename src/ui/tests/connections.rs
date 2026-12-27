@@ -271,8 +271,7 @@ async fn connecting_after_a_failed_start_recovers() {
 #[tokio::test]
 async fn each_connection_keeps_its_own_query() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
-    a.editor = EditorState::new(Lines::from("SELECT * FROM events"));
-    a.ours = None;
+    a.content = Content::sql("SELECT * FROM events");
 
     let g = a.invalidate("ch-dev");
     apply_t(
@@ -283,8 +282,7 @@ async fn each_connection_keeps_its_own_query() {
     // query against another server is a thing people do on purpose
     assert_eq!(a.sql(), "SELECT * FROM events");
 
-    a.editor = EditorState::new(Lines::from("SELECT * FROM reporting.daily"));
-    a.ours = None;
+    a.content = Content::sql("SELECT * FROM reporting.daily");
 
     let g = a.invalidate("pg-dev");
     apply_t(
@@ -318,7 +316,7 @@ async fn opening_a_table_never_destroys_a_written_query() {
 
     // ours to replace
     let mut a = app(Focus::Catalog, EditorMode::Normal);
-    a.editor = EditorState::new(Lines::from("SELECT *\nFROM `db`.`old`\nLIMIT 200"));
+    a.content = Content::sql("SELECT *\nFROM `db`.`old`\nLIMIT 200");
     a.wrote();
     keys::open_table(&mut a, &tx, "`db`.`new`");
     assert!(a.sql().contains("`db`.`new`"));
@@ -329,9 +327,8 @@ async fn opening_a_table_never_destroys_a_written_query() {
 
     // theirs, so insert instead
     let mut a = app(Focus::Catalog, EditorMode::Normal);
-    a.editor = EditorState::new(Lines::from("SELECT a, b FROM "));
-    a.ours = None;
-    a.editor.cursor.col = 17;
+    a.content = Content::sql("SELECT a, b FROM ");
+    a.content.editor().cursor.col = 17;
     keys::open_table(&mut a, &tx, "`db`.`users`");
     assert_eq!(a.sql(), "SELECT a, b FROM `db`.`users`");
     assert!(a.running.is_none(), "an inserted name should not run");
@@ -408,8 +405,7 @@ async fn a_parked_preview_keeps_whose_it_is() {
 async fn carried_text_is_replaced_by_a_table_opened_on_the_new_connection() {
     let (tx, _rx) = mpsc::channel::<Msg>(8);
     let mut a = app(Focus::Editor, EditorMode::Normal);
-    a.editor = EditorState::new(Lines::from("SELECT * FROM events"));
-    a.ours = None;
+    a.content = Content::sql("SELECT * FROM events");
     let g = a.invalidate("ch-dev");
     apply_t(
         &mut a,
@@ -774,8 +770,7 @@ async fn x_frees_the_grids_parked_in_the_profile_s_tabs() {
     for conn in ["pg-dev", "pg-dev/other", "ch-dev"] {
         let mut t = crate::ui::tabs::Tabs::default();
         t.park(crate::ui::tabs::Parked {
-            editor: EditorState::new(Lines::from("SELECT kept")),
-            ours: None,
+            content: Content::sql("SELECT kept"),
             grid: crate::ui::tabs::Grid::default(),
         });
         let held = crate::ui::tabs::Grid {
@@ -808,7 +803,7 @@ async fn x_frees_the_grids_parked_in_the_profile_s_tabs() {
     assert_eq!(rows(&a, "ch-dev"), 3, "another profile's grids went too");
     let text: String = a.tabs["pg-dev"]
         .parked()
-        .flat_map(|p| p.editor.lines.flatten(&Some('\n')))
+        .map(|p| p.content.text())
         .collect();
     assert_eq!(text, "SELECT kept", "the query text went with the grids");
 }
@@ -1605,13 +1600,13 @@ fn answer_here(a: &mut App, id: &str, text: &str) {
 async fn a_second_database_keeps_its_text_and_rows_across_a_switch() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
     connect(&mut a, "pg-dev");
-    a.editor = EditorState::new(Lines::from("SELECT on_pg_dev"));
+    a.content = Content::sql("SELECT on_pg_dev");
     answer_here(&mut a, "q1", "pg-dev rows");
 
     connect(&mut a, "pg-dev/other");
     // the profile's rows are another database's, and leave the screen
     assert!(a.result.rows.is_empty(), "{:?}", a.result.rows);
-    a.editor = EditorState::new(Lines::from("SELECT on_other"));
+    a.content = Content::sql("SELECT on_other");
     answer_here(&mut a, "q2", "other rows");
 
     connect(&mut a, "ch-dev");

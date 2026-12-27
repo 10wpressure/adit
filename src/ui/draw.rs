@@ -179,7 +179,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let right = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            if app.browse.is_some() {
+            if app.content.is_browse() {
                 Constraint::Length(10)
             } else {
                 Constraint::Percentage(35)
@@ -667,23 +667,25 @@ fn tab_title(app: &mut App, mode: &str, area: Rect) -> Line<'static> {
 }
 
 fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
-    if app.browse.is_some() {
+    let Some(mode) = app.editor_mode() else {
         let title = tab_title(app, "Browse", area);
-        if let Some(page) = &app.browse {
-            let text = page.summary(&app.result, app.row, app.col_offset);
-            f.render_widget(
-                Paragraph::new(text).wrap(Wrap { trim: false }).block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(app.theme.border(app.editing_browse()))
-                        .title(title),
-                ),
-                area,
-            );
-        }
+        let text = match &app.content {
+            super::Content::Browse(page) => page.summary(&app.result, app.row, app.col_offset),
+            _ => "Connection changed · press b on a table to browse again, or ␣x to close this tab"
+                .into(),
+        };
+        f.render_widget(
+            Paragraph::new(text).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(app.theme.border(app.editing_browse()))
+                    .title(title),
+            ),
+            area,
+        );
         return;
-    }
-    let mode = match app.editor.mode {
+    };
+    let mode = match mode {
         EditorMode::Normal => "NORMAL",
         EditorMode::Insert => "INSERT",
         EditorMode::Visual => "VISUAL",
@@ -699,8 +701,11 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
     // relexed per frame: a query is a kilobyte at most, and the alternative
     // is a cache that can disagree with the buffer
     let text = app.sql();
-    app.editor.highlights = crate::ui::sql::highlights(&text, app.theme);
-    let view = EditorView::new(&mut app.editor).theme(app.theme.editor_theme());
+    let Some(tab) = app.content.as_sql_mut() else {
+        return;
+    };
+    tab.editor.highlights = crate::ui::sql::highlights(&text, app.theme);
+    let view = EditorView::new(&mut tab.editor).theme(app.theme.editor_theme());
     f.render_widget(view, inner);
 }
 
@@ -1184,7 +1189,10 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
 
     let hints = match app.focus {
         _ if app.editing_browse() => "Tab move  ←/→ choose  ⏎ apply  esc cancel",
-        Focus::Editor | Focus::Results if app.browse.is_some() => {
+        Focus::Editor | Focus::Results if matches!(app.content, super::Content::ExpiredBrowse) => {
+            "␣h tree  ␣x close tab  ␣t new SQL tab"
+        }
+        Focus::Editor | Focus::Results if app.content.is_browse() => {
             "f filter/order  [/] page  r refresh  esc cancel  y/Y copy  e/w CSV"
         }
         Focus::Catalog => match app.workspace.filter.as_ref() {
@@ -1199,9 +1207,11 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 "j/k move  ⏎/o open  b browse  x close  s structure  / filter  m ★  - hide  H hidden  y copy  ␣ menu  q quit"
             }
         },
-        Focus::Editor => match app.editor.mode {
-            EditorMode::Insert => "alt+⏎ run statement  ^E run buffer  ⇥/⏎ complete  esc normal",
-            EditorMode::Visual => "alt+⏎ run selection  ^E run buffer  esc normal",
+        Focus::Editor => match app.editor_mode() {
+            Some(EditorMode::Insert) => {
+                "alt+⏎ run statement  ^E run buffer  ⇥/⏎ complete  esc normal"
+            }
+            Some(EditorMode::Visual) => "alt+⏎ run selection  ^E run buffer  esc normal",
             _ => "alt+⏎ run statement  ^E run buffer  i insert  hjkl move  ␣ menu",
         },
         Focus::Results => "j/k row  h/l col  y/Y copy  e csv  w write  ␣ menu  q quit",

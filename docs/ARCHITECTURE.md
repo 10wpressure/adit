@@ -218,6 +218,14 @@ under one short lock. The UI then restores the connection’s current tab
 and access badge. The same switch sequence orders these choices and
 asynchronous opens, so a late open cannot change the active connection.
 
+A terminal tab pairs `Content` with a `Grid`. SQL owns the editor and
+the original generated text. Browse owns the applied page, draft and
+pending request. Grid replacement leaves the tab ID and content intact.
+Connection closure, access changes and target replacement expire both
+live and parked Browse tabs. An expired tab retains its ID with no
+editor, database target, rows or filter values. A profile replacement
+also invalidates replies for its secondary PostgreSQL databases.
+
 The disk cache can draw a previous catalog while a refresh runs.
 Cached entries never initiate a connection. A changed target invalidates
 the old listing. User favorites and hidden entries live separately.

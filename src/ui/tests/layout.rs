@@ -32,10 +32,14 @@ fn q_quits_from_a_cyrillic_layout() {
 fn insert_mode_is_text_again_immediately() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
     press(&mut a, "ш");
-    assert_eq!(a.editor.mode, EditorMode::Insert, "ш should be i");
+    assert_eq!(a.content.editor().mode, EditorMode::Insert, "ш should be i");
 
     press(&mut a, "р");
-    assert_eq!(a.editor.mode, EditorMode::Insert, "р should not be h here");
+    assert_eq!(
+        a.content.editor().mode,
+        EditorMode::Insert,
+        "р should not be h here"
+    );
     assert!(
         a.sql().contains('р'),
         "р should have been typed, got {:?}",

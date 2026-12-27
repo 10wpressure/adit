@@ -29,10 +29,10 @@ fn a_paste_in_insert_mode_is_exactly_what_was_copied() {
     paste(&mut a, QUERY);
     assert_eq!(a.sql(), QUERY);
     assert!(a.menu.is_none(), "a paste opened the completion menu");
-    assert_eq!(a.editor.mode, EditorMode::Insert);
+    assert_eq!(a.content.editor().mode, EditorMode::Insert);
     // and typing carries on after it
     assert_eq!(
-        (a.editor.cursor.row, a.editor.cursor.col),
+        (a.content.editor().cursor.row, a.content.editor().cursor.col),
         (1, "WHERE id = 1".len())
     );
 }
@@ -61,10 +61,10 @@ fn windows_and_old_mac_line_endings_become_newlines() {
 #[test]
 fn a_paste_in_normal_mode_runs_no_commands_and_undoes_in_one_step() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
-    a.editor.cursor = edtui::Index2::new(0, 7); // on the `1`
+    a.content.editor().cursor = edtui::Index2::new(0, 7); // on the `1`
     paste(&mut a, " dd x\nu p");
     assert_eq!(a.sql(), "SELECT 1 dd x\nu p");
-    assert_eq!(a.editor.mode, EditorMode::Normal);
+    assert_eq!(a.content.editor().mode, EditorMode::Normal);
     press(&mut a, "u");
     assert_eq!(a.sql(), "SELECT 1", "one u should remove the whole paste");
 }
@@ -87,7 +87,7 @@ fn a_paste_in_visual_mode_replaces_the_selection() {
     press(&mut a, "$v");
     paste(&mut a, "2");
     assert_eq!(a.sql(), "SELECT 2");
-    assert_eq!(a.editor.mode, EditorMode::Normal);
+    assert_eq!(a.content.editor().mode, EditorMode::Normal);
     press(&mut a, "u");
     assert_eq!(a.sql(), "SELECT 1");
 }
@@ -97,7 +97,7 @@ fn a_paste_in_visual_mode_replaces_the_selection() {
 #[test]
 fn a_paste_over_whole_lines_keeps_the_next_line_its_own() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
-    a.editor = EditorState::new(Lines::from("first\nsecond"));
+    a.content = Content::sql("first\nsecond");
     press_keys(
         &mut a,
         &[KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT)],
@@ -108,7 +108,7 @@ fn a_paste_over_whole_lines_keeps_the_next_line_its_own() {
     assert_eq!(a.sql(), "first\nsecond");
 
     // and on the last line, where nothing follows
-    a.editor = EditorState::new(Lines::from("first\nsecond"));
+    a.content = Content::sql("first\nsecond");
     press(&mut a, "j");
     press_keys(
         &mut a,
@@ -118,7 +118,7 @@ fn a_paste_over_whole_lines_keeps_the_next_line_its_own() {
     assert_eq!(a.sql(), "first\nx");
 
     // and over the only line there is
-    a.editor = EditorState::new(Lines::from("only"));
+    a.content = Content::sql("only");
     press_keys(
         &mut a,
         &[KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT)],
@@ -132,10 +132,14 @@ fn a_paste_over_whole_lines_keeps_the_next_line_its_own() {
 #[test]
 fn a_cyrillic_paste_is_text_even_where_a_typed_letter_is_a_key() {
     let mut a = app(Focus::Editor, EditorMode::Normal);
-    a.editor = EditorState::new(Lines::from(""));
+    a.content = Content::sql("");
     paste(&mut a, "привет");
     assert_eq!(a.sql(), "привет");
-    assert_eq!(a.editor.cursor.col, 5, "on the last of six letters");
+    assert_eq!(
+        a.content.editor().cursor.col,
+        5,
+        "on the last of six letters"
+    );
 }
 
 /// A paste into a preview adit wrote makes it the user's query, which
@@ -144,7 +148,7 @@ fn a_cyrillic_paste_is_text_even_where_a_typed_letter_is_a_key() {
 async fn a_paste_into_a_preview_survives_opening_a_table() {
     let (tx, _rx) = mpsc::channel::<Msg>(8);
     let mut a = app(Focus::Editor, EditorMode::Normal);
-    a.editor = EditorState::new(Lines::from("SELECT *\nFROM `db`.`old`\nLIMIT 200"));
+    a.content = Content::sql("SELECT *\nFROM `db`.`old`\nLIMIT 200");
     a.wrote();
     paste(&mut a, " -- mine");
     keys::open_table(&mut a, &tx, "`db`.`new`");

@@ -160,6 +160,32 @@ pub(super) fn switch_failed(
     app.failed.insert(name, why);
 }
 
+impl App {
+    /// A Browse page, including its filter and any pending reply, belongs
+    /// to the read-only connection that prepared it.
+    pub(super) fn expire_browse(&mut self, conn: &str) {
+        if self.active == conn && self.content.expire_browse() {
+            self.clear_grid();
+        }
+        if let Some(tabs) = self.tabs.get_mut(conn) {
+            tabs.expire_browse();
+        }
+    }
+
+    fn clear_profile_results(&mut self, profile: &str) {
+        for (conn, tabs) in &mut self.tabs {
+            if crate::conn::split_conn(conn).0 == profile {
+                tabs.expire_browse();
+                tabs.clear_grids();
+            }
+        }
+        if self.active_profile() == profile {
+            self.content.expire_browse();
+            self.clear_grid();
+        }
+    }
+}
+
 /// The idle sweep closed these.
 ///
 /// A connection it closed reopens silently on next use, so the tree
@@ -171,6 +197,7 @@ pub(super) fn swept(app: &mut App, names: &[String], by: ClosedBy) {
         .any(|name| app.dbs.get(name).is_some_and(|db| db.keeps_session()));
     for name in names {
         app.dbs.remove(name);
+        app.expire_browse(name);
         app.workspace.went_idle(name);
     }
     app.status = match by {
@@ -263,15 +290,7 @@ pub(super) fn close_now(
         app.invalidate(name);
     }
     app.dbs.remove(&profile);
-    // and the rows its tabs were holding: the text stays, for when it is
-    // opened again, but a closed connection's grids are memory spent on
-    // nothing, up to nine capped results each
-    for (conn, tabs) in &mut app.tabs {
-        if ours(conn) {
-            tabs.clear_grids();
-        }
-    }
-
+    app.clear_profile_results(&profile);
     app.catalogs.remove(&profile);
     app.workspace.collapse(&profile);
     app.workspace.opened(&profile); // deliberately closed, not swept
@@ -629,28 +648,29 @@ pub(super) fn profiles_reloaded(app: &mut App, rows: Vec<ProfileRow>) {
     // next reply would merge into the old server's tree and be saved under
     // the new target, which is the mismatch the fingerprint exists to stop.
     // Its in-flight replies are from the old target too, so they go.
-    let moved: Vec<String> = rows
+    let moved: Vec<String> = app
+        .profiles
         .iter()
-        .filter(|new| {
-            app.profiles
+        .filter(|old| {
+            !rows
                 .iter()
-                .any(|old| old.name == new.name && old.target != new.target)
+                .any(|new| new.name == old.name && new.target == old.target)
         })
         .map(|p| p.name.clone())
         .collect();
     for name in moved {
         app.catalogs.remove(&name);
         app.invalidate(&name);
-        // nor any rows: a grid is kept for its connection now, and these
-        // came from the server it pointed at before
-        for (conn, tabs) in &mut app.tabs {
-            if crate::conn::split_conn(conn).0 == name {
-                tabs.clear_grids();
-            }
+        let secondary: Vec<_> = app
+            .tabs
+            .keys()
+            .filter(|key| **key != name && crate::conn::split_conn(key).0 == name)
+            .cloned()
+            .collect();
+        for key in secondary {
+            app.invalidate(&key);
         }
-        if crate::conn::split_conn(&app.active).0 == name {
-            app.clear_grid();
-        }
+        app.clear_profile_results(&name);
     }
     app.profiles = rows;
 }
@@ -692,6 +712,35 @@ pub(super) fn create_config(
         };
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
+}
+
+pub(super) fn reopened(
+    app: &mut App,
+    name: String,
+    access: Access,
+    db: Arc<Db>,
+    tx: &mpsc::Sender<Msg>,
+) {
+    // A swap may finish while all of this connection's tabs are parked.
+    // SQL keeps its grid. Browse requires the original read-only target.
+    if !access.is_read_only()
+        || app.dbs.get(&name).is_none_or(|old| {
+            old.access() != access || old.connected_database() != db.connected_database()
+        })
+    {
+        app.expire_browse(&name);
+    }
+    let active = name == app.active;
+    app.dbs.insert(name, db);
+    if !active {
+        return;
+    }
+    app.busy = false;
+    app.running = None;
+    app.access = access;
+    app.status = format!("{} is now {}", app.active, verbose(access));
+    // the swap replaced the connection the first fetch was made on
+    load_catalog_if_needed(app, tx);
 }
 
 pub(super) fn reopen(

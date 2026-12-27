@@ -134,13 +134,13 @@ fn a_keystroke_does_not_redraw_the_results_pane() {
     t.draw(|f| draw::draw(f, &mut a)).expect("open");
     for _ in 0..2 {
         let k = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
-        a.events.on_key_event(k, &mut a.editor);
+        a.events.on_key_event(k, a.content.editor());
         t.draw(|f| draw::draw(f, &mut a)).expect("warm");
     }
     let _ = tap.take();
 
     let k = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
-    a.events.on_key_event(k, &mut a.editor);
+    a.events.on_key_event(k, a.content.editor());
     t.draw(|f| draw::draw(f, &mut a)).expect("keystroke");
     let typing = tap.take();
 

@@ -80,7 +80,7 @@ async fn browse_keeps_sql_tabs_and_rejects_late_replies() {
     let closed = pending(&mut a, Ok(grid("closed")));
     press(&mut a, " x t");
     apply_t(&mut a, closed);
-    assert!(a.browse.is_none() && a.result.rows.is_empty());
+    assert!(!a.content.is_browse() && a.result.rows.is_empty());
     press(&mut a, " 1");
     a.focus = Focus::Catalog;
     press(&mut a, "b");
@@ -119,7 +119,7 @@ async fn browse_applies_settings_and_rows_together_in_the_parked_tab() {
     assert_eq!(a.row, 1);
     assert_eq!(a.result.rows.len(), 25);
     assert_eq!(a.result.truncated_cells, [(1, 0)]);
-    let applied = a.browse.as_ref().unwrap().summary(&a.result, 1, 0);
+    let applied = a.content.page().summary(&a.result, 1, 0);
     assert!(applied.contains(r#"$2 (TEXT) = "BTC""#));
     assert!(applied.contains(r#"ORDER BY "symbol" ASC"#));
 
@@ -133,7 +133,7 @@ async fn browse_applies_settings_and_rows_together_in_the_parked_tab() {
     assert!(a.editing_browse());
     assert!(render(&mut a, 140, 28).contains("BTCXY"));
     press(&mut a, "\x1b");
-    assert_eq!(a.browse.as_ref().unwrap().summary(&a.result, 1, 0), applied);
+    assert_eq!(a.content.page().summary(&a.result, 1, 0), applied);
     assert_eq!(a.row, 1);
     assert_eq!(a.result.truncated_cells, [(1, 0)]);
 
@@ -143,7 +143,7 @@ async fn browse_applies_settings_and_rows_together_in_the_parked_tab() {
     let cancelled = pending(&mut a, Ok(partial));
     apply_t(&mut a, cancelled);
     assert_eq!(a.row, 1);
-    assert_eq!(a.browse.as_ref().unwrap().summary(&a.result, 1, 0), applied);
+    assert_eq!(a.content.page().summary(&a.result, 1, 0), applied);
     press(&mut a, "]");
     let late = pending(&mut a, Err("late error".into()));
     press(&mut a, "\x1b]");
@@ -172,7 +172,7 @@ async fn browse_drops_errors_for_reused_tabs_and_replies_from_before_reconnect()
     a.result = grid("new SQL tab");
     apply_t(&mut a, closed);
     assert_eq!(selected_cell(&a), Some("new SQL tab"));
-    assert!(a.result_error.is_none() && a.browse.is_none());
+    assert!(a.result_error.is_none() && !a.content.is_browse());
     assert_ne!(a.status, "closed tab");
 
     a.focus = Focus::Catalog;
@@ -250,7 +250,7 @@ async fn browse_requires_the_tables_own_read_only_postgres_connection() {
     for db in [Db::clickhouse_offline(), Db::postgres_offline("other")] {
         let mut a = table(db, "widgets");
         press(&mut a, "b");
-        assert!(a.browse.is_none() && a.running.is_none());
+        assert!(!a.content.is_browse() && a.running.is_none());
         assert_eq!(a.sql(), "SELECT 1");
     }
     let mut a = table(Db::postgres_offline("other"), "widgets");
@@ -265,7 +265,7 @@ async fn browse_requires_the_tables_own_read_only_postgres_connection() {
     assert_eq!(reg.lock().await.switched_to(), Some("pg-dev/adit_dev"));
     assert!(a.overtaken("other"));
     assert_eq!(a.active, "pg-dev/adit_dev");
-    assert!(a.browse.is_some());
+    assert!(a.content.is_browse());
 }
 
 async fn fetch(a: &mut App, ch: char) {
@@ -301,7 +301,7 @@ async fn browse_postgres_pages() {
         .expect("dev postgres");
     let mut refused = table(writable, "widgets");
     press(&mut refused, "b");
-    assert!(refused.browse.is_none() && refused.running.is_none());
+    assert!(!refused.content.is_browse() && refused.running.is_none());
     let fixture = sqlx::PgPool::connect(URL).await.expect("dev postgres");
     let name = format!("{}\"quoted", crate::db::new_query_id());
     let db = Db::postgres(URL, Creds::default(), Access::ReadOnly)
@@ -331,7 +331,7 @@ async fn browse_postgres_pages() {
     check_page(&a, "BTCUSDT", 39, 63);
     fetch(&mut a, ']').await;
     check_page(&a, "BTCUSDT", 14, 38);
-    let page = a.browse.as_ref().unwrap();
+    let page = a.content.page();
     let summary = page.summary(&a.result, 0, 0);
     assert!(
         summary.contains(r#"WHERE "symbol" = $2 ORDER BY "snapshot_time" DESC LIMIT 26 OFFSET $1"#)
@@ -355,9 +355,8 @@ async fn browse_postgres_pages() {
     assert_eq!(a.result.rows.len(), 0);
     assert_eq!(a.result.columns.len(), 3);
     assert!(
-        a.browse
-            .as_ref()
-            .unwrap()
+        a.content
+            .page()
             .summary(&a.result, 0, 0)
             .contains("next no")
     );
@@ -387,4 +386,159 @@ async fn browse_postgres_pages() {
         .execute(&fixture)
         .await
         .expect("cleanup");
+}
+
+fn browse_rows(a: &mut App) {
+    a.focus = Focus::Catalog;
+    press(a, "b");
+    let msg = pending(a, Ok(grid("private row")));
+    apply_t(a, msg);
+}
+
+#[tokio::test]
+async fn clearing_the_grid_keeps_browse_identity_and_its_own_draft() {
+    let mut a = table(Db::postgres_offline("adit_dev"), "snapshots");
+    a.content = Content::sql("select unfinished");
+    browse_rows(&mut a);
+    let tab = a.current_tab_id();
+    press(&mut a, "f");
+    arrow(&mut a);
+    press(&mut a, "\tabc");
+    a.clear_grid();
+    assert!(a.editing_browse());
+    a.tab(TabAction::Go(1));
+    assert_eq!(a.sql(), "select unfinished");
+    assert!(!a.editing_browse());
+    a.tabs.get_mut("pg-dev").unwrap().clear_grids();
+    press(&mut a, " 2d");
+    assert!(render(&mut a, 130, 25).contains("abcd"));
+    press(&mut a, "\x1bi");
+    press_keys(&mut a, &[key('e', true)]);
+    assert_eq!(a.current_tab_id(), tab);
+    assert!(a.content.as_sql().is_none());
+    assert!(a.running.is_none() && a.result.rows.is_empty());
+    assert_eq!(a.unsaved(), 1);
+    assert_eq!(a.history.len(), 0);
+}
+
+#[tokio::test]
+async fn preview_and_history_from_browse_use_sql_tabs_and_respect_the_limit() {
+    let mut a = table(Db::postgres_offline("adit_dev"), "snapshots");
+    browse_rows(&mut a);
+    let tab = a.current_tab_id();
+    a.focus = Focus::Catalog;
+    press(&mut a, "\r");
+    assert_eq!(a.tab_position(), (3, 3));
+    assert!(a.sql().contains(r#""public"."snapshots""#));
+    let preview = a.sql();
+    let id = a.running.as_ref().unwrap().0.clone();
+    let reply = query_reply(&id, a.current_tab_id(), Ok(grid("SQL row")));
+    press(&mut a, " 2");
+    let origin = a.origin("pg-dev");
+    apply_t(&mut a, Msg::Work(origin, reply));
+    assert_eq!(selected_cell(&a), Some("private row"));
+    press(&mut a, " [");
+    assert_eq!(a.tab_position(), (4, 4));
+    assert_eq!(a.sql(), preview);
+    assert!(!a.replaceable());
+    press(&mut a, " 3");
+    assert_eq!(selected_cell(&a), Some("SQL row"));
+    for _ in 4..crate::ui::tabs::MAX {
+        a.tab(TabAction::New);
+    }
+    press(&mut a, " 2 [");
+    assert!(a.status.contains("limit"));
+    a.focus = Focus::Catalog;
+    press(&mut a, "\r");
+    assert!(a.status.contains("limit"));
+    assert_eq!(a.current_tab_id(), tab);
+    assert!(a.content.is_browse() && a.running.is_none());
+    assert_eq!(selected_cell(&a), Some("private row"));
+}
+
+#[tokio::test]
+async fn connection_changes_expire_live_and_parked_browse_tabs_but_keep_sql() {
+    for change in ["disconnect", "access", "idle", "target", "removed"] {
+        let mut a = table(Db::postgres_offline("adit_dev"), "snapshots");
+        a.content = Content::sql("select unfinished");
+        a.result = grid("SQL result");
+        browse_rows(&mut a);
+        press(&mut a, "f");
+        arrow(&mut a);
+        press(&mut a, "\tprivate filter");
+        a.tab(TabAction::Go(1));
+        browse_rows(&mut a);
+        let last = a.current_tab_id();
+        match change {
+            "disconnect" => {
+                let reg = open_registry(&a);
+                let (tx, _rx) = mpsc::channel(8);
+                close_now(&mut a, &reg, &tx, "pg-dev".into());
+            }
+            "access" => {
+                let origin = a.invalidate("pg-dev");
+                apply_t(
+                    &mut a,
+                    Msg::Work(origin, Work::Reopened(Access::ReadWrite, test_db())),
+                );
+            }
+            "idle" => apply_t(&mut a, Msg::Closed(vec!["pg-dev".into()], ClosedBy::Idle)),
+            _ => {
+                let mut rows = a.profiles.clone();
+                if change == "target" {
+                    rows[0].target = "another server".into();
+                } else {
+                    rows.remove(0);
+                }
+                profiles_reloaded(&mut a, rows);
+            }
+        }
+        assert_eq!(a.current_tab_id(), last);
+        for n in [3, 2] {
+            if n == 2 {
+                a.tab(TabAction::Go(n));
+            }
+            assert!(
+                matches!(a.content, Content::ExpiredBrowse),
+                "{change} tab {n}"
+            );
+            assert!(a.result.rows.is_empty() && !a.editing_browse());
+            let screen = render(&mut a, 140, 28);
+            assert!(screen.contains("Connection changed") && !screen.contains("private"));
+            press(&mut a, "fri");
+            assert!(a.running.is_none() && a.content.as_sql().is_none());
+        }
+        press(&mut a, " 1");
+        assert_eq!(a.sql(), "select unfinished");
+        assert_eq!(a.unsaved(), 1);
+        if change == "access" {
+            assert_eq!(selected_cell(&a), Some("SQL result"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_profile_rejects_a_parked_secondary_database_reply() {
+    let mut a = table(Db::postgres_offline("main"), "snapshots");
+    let conn = "pg-dev/adit_dev";
+    a.dbs
+        .insert(conn.into(), Arc::new(Db::postgres_offline("adit_dev")));
+    browse_rows(&mut a);
+    press(&mut a, "r");
+    let late = pending(&mut a, Ok(grid("old server")));
+    let before = a.epoch(conn);
+    a.swap_buffer("ch-dev");
+    a.active = "ch-dev".into();
+    a.content = Content::sql("select other");
+    a.result = grid("unrelated");
+    let mut rows = a.profiles.clone();
+    rows[0].target = "new server".into();
+    profiles_reloaded(&mut a, rows);
+    assert_ne!(a.epoch(conn), before);
+    apply_t(&mut a, late);
+    assert_eq!(selected_cell(&a), Some("unrelated"));
+    assert_eq!(a.sql(), "select other");
+    a.swap_buffer(conn);
+    assert!(matches!(a.content, Content::ExpiredBrowse));
+    assert_eq!(a.result.rows.len(), 0);
 }

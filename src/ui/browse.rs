@@ -1,5 +1,5 @@
 //! PostgreSQL table pages. The grid and its applied conditions travel together.
-use super::{App, Focus, Msg, Preview, TabAction, draw::display, query, tabs};
+use super::{App, Content, Focus, Msg, Preview, TabAction, draw::display, query, tabs};
 use crate::db::{Db, Equality, NextPage, PageRequest, PageResult, PgPage, QueryResult, SortKey};
 use crossterm::event::KeyCode;
 use std::sync::Arc;
@@ -44,7 +44,7 @@ pub(super) struct Browse {
 
 impl App {
     pub(super) fn editing_browse(&self) -> bool {
-        self.browse.as_ref().is_some_and(|p| p.draft.is_some())
+        matches!(&self.content, Content::Browse(p) if p.draft.is_some())
     }
 }
 
@@ -80,7 +80,7 @@ impl Page {
 fn submit(app: &mut App, tx: &mpsc::Sender<Msg>, page: Page) {
     let request = query::Request::Browse(page.request.clone());
     if let Some(id) = query::start(app, tx, request)
-        && let Some(browse) = &mut app.browse
+        && let Content::Browse(browse) = &mut app.content
     {
         browse.pending = Some(Pending {
             id,
@@ -103,14 +103,16 @@ pub(super) fn replied(
         return;
     };
     let slot = if conn == app.active && tabs.current_id() == tab {
-        &mut app.browse
-    } else if let Some(grid) = tabs.parked_grid_mut(tab) {
-        &mut grid.browse
+        &mut app.content
+    } else if let Some(content) = tabs.parked_content_mut(tab) {
+        content
     } else {
         app.status = "a Browse result was dropped: its tab was closed".into();
         return;
     };
-    let Some(browse) = slot else { return };
+    let Content::Browse(browse) = slot else {
+        return;
+    };
     let Some(pending) = browse.pending.take_if(|p| p.id == id) else {
         return;
     };
@@ -118,8 +120,7 @@ pub(super) fn replied(
         Ok(page) => {
             browse.applied = pending.page;
             browse.next = page.next;
-            let browse = slot.take();
-            app.result_arrived(conn, tab, page.data, browse);
+            app.result_arrived(conn, tab, page.data);
         }
         Err(why) => {
             if let Some(at) = pending.cursor {
@@ -250,7 +251,7 @@ pub(super) fn open(
     app.focus = Focus::Results;
     app.menu = None;
     app.result_from.clone_from(&app.active);
-    app.browse = Some(Box::new(Browse {
+    app.content = Content::Browse(Box::new(Browse {
         table,
         applied: page.clone(),
         next: NextPage::Unknown,
@@ -272,7 +273,9 @@ fn cycle(column: &mut Option<Column>, columns: &[Column], right: bool) {
 }
 
 pub(super) fn key(app: &mut App, tx: &mpsc::Sender<Msg>, code: KeyCode, ctrl: bool) {
-    let Some(page) = &mut app.browse else { return };
+    let Content::Browse(page) = &mut app.content else {
+        return;
+    };
     if app.running.is_some() {
         if code == KeyCode::Esc {
             page.draft = None;

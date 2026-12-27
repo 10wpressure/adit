@@ -29,10 +29,10 @@ pub(super) fn editing(sql: &str) -> App {
         ("adit_dev".into(), "orders".into()),
         vec!["id".into(), "amount".into(), "currency".into()],
     );
-    a.editor.lines = Lines::from(sql);
+    a.content.editor().lines = Lines::from(sql);
     let (row, col) = complete::position_of(sql, sql.chars().count());
-    a.editor.cursor = edtui::Index2::new(row, col);
-    a.editor.mode = EditorMode::Insert;
+    a.content.editor().cursor = edtui::Index2::new(row, col);
+    a.content.editor().mode = EditorMode::Insert;
     a
 }
 
@@ -70,7 +70,10 @@ fn accepting_inserts_the_choice_and_closes_the_menu() {
     assert_eq!(a.sql(), "SELECT * FROM orders");
     assert!(a.menu.is_none(), "the menu should have closed");
     // and the cursor sits after what was inserted, ready to keep typing
-    assert_eq!(a.editor.cursor.col, "SELECT * FROM orders".chars().count());
+    assert_eq!(
+        a.content.editor().cursor.col,
+        "SELECT * FROM orders".chars().count()
+    );
 }
 
 /// The case the whole feature is for: the FROM is already written.
@@ -78,8 +81,8 @@ fn accepting_inserts_the_choice_and_closes_the_menu() {
 fn a_dot_after_an_alias_offers_that_tables_columns() {
     let mut a = editing("SELECT o");
     // typing the dot is the one automatic trigger
-    a.editor.lines = Lines::from("SELECT o FROM orders o");
-    a.editor.cursor = edtui::Index2::new(0, "SELECT o".chars().count());
+    a.content.editor().lines = Lines::from("SELECT o FROM orders o");
+    a.content.editor().cursor = edtui::Index2::new(0, "SELECT o".chars().count());
     press_keys(&mut a, &[plain(KeyCode::Char('.'))]);
     assert_eq!(
         a.sql(),
@@ -106,7 +109,7 @@ fn typing_cyrillic_with_the_menu_open_stays_cyrillic() {
     press_keys(&mut a, &[plain(KeyCode::Char('р'))]);
     assert!(a.sql().ends_with('р'), "got {:?}", a.sql());
     assert_eq!(
-        a.editor.mode,
+        a.content.editor().mode,
         EditorMode::Insert,
         "р must not have been read as h"
     );
@@ -120,7 +123,11 @@ fn esc_closes_the_menu_without_leaving_insert() {
     assert!(a.menu.is_some());
     press_keys(&mut a, &[plain(KeyCode::Esc)]);
     assert!(a.menu.is_none(), "esc should close the menu");
-    assert_eq!(a.editor.mode, EditorMode::Insert, "and leave insert alone");
+    assert_eq!(
+        a.content.editor().mode,
+        EditorMode::Insert,
+        "and leave insert alone"
+    );
 }
 
 /// Accepting writes `lines` directly, because edtui's action structs are
@@ -132,7 +139,7 @@ fn undo_after_accepting_does_not_corrupt_the_buffer() {
     press_keys(&mut a, &[ctrl('n'), plain(KeyCode::Enter)]);
     assert_eq!(a.sql(), "SELECT * FROM orders");
 
-    a.editor.mode = EditorMode::Normal;
+    a.content.editor().mode = EditorMode::Normal;
     press(&mut a, "u");
     // whatever undo does with a directly-written buffer, it must leave
     // something coherent rather than a panic or a mangled line
@@ -207,7 +214,7 @@ fn tab_accepts_as_well_as_enter() {
 #[tokio::test]
 async fn columns_are_requested_once_not_per_keystroke() {
     let mut a = editing("SELECT * FROM users u WHERE u");
-    a.editor.cursor = edtui::Index2::new(0, a.sql().chars().count());
+    a.content.editor().cursor = edtui::Index2::new(0, a.sql().chars().count());
     for c in ['.', 'n', 'a', 'm'] {
         press_keys(&mut a, &[plain(KeyCode::Char(c))]);
     }
@@ -228,7 +235,7 @@ fn ctrl_p_in_insert_mode_opens_completion() {
 #[test]
 fn ctrl_p_outside_insert_is_no_longer_bound() {
     let mut a = editing("SELECT 1");
-    a.editor.mode = EditorMode::Normal;
+    a.content.editor().mode = EditorMode::Normal;
     press_keys(&mut a, &[ctrl('p')]);
     assert!(a.menu.is_none(), "completion must not open outside insert");
 }
@@ -273,7 +280,7 @@ fn the_menu_leaves_no_residue_when_closed() {
 fn waiting_on_users() -> App {
     let mut a = editing("SELECT u. FROM users u");
     // `users` columns were deliberately not cached by `editing`
-    a.editor.cursor = edtui::Index2::new(0, "SELECT u.".chars().count());
+    a.content.editor().cursor = edtui::Index2::new(0, "SELECT u.".chars().count());
     press_keys(&mut a, &[ctrl('n')]);
     let menu = a
         .menu

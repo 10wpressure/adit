@@ -29,7 +29,7 @@ use super::query::spawn_query;
 use super::*;
 use crate::conn::ProfileRow;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use edtui::EditorMode;
+use edtui::{EditorMode, Lines};
 use ratatui::{Terminal, backend::TestBackend};
 /// One place to build an `App`, so adding a field does not mean finding every
 /// literal in the file — which is how a duplicate field got in here once.
@@ -82,15 +82,13 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         preview_generation: 0,
         preview_fetching: None,
         history: history::History::default(),
-        editor,
+        content: Content::Sql(Box::new(crate::ui::tabs::Sql { editor, ours })),
         tabs: HashMap::new(),
-        ours,
         events: EditorEventHandler::default(),
         skip_char: false,
         result,
         result_from: "ch-dev".into(),
         result_error: None,
-        browse: None,
         superseded: HashSet::new(),
         switch_seq: 0,
         switching_to: None,
@@ -112,6 +110,19 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
         quit: false,
     }
 }
+impl Content {
+    fn editor(&mut self) -> &mut EditorState {
+        &mut self.as_sql_mut().expect("SQL tab").editor
+    }
+
+    fn page(&self) -> &crate::ui::browse::Browse {
+        let Content::Browse(page) = self else {
+            panic!("expected a Browse tab")
+        };
+        page
+    }
+}
+
 fn app(focus: Focus, mode: EditorMode) -> App {
     app_with(focus, mode, QueryResult::default())
 }

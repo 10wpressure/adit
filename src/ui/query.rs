@@ -1,9 +1,11 @@
 //! Query editing, execution, cancellation and result delivery.
 
-use super::{App, Msg, Origin, QueryReply, Work, complete, draw, reason, spawn_columns, tabs};
+use super::{
+    App, Content, Msg, Origin, QueryReply, Work, complete, draw, reason, spawn_columns, tabs,
+};
 use crate::config::Backend;
 use crate::db::{Db, PageResult, PgPage, QUERY_TIMEOUT, QueryResult, SHUTDOWN_GRACE, new_query_id};
-use edtui::{EditorMode, EditorState, Index2, Lines};
+use edtui::{EditorMode, Index2, Lines};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -210,9 +212,12 @@ pub(super) fn run_at_cursor(app: &mut App, tx: &mpsc::Sender<Msg>) {
         Db::MySql(_) => Backend::MySql,
         Db::Sqlite(_) => Backend::Sqlite,
     };
+    let Some(tab) = app.content.as_sql() else {
+        return;
+    };
     let sql = app.sql();
-    let selection = app.editor.selection.as_ref().and_then(|sel| {
-        if app.editor.mode != EditorMode::Visual {
+    let selection = tab.editor.selection.as_ref().and_then(|sel| {
+        if tab.editor.mode != EditorMode::Visual {
             return None;
         }
         let mut start = sel.start();
@@ -226,7 +231,7 @@ pub(super) fn run_at_cursor(app: &mut App, tx: &mpsc::Sender<Msg>) {
         }
         Some(byte_at(&sql, start)..byte_at(&sql, end))
     });
-    match crate::batch::at_cursor(&sql, backend, byte_at(&sql, app.editor.cursor), selection) {
+    match crate::batch::at_cursor(&sql, backend, byte_at(&sql, tab.editor.cursor), selection) {
         Ok(Some(statement)) => start_query(app, tx, statement.to_owned()),
         Ok(None) => app.status = "nothing to run".into(),
         Err(why) => app.status = why.into(),
@@ -270,7 +275,7 @@ pub(super) fn query_replied(app: &mut App, conn: &str, reply: QueryReply) {
     }
     app.busy = app.running.is_some();
     let result = match reply.result {
-        Outcome::Sql(Ok(r)) => return app.result_arrived(conn, reply.tab, r, None),
+        Outcome::Sql(Ok(r)) => return app.result_arrived(conn, reply.tab, r),
         Outcome::Sql(Err(why)) => return app.query_failed(conn, reply.tab, why),
         Outcome::Browse(result) => result,
     };
@@ -297,6 +302,9 @@ pub(super) fn query_replied(app: &mut App, conn: &str, reply: QueryReply) {
 /// on `u`. Stepping away from a draft sets it aside, and stepping
 /// forward past the newest hands it back — so a step is never a loss.
 pub(super) fn step_history(app: &mut App, back: bool) {
+    if !app.ensure_sql_tab() {
+        return;
+    }
     let current = app.sql();
     let here = app.active.clone();
     let found = if back {
@@ -313,10 +321,8 @@ pub(super) fn step_history(app: &mut App, back: bool) {
         return;
     };
 
-    app.editor = EditorState::new(Lines::from(entry.sql.as_str()));
-    // it is no longer something adit wrote, so opening a table must not
-    // quietly replace it
-    app.ours = None;
+    // Recalled SQL belongs to the user, even if it began as a preview.
+    app.content = Content::sql(&entry.sql);
     let where_from = if entry.connection == app.active {
         String::new()
     } else {
@@ -334,16 +340,9 @@ impl App {
     ///
     /// A result can arrive after a tab switch. Park it on the original
     /// tab so the rows are there when the user returns.
-    pub(super) fn result_arrived(
-        &mut self,
-        conn: &str,
-        tab: tabs::TabId,
-        r: QueryResult,
-        browse: Option<Box<super::browse::Browse>>,
-    ) {
+    pub(super) fn result_arrived(&mut self, conn: &str, tab: tabs::TabId, r: QueryResult) {
         let note = describe(&r);
         let grid = tabs::Grid {
-            browse,
             widths: draw::column_widths(&r),
             result: r,
             from: conn.to_owned(),
@@ -367,7 +366,7 @@ impl App {
     /// asked for now, belonging to no query and no tab. Labelled with the
     /// connection it was read from, which need not be the editor's.
     pub(super) fn view_arrived(&mut self, conn: &str, r: Result<QueryResult, String>) {
-        if self.browse.is_some() {
+        if self.content.is_browse() {
             self.status = "open a SQL tab to inspect structure or indexes".into();
             return;
         }
@@ -432,14 +431,7 @@ impl App {
     /// The selection goes with it: a row index kept across a clear points
     /// into rows that are gone.
     pub(super) fn clear_grid(&mut self) {
-        self.result = QueryResult::default();
-        self.result_error = None;
-        self.browse = None;
-        self.result_epoch += 1;
-        self.widths.clear();
-        self.col_offset = 0;
-        self.row = 0;
-        self.row_offset = 0;
+        self.put_grid(tabs::Grid::default());
     }
 }
 
@@ -458,12 +450,15 @@ const TRIGGER_LEN: usize = 2;
 /// qualifier opens it immediately, since after `alias.` there is exactly
 /// one useful answer and no reason to wait for two more characters.
 pub(super) fn after_typing(app: &mut App, tx: &mpsc::Sender<Msg>) {
-    if app.editor.mode != edtui::EditorMode::Insert {
+    let Some(tab) = app.content.as_sql() else {
+        return;
+    };
+    if tab.editor.mode != EditorMode::Insert {
         app.menu = None;
         return;
     }
     let text = app.sql();
-    let cursor = complete::offset_of(&text, app.editor.cursor.row, app.editor.cursor.col);
+    let cursor = complete::offset_of(&text, tab.editor.cursor.row, tab.editor.cursor.col);
     let Some(ctx) = complete::context(&text, cursor) else {
         app.menu = None;
         return;
@@ -482,8 +477,11 @@ pub(super) fn after_typing(app: &mut App, tx: &mpsc::Sender<Msg>) {
 /// needs columns adit does not have yet opens with what it does have and
 /// fills in when the reply lands.
 pub(super) fn open_menu(app: &mut App, tx: &mpsc::Sender<Msg>) {
+    let Some(tab) = app.content.as_sql() else {
+        return;
+    };
     let text = app.sql();
-    let cursor = complete::offset_of(&text, app.editor.cursor.row, app.editor.cursor.col);
+    let cursor = complete::offset_of(&text, tab.editor.cursor.row, tab.editor.cursor.col);
     let Some(ctx) = complete::context(&text, cursor) else {
         app.menu = None;
         return;
@@ -527,9 +525,12 @@ pub(super) fn refresh_menu(app: &mut App) {
     let Some(menu) = app.menu.as_ref() else {
         return;
     };
+    let Some(tab) = app.content.as_sql() else {
+        return;
+    };
     let (prefix, replace_from) = (menu.prefix.clone(), menu.replace_from);
     let text = app.sql();
-    let cursor = complete::offset_of(&text, app.editor.cursor.row, app.editor.cursor.col);
+    let cursor = complete::offset_of(&text, tab.editor.cursor.row, tab.editor.cursor.col);
     let Some(ctx) = complete::context(&text, cursor) else {
         return;
     };
@@ -575,8 +576,11 @@ pub(super) fn accept_completion(app: &mut App) {
         return;
     };
     let text = app.sql();
+    let Some(tab) = app.content.as_sql_mut() else {
+        return;
+    };
     let chars: Vec<char> = text.chars().collect();
-    let cursor = complete::offset_of(&text, app.editor.cursor.row, app.editor.cursor.col);
+    let cursor = complete::offset_of(&text, tab.editor.cursor.row, tab.editor.cursor.col);
     let from = menu.replace_from.min(chars.len());
     let to = cursor.max(from).min(chars.len());
 
@@ -586,6 +590,6 @@ pub(super) fn accept_completion(app: &mut App) {
 
     let at = from + choice.chars().count();
     let (row, col) = complete::position_of(&next, at);
-    app.editor.lines = Lines::from(next.as_str());
-    app.editor.cursor = edtui::Index2::new(row, col);
+    tab.editor.lines = Lines::from(next.as_str());
+    tab.editor.cursor = edtui::Index2::new(row, col);
 }
