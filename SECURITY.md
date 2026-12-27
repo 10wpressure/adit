@@ -2,7 +2,11 @@
 
 ## Reporting a vulnerability
 
-Ask the maintainer for a private security contact.
+Open [Adit’s Security tab](https://github.com/10wpressure/adit/security)
+and select **Report a vulnerability** to send a private report.
+If the button is unavailable, open an issue asking only for a private
+security contact. Keep all details out of issues and pull requests.
+
 Please keep the report private while we investigate. I will acknowledge
 it within a week.
 
