@@ -58,6 +58,29 @@ ADIT_FUZZ_SEED=42 cargo test --locked --features dev --lib fuzz_sql_statement_bo
 When a case fails, reduce the reported input and add it as an ordinary
 regression test.
 
+## Release process
+
+Use a patch release for fixes and a minor release for new features during
+0.x development. Call out breaking changes in the release notes. Update
+`Cargo.toml` and `Cargo.lock` together through a pull request.
+
+From a clean, current `master` with green CI, run the packaging checks
+below and confirm the version matches the release. Create a signed tag
+only when ready to release. The commands for 0.1.0 are shown below.
+
+```sh
+git tag -s v0.1.0 -m "Adit v0.1.0"
+git verify-tag v0.1.0
+git push origin refs/tags/v0.1.0
+```
+
+The [release workflow](.github/workflows/release.yml) checks the version,
+builds both CLI archives, verifies their contents and drafts a GitHub
+Release with `SHA256SUMS`. Check the downloaded archives and edit the
+draft notes. Publish the crate manually from the same commit, verify
+the registry version, then publish the GitHub Release. Keep registry
+credentials out of the repository and workflows.
+
 ## Publishing to crates.io
 
 The package is `adit-db`. The CLI and library are both named `adit`.
@@ -72,7 +95,9 @@ cargo publish --dry-run --locked --registry crates-io
 
 For the first release, verify your email on [crates.io](https://crates.io/me)
 and create a [short-lived token](https://crates.io/settings/tokens) with
-permission to publish a new crate. Enter it at the `cargo login` prompt.
+`publish-new` permission scoped to `adit-db`. For later releases, use
+`publish-update` for that crate. Enter the token at the
+`cargo login --registry crates-io` prompt.
 When ready to publish, run `cargo publish --locked --registry crates-io`.
 Each release needs a new version. See the [Cargo publishing guide](https://doc.rust-lang.org/cargo/reference/publishing.html).
 
