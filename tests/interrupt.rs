@@ -145,27 +145,43 @@ fn exits(child: &mut std::process::Child, what: &str) -> std::process::ExitStatu
 /// while the pipe stayed open, `^C` ended nothing.
 #[test]
 fn a_query_waiting_on_stdin_still_ends_on_a_signal() {
+    use std::io::Write;
+
     let dir = std::env::temp_dir().join(format!("adit-stdin-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     config_in(&dir, &dir.join("unused"));
 
+    // Only the child reads. Once the byte is gone it has entered read_to_string
+    // with signal handling installed. Keep the writer open so it still needs EOF.
+    let (reader, mut writer) = std::io::pipe().expect("stdin pipe");
+    writer.write_all(b" ").expect("stdin marker");
     let mut adit = Command::new(env!("CARGO_BIN_EXE_adit"))
         .args(["query", "-p", "hang", "--file", "-"])
         .env("XDG_CONFIG_HOME", &dir)
-        .stdin(Stdio::piped())
+        .stdin(reader.try_clone().expect("child stdin"))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("adit");
-    // held, never written and never closed
-    let _stdin = adit.stdin.take();
-    // nothing here says adit is waiting yet, and a signal before `main`
-    // has run takes the default; a fresh debug build under a busy test run
-    // can take more than half a second to get there
-    std::thread::sleep(Duration::from_secs(2));
-
-    let pid = Pid::from_raw(i32::try_from(adit.id()).expect("a pid")).expect("not zero");
-    kill_process(pid, Signal::INT).expect("signal adit");
+    let until = Instant::now() + Duration::from_secs(10);
+    let signal = loop {
+        match rustix::io::ioctl_fionread(&reader) {
+            Ok(0) => {
+                let pid =
+                    Pid::from_raw(i32::try_from(adit.id()).expect("a pid")).expect("not zero");
+                break kill_process(pid, Signal::INT).map_err(std::io::Error::from);
+            }
+            Ok(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+            Ok(_) => break Err(std::io::Error::other("timed out waiting for stdin read")),
+            Err(err) => break Err(err.into()),
+        }
+    };
+    if let Err(err) = signal {
+        let _ = adit.kill();
+        let status = adit.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        panic!("could not signal child waiting on stdin: {err}, {status:?}");
+    }
     let status = exits(&mut adit, "stdin held open");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(status.code(), Some(130), "{status:?}");
