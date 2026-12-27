@@ -74,7 +74,7 @@ pub async fn query_check() -> Result<()> {
     report("batch", batch().await, &mut failures);
     report("database", query_database().await, &mut failures);
     report("one conn", one_connection().await, &mut failures);
-    report("TUI session", tui_sessions().await, &mut failures);
+    report("TUI session", Box::pin(tui_sessions()).await, &mut failures);
     report("routines", routines().await, &mut failures);
     report("bodies", bodies().await, &mut failures);
     report("catalog", catalog().await, &mut failures);

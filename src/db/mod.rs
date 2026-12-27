@@ -145,6 +145,59 @@ impl Budget {
 /// Client-side deadline. We cancel and kill when this elapses.
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Checkout, transaction setup and execution share one client deadline.
+/// Cleanup (backend cancellation and rollback) can outlive it.
+#[derive(Clone, Copy)]
+struct StatementDeadline {
+    end: tokio::time::Instant,
+    limit: Duration,
+}
+
+impl StatementDeadline {
+    fn new(limit: Duration) -> Self {
+        Self {
+            end: tokio::time::Instant::now() + limit,
+            limit,
+        }
+    }
+
+    async fn setup<T>(
+        self,
+        cancel: &CancellationToken,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<Option<T>> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Ok(None),
+            () = tokio::time::sleep_until(self.end) => anyhow::bail!("timed out during SQL setup"),
+            result = work => result.map(Some),
+        }
+    }
+
+    fn check(self) -> Result<()> {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < self.end,
+            "timed out before running the SQL statement"
+        );
+        Ok(())
+    }
+}
+
+// Interrupting BEGIN can leave an open transaction without a transaction handle.
+fn discard_connection(result: &Result<QueryResult>) -> bool {
+    match result {
+        Ok(out) => out.cancelled,
+        Err(err) => !error::server_answered(err),
+    }
+}
+
+fn cancelled() -> QueryResult {
+    QueryResult {
+        cancelled: true,
+        ..Default::default()
+    }
+}
+
 /// Bounded wait for cancelling queries or closing connections on exit.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
@@ -743,7 +796,7 @@ impl SessionState {
                     postgres::PgStatement::Sql(sql),
                     id,
                     cancel,
-                    deadline,
+                    StatementDeadline::new(deadline),
                     Some(*pid),
                 )
                 .await
@@ -752,7 +805,15 @@ impl SessionState {
                 p.query_on(c, sql, id, cancel, deadline).await
             }
             (Db::MySql(m), Pinned::MySql(c, conn_id)) if !m.access().is_read_only() => {
-                m.run(c, sql, id, cancel, deadline, Some(*conn_id)).await
+                m.run(
+                    c,
+                    sql,
+                    id,
+                    cancel,
+                    StatementDeadline::new(deadline),
+                    Some(*conn_id),
+                )
+                .await
             }
             (Db::MySql(m), Pinned::MySql(c, _)) => m.query_on(c, sql, id, cancel, deadline).await,
             (Db::Sqlite(s), Pinned::Sqlite(_)) => {
@@ -1379,6 +1440,71 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn deadline_fixtures() -> Result<[(Db, &'static str); 2]> {
+        let pg = Db::postgres(
+            "postgres://adit:adit@127.0.0.1:15432/adit_dev",
+            Creds::default(),
+            Access::ReadOnly,
+        )
+        .await?;
+        let my = Db::mysql(
+            "mysql://adit:adit@127.0.0.1:13306/adit_dev?ssl-mode=REQUIRED",
+            Creds::default(),
+            Access::ReadOnly,
+        )
+        .await?;
+        Ok([(pg, "SELECT pg_sleep(0.8)"), (my, "SELECT SLEEP(0.8)")])
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the PostgreSQL and MySQL fixtures from mise run up"]
+    async fn pooled_statement_cancel_during_checkout() -> Result<()> {
+        for (db, _) in deadline_fixtures().await? {
+            let mut occupied = Vec::new();
+            for _ in 0..4 {
+                occupied.push(db.session().await?);
+            }
+            let cancel = CancellationToken::new();
+            let query = db.query_cancellable("SELECT 1", "waiting", &cancel, QUERY_TIMEOUT);
+            tokio::pin!(query);
+            tokio::select! {
+                r = &mut query => panic!("finished with a full pool: {r:?}"),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+            cancel.cancel();
+            let out = tokio::time::timeout(Duration::from_secs(1), &mut query).await??;
+            assert!(out.cancelled);
+            drop(occupied);
+            assert_eq!(db.query("SELECT 1").await?.rows[0][0], "1");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the PostgreSQL and MySQL fixtures from mise run up"]
+    async fn pooled_statement_checkout_reduces_execution_time() -> Result<()> {
+        for (db, sql) in deadline_fixtures().await? {
+            let mut occupied = Vec::new();
+            for _ in 0..4 {
+                occupied.push(db.session().await?);
+            }
+            let cancel = CancellationToken::new();
+            let query = db.query_session_cancellable(sql, "late", &cancel, Duration::from_secs(1));
+            let (result, ()) = tokio::join!(query, async {
+                tokio::time::sleep(Duration::from_millis(550)).await;
+                // Leave one more slot for the backend cancellation query.
+                occupied.truncate(2);
+            });
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("timed out after 1s"),
+                "{error:#}"
+            );
+            assert_eq!(db.query("SELECT 1").await?.rows[0][0], "1");
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn cancelling_session_setup_sends_no_sql_and_allows_retry() -> Result<()> {
