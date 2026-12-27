@@ -4,6 +4,9 @@ Start with the [architecture guide](docs/ARCHITECTURE.md) for the query
 path, access policy and session lifecycle. For security issues, follow
 [private reporting instructions](SECURITY.md).
 
+For [CLI changes](AGENTS.md#cli-changes), check the agent skill and examples
+against the updated behavior.
+
 ## Local checks
 
 The minimum Rust version is set in [Cargo.toml](Cargo.toml).
