@@ -4,7 +4,7 @@
 //! identifier quoting and TLS handling.
 
 use super::access::{Access, MYSQL_SESSION_READ_ONLY};
-use super::{QueryResult, Relation};
+use super::{QueryResult, Relation, StatementDeadline, cancelled};
 use anyhow::{Context, Result};
 use sqlx::{
     AssertSqlSafe, Connection, Executor, MySql, MySqlConnection, Row, SqlSafeStr, Statement,
@@ -185,9 +185,15 @@ impl MySqlDb {
         cancel: &CancellationToken,
         deadline: Duration,
     ) -> Result<QueryResult> {
-        let mut conn = self.acquire(deadline).await?;
-        self.query_on(&mut conn, sql, query_id, cancel, deadline)
-            .await
+        let budget = StatementDeadline::new(deadline);
+        let Some(mut conn) = budget.setup(cancel, self.acquire(deadline)).await? else {
+            return Ok(cancelled());
+        };
+        let result = self.execute(&mut conn, sql, query_id, cancel, budget).await;
+        if super::discard_connection(&result) {
+            conn.close_on_drop();
+        }
+        result
     }
 
     /// A connection of the pool's own, for statements that must all run on
@@ -213,28 +219,50 @@ impl MySqlDb {
         cancel: &CancellationToken,
         deadline: Duration,
     ) -> Result<QueryResult> {
+        self.execute(
+            conn,
+            sql,
+            query_id,
+            cancel,
+            StatementDeadline::new(deadline),
+        )
+        .await
+    }
+
+    async fn execute(
+        &self,
+        conn: &mut MySqlConnection,
+        sql: &str,
+        query_id: &str,
+        cancel: &CancellationToken,
+        deadline: StatementDeadline,
+    ) -> Result<QueryResult> {
         if cancel.is_cancelled() {
-            return Ok(QueryResult {
-                cancelled: true,
-                ..Default::default()
-            });
+            return Ok(cancelled());
         }
 
         if !self.access.is_read_only() {
             return self.run(conn, sql, query_id, cancel, deadline, None).await;
         }
 
-        // re-sent for every statement rather than once per connection: the
-        // user's own SQL may run SET SESSION TRANSACTION READ WRITE, and
-        // that would otherwise stay on this pooled connection
-        sqlx::raw_sql(MYSQL_SESSION_READ_ONLY)
-            .execute(&mut *conn)
-            .await
-            .context("entering read-only mode")?;
-        // the plain BEGIN inherits the session's access mode; it adds the
-        // refusal of SET TRANSACTION READ WRITE while a statement is in
-        // flight, which the session setting alone does not give
-        let mut tx = conn.begin().await.context("starting a transaction")?;
+        let Some(mut tx) = deadline
+            .setup(cancel, async {
+                // re-sent for every statement rather than once per connection: the
+                // user's own SQL may run SET SESSION TRANSACTION READ WRITE, and
+                // that would otherwise stay on this pooled connection
+                sqlx::raw_sql(MYSQL_SESSION_READ_ONLY)
+                    .execute(&mut *conn)
+                    .await
+                    .context("entering read-only mode")?;
+                // the plain BEGIN inherits the session's access mode; it adds the
+                // refusal of SET TRANSACTION READ WRITE while a statement is in
+                // flight, which the session setting alone does not give
+                conn.begin().await.context("starting a transaction")
+            })
+            .await?
+        else {
+            return Ok(cancelled());
+        };
         let out = self
             .run(&mut tx, sql, query_id, cancel, deadline, None)
             .await;
@@ -250,18 +278,28 @@ impl MySqlDb {
         sql: &str,
         query_id: &str,
         cancel: &CancellationToken,
-        deadline: Duration,
+        deadline: StatementDeadline,
         conn_id: Option<u64>,
     ) -> Result<QueryResult> {
         // MySQL kills by connection id, so read it from the connection we
         // are about to run on
-        let conn_id = match conn_id {
-            Some(id) => id,
-            None => sqlx::query_scalar("SELECT CONNECTION_ID()")
-                .fetch_one(&mut *conn)
-                .await
-                .context("reading connection id")?,
+        let conn_id = if let Some(id) = conn_id {
+            id
+        } else {
+            let Some(id) = deadline
+                .setup(cancel, async {
+                    sqlx::query_scalar("SELECT CONNECTION_ID()")
+                        .fetch_one(&mut *conn)
+                        .await
+                        .context("reading connection id")
+                })
+                .await?
+            else {
+                return Ok(cancelled());
+            };
+            id
         };
+        deadline.check()?;
         // until this returns, `kill` can stop it from outside
         let _held = self.in_flight.hold(query_id, conn_id);
 
@@ -271,6 +309,10 @@ impl MySqlDb {
                 conn.prepare(AssertSqlSafe(format!("EXPLAIN {sql}")).into_sql_str())
                     .await
                     .context(super::error::MariaDbReadOnlyPreflight)?;
+                deadline.check()?;
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
             }
             let prepared = {
                 let mut rows = sqlx::query(AssertSqlSafe(sql.to_owned())).fetch(&mut *conn);
@@ -285,6 +327,7 @@ impl MySqlDb {
                 }
                 r => r.map(|t| (t, false)),
             }
+            .map(Some)
         };
         let taken = tokio::select! {
             biased;
@@ -292,13 +335,13 @@ impl MySqlDb {
                 let cancel_error = self.kill_conn(conn_id).await;
                 return Ok(QueryResult { cancelled: true, cancel_error, ..Default::default() });
             }
-            r = tokio::time::timeout(deadline, read) => {
+            r = tokio::time::timeout_at(deadline.end, read) => {
                 let Ok(taken) = r else {
                     // a timeout leaves the statement running server-side
                     let why = self.kill_conn(conn_id).await;
                     anyhow::bail!(
                         "timed out after {}s{}",
-                        deadline.as_secs(),
+                        deadline.limit.as_secs(),
                         why.map_or_else(String::new, |w| format!("; {w}"))
                     )
                 };
@@ -306,7 +349,9 @@ impl MySqlDb {
             },
         };
 
-        let (taken, as_text) = taken;
+        let Some((taken, as_text)) = taken else {
+            return Ok(cancelled());
+        };
         let mut out = taken.out;
         // a statement the server would not prepare has no columns to find
         // by preparing it again

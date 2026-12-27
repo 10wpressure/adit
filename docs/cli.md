@@ -103,7 +103,10 @@ printf '%s\n' 'select id, total from orders order by id' | adit query -p shop --
 ```
 
 `--timeout` sets the deadline per statement in whole seconds from 1 to
-2,147,483. The default is 30 seconds. A custom timeout also changes the
+2,147,483. The default is 30 seconds. For a single query with the default
+timeout, PostgreSQL and MySQL (including MariaDB) count pool checkout
+and read-only setup against that same budget. Cancellation and rollback
+can take additional time. A custom timeout also changes the
 server limit on remote engines. MySQL applies its limit to read-only
 SELECT statements outside stored programs. A client timeout can leave
 the outcome of a remote operation unknown. Check the database before

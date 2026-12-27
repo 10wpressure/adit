@@ -129,6 +129,8 @@ jobs:
         run: ./target/debug/adit --query-check
       - name: read-only table paging in the terminal
         run: cargo test --lib browse_postgres_pages -- --ignored
+      - name: pooled query cancellation and deadlines
+        run: cargo test --lib pooled_statement_ -- --ignored
       - name: SQLite, which needs no server
         env:
           XDG_CONFIG_HOME: ${{ github.workspace }}/dev/xdg

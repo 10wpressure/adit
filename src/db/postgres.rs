@@ -4,7 +4,7 @@
 //! values are converted to text here rather than parsed out of a stream.
 
 use super::access::{Access, PG_BEGIN_READ_ONLY};
-use super::{PgPage, QueryResult, Relation, Schema};
+use super::{PgPage, QueryResult, Relation, Schema, StatementDeadline, cancelled};
 use anyhow::{Context, Result};
 use sqlx::{
     AssertSqlSafe, Connection, Executor, PgConnection, Postgres, Row, SqlSafeStr, Statement,
@@ -177,11 +177,28 @@ impl PgDb {
         cancel: &CancellationToken,
         deadline: Duration,
     ) -> Result<QueryResult> {
-        // executing on &Pool would require the sql to be 'static; a checked
-        // out connection does not
-        let mut conn = self.acquire(deadline).await?;
-        self.query_on(&mut conn, sql, query_id, cancel, deadline)
+        self.pooled(PgStatement::Sql(sql), query_id, cancel, deadline)
             .await
+    }
+
+    async fn pooled(
+        &self,
+        statement: PgStatement<'_>,
+        query_id: &str,
+        cancel: &CancellationToken,
+        deadline: Duration,
+    ) -> Result<QueryResult> {
+        let budget = StatementDeadline::new(deadline);
+        let Some(mut conn) = budget.setup(cancel, self.acquire(deadline)).await? else {
+            return Ok(cancelled());
+        };
+        let result = self
+            .execute(&mut conn, statement, query_id, cancel, budget)
+            .await;
+        if super::discard_connection(&result) {
+            conn.close_on_drop();
+        }
+        result
     }
 
     /// A connection of the pool's own, for statements that must all run on
@@ -207,8 +224,14 @@ impl PgDb {
         cancel: &CancellationToken,
         deadline: Duration,
     ) -> Result<QueryResult> {
-        self.execute(conn, PgStatement::Sql(sql), query_id, cancel, deadline)
-            .await
+        self.execute(
+            conn,
+            PgStatement::Sql(sql),
+            query_id,
+            cancel,
+            StatementDeadline::new(deadline),
+        )
+        .await
     }
 
     pub(super) async fn page(
@@ -222,12 +245,7 @@ impl PgDb {
             self.access.is_read_only(),
             "Browse requires read-only access"
         );
-        let mut conn = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Ok(QueryResult { cancelled: true, ..Default::default() }),
-            conn = self.acquire(deadline) => conn?,
-        };
-        self.execute(&mut conn, PgStatement::Page(page), id, cancel, deadline)
+        self.pooled(PgStatement::Page(page), id, cancel, deadline)
             .await
     }
 
@@ -237,13 +255,10 @@ impl PgDb {
         statement: PgStatement<'_>,
         query_id: &str,
         cancel: &CancellationToken,
-        deadline: Duration,
+        deadline: StatementDeadline,
     ) -> Result<QueryResult> {
         if cancel.is_cancelled() {
-            return Ok(QueryResult {
-                cancelled: true,
-                ..Default::default()
-            });
+            return Ok(cancelled());
         }
 
         if !self.access.is_read_only() {
@@ -252,10 +267,16 @@ impl PgDb {
                 .await;
         }
 
-        let mut tx = conn
-            .begin_with(PG_BEGIN_READ_ONLY)
-            .await
-            .context("starting a read-only transaction")?;
+        let Some(mut tx) = deadline
+            .setup(cancel, async {
+                conn.begin_with(PG_BEGIN_READ_ONLY)
+                    .await
+                    .context("starting a read-only transaction")
+            })
+            .await?
+        else {
+            return Ok(cancelled());
+        };
         let out = self
             .run(&mut tx, statement, query_id, cancel, deadline, None)
             .await;
@@ -271,7 +292,7 @@ impl PgDb {
         statement: PgStatement<'_>,
         query_id: &str,
         cancel: &CancellationToken,
-        deadline: Duration,
+        deadline: StatementDeadline,
         pid: Option<i32>,
     ) -> Result<QueryResult> {
         // Postgres identifies a query by the backend serving it, so the id
@@ -279,13 +300,23 @@ impl PgDb {
         // read-only guard this doubles as the first statement of the
         // transaction, which is what freezes its access mode: after it,
         // SET TRANSACTION READ WRITE is refused.
-        let pid = match pid {
-            Some(pid) => pid,
-            None => sqlx::query_scalar("SELECT pg_backend_pid()")
-                .fetch_one(&mut *conn)
-                .await
-                .context("reading backend pid")?,
+        let pid = if let Some(id) = pid {
+            id
+        } else {
+            let Some(id) = deadline
+                .setup(cancel, async {
+                    sqlx::query_scalar("SELECT pg_backend_pid()")
+                        .fetch_one(&mut *conn)
+                        .await
+                        .context("reading backend pid")
+                })
+                .await?
+            else {
+                return Ok(cancelled());
+            };
+            id
         };
+        deadline.check()?;
         // until this returns, `kill` can stop it from outside
         let _held = self.in_flight.hold(query_id, pid);
 
@@ -311,13 +342,13 @@ impl PgDb {
                 let cancel_error = self.cancel_backend(pid).await;
                 return Ok(QueryResult { cancelled: true, cancel_error, ..Default::default() });
             }
-            r = tokio::time::timeout(deadline, read) => {
+            r = tokio::time::timeout_at(deadline.end, read) => {
                 let Ok(taken) = r else {
                     // a timeout leaves the statement running server-side
                     let why = self.cancel_backend(pid).await;
                     anyhow::bail!(
                         "timed out after {}s{}",
-                        deadline.as_secs(),
+                        deadline.limit.as_secs(),
                         why.map_or_else(String::new, |w| format!("; {w}"))
                     )
                 };
