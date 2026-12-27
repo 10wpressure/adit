@@ -1,5 +1,5 @@
 ---
-name: adit-db
+name: adit
 description: Use the adit CLI for read-only SQL investigations on configured profiles. Inspect tables and foreign keys, run bounded queries, and check whether results support a conclusion.
 ---
 
