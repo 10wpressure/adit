@@ -1,6 +1,8 @@
 //! PostgreSQL table pages. The grid and its applied conditions travel together.
-use super::{App, Content, Focus, Msg, Preview, TabAction, draw::display, query, tabs};
-use crate::db::{Db, Equality, NextPage, PageRequest, PageResult, PgPage, QueryResult, SortKey};
+mod draw;
+
+use super::{App, Content, Focus, Msg, Preview, TabAction, query, tabs};
+use crate::db::{Db, Equality, NextPage, PageRequest, PageResult, PgPage, SortKey};
 use crossterm::event::KeyCode;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -15,9 +17,28 @@ struct Conditions {
     order: [(Option<Column>, bool); 2],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Filter,
+    Value,
+    Order,
+    Direction,
+    Then,
+    ThenDirection,
+}
+
+const FIELDS: [Field; 6] = [
+    Field::Filter,
+    Field::Value,
+    Field::Order,
+    Field::Direction,
+    Field::Then,
+    Field::ThenDirection,
+];
+
 struct Draft {
     fields: Conditions,
-    at: usize,
+    at: Field,
 }
 
 #[derive(Clone)]
@@ -31,7 +52,7 @@ struct Pending {
     id: String,
     page: Page,
     // Restore the same editor field on a server-side rejection.
-    cursor: Option<usize>,
+    cursor: Option<Field>,
 }
 
 pub(super) struct Browse {
@@ -137,84 +158,10 @@ pub(super) fn replied(
 impl Browse {
     pub(super) fn paste(&mut self, text: &str) {
         if let Some(draft) = &mut self.draft
-            && draft.at == 1
+            && draft.at == Field::Value
         {
             draft.fields.value.push_str(&super::paste::one_line(text));
         }
-    }
-
-    pub(super) fn summary(&self, result: &QueryResult, row: usize, col: usize) -> String {
-        let table = &self.table;
-        let next = match self.next {
-            NextPage::Unknown => "unknown",
-            NextPage::More => "yes",
-            NextPage::End => "no",
-        };
-        let heading = format!(
-            "{} / {} · read-only · page {} · next {next}",
-            display(&table.connection),
-            display(&table.database),
-            self.applied.offset / PgPage::SIZE + 1
-        );
-        if let Some(d) = &self.draft {
-            let field = |i, text: String| {
-                if i == d.at {
-                    format!("▶ {text} ◀")
-                } else {
-                    text
-                }
-            };
-            let column = |c: &Option<Column>| {
-                c.as_ref().map_or_else(
-                    || "—".into(),
-                    |(n, t)| format!("{} {}", display(n), display(t)),
-                )
-            };
-            let sort = |i: usize| {
-                let (c, desc) = &d.fields.order[i];
-                format!(
-                    "{} {}",
-                    field(2 + i * 2, column(c)),
-                    field(3 + i * 2, if *desc { "DESC".into() } else { "ASC".into() })
-                )
-            };
-            return format!(
-                "{heading}\nFilter  {} = {}\nOrder   {}\nThen    {}\nTab move · ←/→ choose · Ctrl+U clear value · Enter apply · Esc back",
-                field(0, column(&d.fields.filter)),
-                field(1, format!("{:?}", d.fields.value)),
-                sort(0),
-                sort(1)
-            );
-        }
-        let binds = display(self.applied.request.bindings());
-        let hint = if self.applied.fields.order[0].0.is_none() {
-            "Unordered · f to choose server order before paging"
-        } else {
-            "Ties or live changes can shift rows · deep OFFSET costs more"
-        };
-        let detail =
-            result
-                .rows
-                .get(row)
-                .and_then(|r| r.get(col))
-                .map_or_else(String::new, |value| {
-                    let cell = (row, col);
-                    if result.is_null(row, col) {
-                        "SQL NULL".into()
-                    } else if result.unreadable.contains(&cell) {
-                        "unreadable".into()
-                    } else if result.not_text.contains(&cell) {
-                        "invalid UTF-8".into()
-                    } else if result.truncated_cells.contains(&cell) {
-                        "truncated".into()
-                    } else {
-                        format!("{value:?}")
-                    }
-                });
-        format!(
-            "{heading}\n{}\n{binds}\n{hint}\n{detail}",
-            display(self.applied.request.sql())
-        )
     }
 }
 
@@ -272,6 +219,42 @@ fn cycle(column: &mut Option<Column>, columns: &[Column], right: bool) {
         .cloned();
 }
 
+impl Draft {
+    fn step(&mut self, forward: bool) {
+        let i = FIELDS
+            .iter()
+            .position(|&field| field == self.at)
+            .unwrap_or_default();
+        let n = FIELDS.len();
+        self.at = FIELDS[(i + if forward { 1 } else { n - 1 }) % n];
+    }
+
+    fn edit(&mut self, code: KeyCode, ctrl: bool, columns: &[Column]) {
+        match code {
+            KeyCode::Down | KeyCode::Tab => self.step(true),
+            KeyCode::Up | KeyCode::BackTab => self.step(false),
+            KeyCode::Right | KeyCode::Left => {
+                let right = code == KeyCode::Right;
+                let [first, second] = &mut self.fields.order;
+                match self.at {
+                    Field::Filter => cycle(&mut self.fields.filter, columns, right),
+                    Field::Value => {}
+                    Field::Order => cycle(&mut first.0, columns, right),
+                    Field::Direction => first.1 = !first.1,
+                    Field::Then => cycle(&mut second.0, columns, right),
+                    Field::ThenDirection => second.1 = !second.1,
+                }
+            }
+            KeyCode::Char('u') if ctrl && self.at == Field::Value => self.fields.value.clear(),
+            KeyCode::Backspace if self.at == Field::Value => {
+                self.fields.value.pop();
+            }
+            KeyCode::Char(c) if self.at == Field::Value && !ctrl => self.fields.value.push(c),
+            _ => {}
+        }
+    }
+}
+
 pub(super) fn key(app: &mut App, tx: &mpsc::Sender<Msg>, code: KeyCode, ctrl: bool) {
     let Content::Browse(page) = &mut app.content else {
         return;
@@ -290,33 +273,11 @@ pub(super) fn key(app: &mut App, tx: &mpsc::Sender<Msg>, code: KeyCode, ctrl: bo
                 app.status.clear();
                 return;
             }
-            KeyCode::Down | KeyCode::Tab => d.at = (d.at + 1) % 6,
-            KeyCode::Up | KeyCode::BackTab => d.at = (d.at + 5) % 6,
-            KeyCode::Right | KeyCode::Left => {
-                let right = code == KeyCode::Right;
-                match d.at {
-                    0 => cycle(&mut d.fields.filter, &app.result.columns, right),
-                    2 | 4 => cycle(
-                        &mut d.fields.order[d.at / 2 - 1].0,
-                        &app.result.columns,
-                        right,
-                    ),
-                    3 | 5 => {
-                        let desc = &mut d.fields.order[d.at / 2 - 1].1;
-                        *desc = !*desc;
-                    }
-                    _ => {}
-                }
+            KeyCode::Enter => {}
+            _ => {
+                d.edit(code, ctrl, &app.result.columns);
+                return;
             }
-            KeyCode::Char('u') if ctrl && d.at == 1 => d.fields.value.clear(),
-            KeyCode::Backspace if d.at == 1 => {
-                d.fields.value.pop();
-            }
-            KeyCode::Char(c) if d.at == 1 && !ctrl => d.fields.value.push(c),
-            _ => {}
-        }
-        if code != KeyCode::Enter {
-            return;
         }
         (d.fields.clone(), 0)
     } else {
@@ -325,7 +286,11 @@ pub(super) fn key(app: &mut App, tx: &mpsc::Sender<Msg>, code: KeyCode, ctrl: bo
             KeyCode::Char('f') => {
                 page.draft = Some(Draft {
                     fields: page.applied.fields.clone(),
-                    at: usize::from(page.applied.fields.filter.is_some()),
+                    at: if page.applied.fields.filter.is_some() {
+                        Field::Value
+                    } else {
+                        Field::Filter
+                    },
                 });
                 app.status.clear();
                 return;

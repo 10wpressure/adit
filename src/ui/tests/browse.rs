@@ -227,7 +227,20 @@ async fn browse_lookahead_and_cell_caveats_follow_source_rows() {
     assert_eq!(yank_target(&a), Some(("cell", "NULL".into(), false)));
     press(&mut a, "j");
     assert!(render(&mut a, 120, 25).contains("unreadable"));
-    press(&mut a, "jj");
+    press(&mut a, "j");
+    assert!(
+        a.content
+            .page()
+            .summary(&a.result, a.row, 0)
+            .ends_with("invalid UTF-8")
+    );
+    press(&mut a, "j");
+    assert!(
+        a.content
+            .page()
+            .summary(&a.result, a.row, 0)
+            .ends_with("truncated")
+    );
     assert_eq!(selected_row(&a), Some(("NULL".into(), 1)));
     press(&mut a, "Gr");
     let mut capped = grid("short");
@@ -243,6 +256,67 @@ async fn browse_lookahead_and_cell_caveats_follow_source_rows() {
     assert_eq!(a.sql(), "select 42");
     press(&mut a, " 2");
     assert_eq!(selected_cell(&a), Some("short"));
+}
+
+#[tokio::test]
+async fn browse_field_navigation_wraps_and_only_value_accepts_text() {
+    let mut a = table(Db::postgres_offline("adit_dev"), "snapshots");
+    browse_rows(&mut a);
+    let summary = |a: &App| a.content.page().summary(&a.result, 0, 0);
+    let (tx, _rx) = mpsc::channel(8);
+    press(&mut a, "f");
+    keys::handle_paste(&mut a, "ignored", &tx);
+    press_keys(
+        &mut a,
+        &[KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)],
+    );
+    arrow(&mut a);
+    assert!(summary(&a).contains("Then    — ▶ DESC ◀"));
+    press_keys(&mut a, &[KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)]);
+    arrow(&mut a);
+    assert!(summary(&a).contains("Then    ▶ symbol TEXT ◀ DESC"));
+    press(&mut a, "\t\t");
+    assert!(summary(&a).contains("Filter  ▶ — ◀"));
+    arrow(&mut a);
+    press_keys(&mut a, &[KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)]);
+    assert!(!press(&mut a, "q й"));
+    keys::handle_paste(&mut a, "乙\r\n\"x\"\x1b\n", &tx);
+    assert!(summary(&a).contains(r#"▶ "q й乙 \"x\"\u{1b}" ◀"#));
+    press_keys(&mut a, &[key('u', true)]);
+    press(&mut a, "BTC\t");
+    arrow(&mut a);
+    assert!(summary(&a).contains("Order   ▶ symbol TEXT ◀ ASC"));
+    press(&mut a, "\t");
+    arrow(&mut a);
+    assert!(summary(&a).contains("Order   symbol TEXT ▶ DESC ◀"));
+    press_keys(&mut a, &[key('u', true)]);
+    assert!(summary(&a).contains(r#"Filter  symbol TEXT = "BTC""#));
+    press(&mut a, "\x1bf");
+    assert!(summary(&a).contains(r#"Filter  ▶ — ◀ = """#));
+    assert!(summary(&a).contains("Then    — ASC"));
+}
+
+#[tokio::test]
+async fn browse_unsupported_filter_keeps_the_draft_and_last_page() {
+    let mut a = table(Db::postgres_offline("adit_dev"), "snapshots");
+    press(&mut a, "b");
+    let mut rows = grid("{}");
+    rows.columns[0] = ("doc\nname".into(), "JSONB".into());
+    let msg = pending(&mut a, Ok(rows));
+    apply_t(&mut a, msg);
+    press(&mut a, "f");
+    arrow(&mut a);
+    press(&mut a, "\tbad\r");
+    assert!(a.running.is_none() && a.status.contains("cannot filter JSONB"));
+    assert!(
+        a.content
+            .page()
+            .summary(&a.result, 0, 0)
+            .contains(r#"doc\nname JSONB = ▶ "bad" ◀"#)
+    );
+    press(&mut a, "\x1b");
+    assert!(!a.editing_browse() && a.status.is_empty());
+    assert_eq!(selected_cell(&a), Some("{}"));
 }
 
 #[tokio::test]
