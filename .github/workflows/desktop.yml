@@ -1,0 +1,32 @@
+name: desktop
+
+on:
+  pull_request:
+    paths: &desktop-inputs
+      - 'src/**'
+      - 'assets/**'
+      - 'docs/config.example.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - '.cargo/**'
+      - '.github/workflows/desktop.yml'
+  push:
+    branches: [master]
+    paths: *desktop-inputs
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: macos-15
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --features gui --bin adit-gui

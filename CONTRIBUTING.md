@@ -29,8 +29,12 @@ cargo test --all-features
 
 For adapter or SQL changes, run `mise run full-check` with Docker.
 It includes the [database fixtures and MariaDB regressions](dev/README.md).
-On macOS, run `cargo run --features gui --bin adit-gui` to test desktop
-changes with a local profile.
+On macOS, run `cargo test --locked --features gui --bin adit-gui` for the
+desktop tests. These run without opening a window or loading profiles.
+Wait for the [desktop check](.github/workflows/desktop.yml) on PRs that
+change Rust sources, assets, the example config, build inputs or the
+workflow itself. Other PRs skip it. For manual testing, run
+`cargo run --features gui --bin adit-gui` with a local profile.
 
 `mise run hooks` installs a pre-commit hook for the fast checks.
 `mise run install-on-commit` installs an optional post-commit hook that
