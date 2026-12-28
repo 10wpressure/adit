@@ -5,8 +5,9 @@ use adit::{
     db::SHUTDOWN_GRACE,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, StyledExt as _, Theme, ThemeMode,
+    ActiveTheme as _, Icon, IconName, StyledExt as _, Theme, ThemeMode, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    dialog::DialogFooter,
 };
 use gpui_kit::{
     self as gpui, AppContext as _, Context, Entity, IntoElement, KeyBinding, Menu, MenuItem,
@@ -71,7 +72,6 @@ pub(super) fn run() -> anyhow::Result<()> {
                 KeyBinding::new("cmd-c", CopyCells, Some("AditGrid")),
                 KeyBinding::new("cmd-q", Quit, None),
             ]);
-            cx.on_action(|_: &Quit, cx| cx.quit());
             cx.set_menus([Menu::new("Adit").items([MenuItem::action("Quit Adit", Quit)])]);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -81,14 +81,16 @@ pub(super) fn run() -> anyhow::Result<()> {
             .detach();
             let window = gpui::open_window(WindowOptions::default(), cx, |window, cx| {
                 window.set_window_title("Adit");
-                cx.new(|_| Desktop {
+                let desktop = cx.new(|_| Desktop {
                     profiles,
                     sheets: HashMap::new(),
                     active: None,
                     catalog: None,
                     worker: app_worker,
                     message,
-                })
+                });
+                Desktop::handle_quit(&desktop, window, cx);
+                desktop
             });
             cx.spawn(async move |cx| {
                 if let Err(e) = window.await {
@@ -148,7 +150,84 @@ struct Desktop {
     message: String,
 }
 
+pub(super) fn confirm_discard(
+    window: &mut Window,
+    cx: &mut gpui::App,
+    title: String,
+    detail: &'static str,
+    label: &'static str,
+    discard: impl Fn(&mut Window, &mut gpui::App) + Clone + 'static,
+) {
+    window.open_dialog(cx, move |dialog, _, _| {
+        let discard = discard.clone();
+        // Only explicit activation of the destructive button may discard SQL.
+        dialog
+            .centered()
+            .close_button(false)
+            .title(title.clone())
+            .child(detail)
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("cancel")
+                            .primary()
+                            .label("Cancel")
+                            .on_click(|_, w, cx| w.close_dialog(cx)),
+                    )
+                    .child(Button::new("discard").danger().label(label).on_click(
+                        move |_, w, cx| {
+                            w.close_dialog(cx);
+                            discard(w, cx);
+                        },
+                    )),
+            )
+    });
+}
+
 impl Desktop {
+    fn handle_quit(desktop: &Entity<Self>, window: &Window, cx: &mut gpui::App) {
+        let view = desktop.downgrade();
+        let should_close = move |w: &mut Window, cx: &mut gpui::App| {
+            view.update(cx, |this, cx| this.should_close(w, cx))
+                .unwrap_or(false)
+        };
+        window.on_window_should_close(cx, should_close.clone());
+        let handle = window.window_handle();
+        cx.on_action(move |_: &Quit, cx| {
+            // The key binding can dispatch while the window is still borrowed.
+            let should_close = should_close.clone();
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, w, cx| {
+                    if should_close(w, cx) {
+                        w.remove_window();
+                    }
+                });
+            });
+        });
+    }
+
+    fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if window.has_active_dialog(cx) {
+            return false;
+        }
+        if !self
+            .sheets
+            .values()
+            .any(|sheet| sheet.read(cx).has_drafts(cx))
+        {
+            return true;
+        }
+        confirm_discard(
+            window,
+            cx,
+            "Discard worksheet drafts and quit Adit?".into(),
+            "Quitting discards all worksheet drafts and results across all profiles.",
+            "Discard and Quit",
+            |w, _| w.remove_window(),
+        );
+        false
+    }
+
     fn theme_switch(cx: &mut Context<Self>) -> Button {
         let (next, icon, label) = if cx.theme().is_dark() {
             (ThemeMode::Light, IconName::Sun, "Use light theme")

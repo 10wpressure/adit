@@ -1,5 +1,5 @@
 use super::{
-    desktop::{CopyCells, NewWorksheet, RunSql, Worker},
+    desktop::{CopyCells, NewWorksheet, RunSql, Worker, confirm_discard},
     grid::Grid,
     tabs::Tab,
 };
@@ -17,8 +17,8 @@ use gpui_kit::component::{
     table::{DataTable, TableState},
 };
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, EntityId, IntoElement, PromptLevel, Render,
-    ScrollHandle, SharedString, Window, div, prelude::*, px, uniform_list,
+    AppContext as _, ClipboardItem, Context, Entity, EntityId, IntoElement, Render, ScrollHandle,
+    SharedString, Window, div, prelude::*, px, uniform_list,
 };
 use std::{future::Future, ops::Range, sync::Arc, time::Instant};
 
@@ -202,22 +202,25 @@ impl Worksheet {
         self.select(self.tabs.len() - 1, w, cx);
     }
 
+    pub fn has_drafts(&self, cx: &gpui_kit::App) -> bool {
+        self.tabs.iter().any(|tab| tab.has_draft(cx))
+    }
+
     fn close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let tab = &self.tabs[self.active];
         if let Some(editor) = &tab.editor
-            && editor.read(cx).text().len() > 0
+            && tab.has_draft(cx)
         {
             let id = editor.entity_id();
-            let answer = w.prompt(
-                PromptLevel::Warning,
-                &format!("Discard {}?", tab.title),
-                Some("Closing this worksheet discards its SQL and results."),
-                &["Cancel", "Discard"],
+            let this = cx.weak_entity();
+            confirm_discard(
+                w,
                 cx,
-            );
-            cx.spawn_in(w, async move |this, cx| {
-                if matches!(answer.await, Ok(1)) {
-                    let _ = this.update_in(cx, |this, w, cx| {
+                format!("Discard {}?", tab.title),
+                "Closing this worksheet discards its SQL and results.",
+                "Discard",
+                move |w, cx| {
+                    let _ = this.update(cx, |this, cx| {
                         if this.tabs[this.active]
                             .editor
                             .as_ref()
@@ -226,9 +229,8 @@ impl Worksheet {
                             this.remove_active(w, cx);
                         }
                     });
-                }
-            })
-            .detach();
+                },
+            );
         } else {
             self.remove_active(w, cx);
         }

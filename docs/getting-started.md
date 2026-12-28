@@ -110,7 +110,9 @@ and run `adit-gui` to open a configured profile.
 
 Each profile opens read-only. Use **+** or ⌘T in a worksheet to open another
 draft. Press ⌘Enter to run the selection or the entire worksheet. Each tab
-keeps its draft and results together until you close it or quit Adit.
+keeps its draft and results in memory. If any worksheet contains SQL,
+quitting or closing the window asks for confirmation, even when the
+worksheet belongs to a different profile. Choose **Cancel** to keep working.
 
 Click a table to open a reusable preview. **Previous** and **Next** move
 through 200 rows at a time. Click a preview header to cycle through
