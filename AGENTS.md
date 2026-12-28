@@ -10,6 +10,9 @@ commits and pull requests. Sign commits with GPG and use Conventional Commits.
 
 Push the branch and open a pull request against `master`. Wait for
 `check`, `licenses`, `msrv` and `databases` on the latest revision.
+For changes to Rust sources, assets, the example config or build inputs,
+also wait for the macOS `desktop` check. Run it locally on macOS with
+`cargo test --locked --features gui --bin adit-gui`.
 Use a merge commit to retain the original signatures. Verify the merge on
 `master`, then remove the merged branch. Keep releases separate from merges.
 
