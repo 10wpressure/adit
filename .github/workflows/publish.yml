@@ -19,8 +19,34 @@ concurrency:
   group: publish-adit-db
 
 jobs:
-  verify:
+  # GitHub only lists drafts for callers with push access. Read metadata
+  # here without checking out code or running any artifact.
+  metadata:
     if: github.repository == '10wpressure/adit' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      release: ${{ steps.snapshot.outputs.release }}
+    steps:
+      - name: Identify the release and its asset digests
+        id: snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          release=$(gh release view "$TAG" --json databaseId,tagName,isDraft,assets |
+            jq -ce --arg tag "$TAG" --argjson publish "$PUBLISH" '
+              select(.tagName == $tag and (.isDraft or ($publish | not))) |
+              {databaseId, isDraft, assets: [.assets[] | {name, digest, state}]}')
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: metadata
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -41,9 +67,34 @@ jobs:
           sha=$(gh api "$repo/git/tags/$tag" |
             jq -er --arg tag "$TAG" 'select(.verification.verified and .tag == $tag and .object.type == "commit") | .object.sha')
           test "$(gh api "$repo/compare/$sha...$GITHUB_SHA" --jq '.merge_base_commit.sha')" = "$sha"
-          gh api "$repo/actions/workflows/release.yml/runs?event=push&head_sha=$sha&status=success" |
-            jq -e --arg tag "$TAG" 'any(.workflow_runs[]; .head_branch == $tag)'
+          run_id=$(gh api "$repo/actions/workflows/release.yml/runs?event=push&head_sha=$sha&status=success" |
+            jq -er --arg tag "$TAG" 'first(.workflow_runs[] | select(.head_branch == $tag) | .id)')
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: fromJSON(needs.metadata.outputs.release).isDraft
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.tag.outputs.run_id }}
+          pattern: adit-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/build
+      - name: Match both archives and the checksum file to the release build
+        if: fromJSON(needs.metadata.outputs.release).isDraft
+        env:
+          RELEASE: ${{ needs.metadata.outputs.release }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/build"
+          files=(adit-aarch64-apple-darwin.tar.gz adit-x86_64-unknown-linux-gnu.tar.gz)
+          sha256sum "${files[@]}" > SHA256SUMS
+          jq -e '.assets | length == 3' <<< "$RELEASE"
+          for file in "${files[@]}" SHA256SUMS; do
+            hash=$(sha256sum "$file")
+            jq -e --arg name "$file" --arg digest "sha256:${hash%% *}" '
+              any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)
+            ' <<< "$RELEASE"
+          done
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.tag.outputs.sha }}
@@ -85,7 +136,7 @@ jobs:
 
   release:
     if: inputs.publish
-    needs: [verify, registry]
+    needs: [metadata, verify, registry]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -96,8 +147,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
           SHA: ${{ needs.verify.outputs.sha }}
+          RELEASE: ${{ needs.metadata.outputs.release }}
         run: |
           tag=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.sha')
           test "$(gh api "repos/$GH_REPO/git/tags/$tag" --jq '.object.sha')" = "$SHA"
-          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
-          gh release edit "$TAG" --draft=false
+          id=$(jq -er .databaseId <<< "$RELEASE")
+          gh api "repos/$GH_REPO/releases/$id" |
+            jq -e --arg tag "$TAG" --argjson release "$RELEASE" '
+              .draft and .tag_name == $tag and
+              ([.assets[] | {name, digest, state}] | sort_by(.name)) == ($release.assets | sort_by(.name))'
+          gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false --silent
