@@ -88,14 +88,19 @@ draft notes before starting publication.
 Run [Publish Adit](https://github.com/10wpressure/adit/actions/workflows/publish.yml)
 from `master`. Enter the signed tag, for example `v0.1.0`. Leave the publish
 box unchecked to verify the package and test authentication without
-uploading anything. This also works with an already published version.
+uploading anything. For a draft, verification compares the two archives
+and `SHA256SUMS` with the signed tag’s successful build. A dry run on a
+public version skips the draft check so expired artifacts do not block it.
 
 For a new version, review the draft and the files listed by
 `cargo package --list --locked` on the tagged commit. Run the workflow
 with the publish box checked to publish `adit-db` and then make the GitHub
-draft public. The CLI and library are both named `adit`. If only the final step fails,
-verify the version on crates.io and publish the matching draft on GitHub
-without repeating the upload.
+draft public. The CLI and library are both named `adit`.
+
+If the upload succeeds and the final step fails, confirm the version on
+crates.io. Check the signed tag and restore any missing or changed assets
+from that build. Run verification with publishing unchecked, then publish
+the matching draft on GitHub without repeating the registry upload.
 
 [Trusted Publishing](https://crates.io/docs/trusted-publishing) links
 `adit-db` to `10wpressure/adit`, workflow `publish.yml`, and the
