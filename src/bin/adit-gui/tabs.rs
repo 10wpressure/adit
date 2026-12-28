@@ -31,6 +31,12 @@ impl Tab {
         }
     }
 
+    pub fn has_draft(&self, cx: &App) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|editor| editor.read(cx).text().len() > 0)
+    }
+
     pub fn open_preview(tabs: &mut Vec<Self>, title: String) -> usize {
         let preview = Self::new(title, None);
         if let Some(i) = tabs.iter().position(|tab| tab.editor.is_none()) {
