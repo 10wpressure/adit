@@ -2,9 +2,9 @@
 
 Use `adit profiles` to discover connections, `tables` and `describe` to
 inspect a schema, then `query` to run SQL. These commands work without
-a terminal. The [quickstart](../README.md#try-the-cli) creates a disposable
-SQLite profile named `shop`. To try another query, insert it before the
-closing `)` in that example. The server examples require separate profiles.
+a terminal. The [quickstart](getting-started.md#try-the-cli) creates a
+disposable SQLite profile named `shop`. To try another query, insert it
+before the closing `)`. Server examples require separate profiles.
 `adit --demo` opens the interactive UI and cannot supply a CLI profile.
 
 ## Profiles and access
@@ -96,6 +96,8 @@ SQLite profiles point to existing files. For catalog commands,
 Pass one statement as an argument, read a file with `--file PATH`, or
 read stdin with `--file -`. Use stdin for SQL that should stay out of the
 process list. Keep sensitive literals out of shell history.
+With a valid profile, Adit rejects empty or comment-only SQL with exit
+code 3 before connecting.
 
 ```sh
 adit query -p shop 'select count(*) as n from orders'

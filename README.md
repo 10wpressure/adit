@@ -6,54 +6,28 @@
 [![Crate downloads](https://img.shields.io/crates/d/adit-db)](https://crates.io/crates/adit-db)
 [![License](https://img.shields.io/crates/l/adit-db)](https://github.com/10wpressure/adit#project)
 
-Adit is a SQL client for scripts, AI agents and the terminal. It supports
-PostgreSQL, MySQL, MariaDB, ClickHouse and SQLite.
+Adit is a SQL client for PostgreSQL, MySQL, MariaDB, ClickHouse and SQLite.
+Browse tables in a Vim-style terminal UI or use the CLI to return
+JSON or CSV to scripts and AI agents.
 
-Run a query against a configured profile and get JSON on stdout.
+Run `adit --demo` to explore sample data without a server or configuration.
 
-```sh
-adit query -p shop 'select id, total from orders order by id limit 2'
-```
-
-With the sample data below, the result includes `"rows": [["1", "19.99"], ["2", "4.50"]]`.
-Adit uses strings to preserve decimal precision and large integers.
-Scripts can [check for missing rows, shortened cells and decoding
-errors](https://github.com/10wpressure/adit/blob/master/docs/cli.md#reading-json-results) before using a result.
-Empty or comment-only SQL exits with code 3 before connecting.
+![Adit showing a SQLite query and seven orders in the terminal](https://github.com/10wpressure/adit/blob/master/docs/demo.png?raw=true)
 
 ## Install
 
-On macOS with Apple Silicon or x86-64 Linux, choose one of the following
-options to install the prebuilt CLI and TUI.
+| Method | Command |
+| --- | --- |
+| [Homebrew](https://github.com/10wpressure/homebrew-tap) | `brew install 10wpressure/tap/adit` |
+| [mise](https://mise.jdx.dev/dev-tools/backends/github.html) | `mise use -g github:10wpressure/adit@latest` |
+| [Cargo](https://crates.io/crates/adit-db) (Rust 1.98+) | `cargo install adit-db --locked` |
 
-**[Homebrew](https://github.com/10wpressure/homebrew-tap)**
+Homebrew and mise install prebuilt binaries for Apple Silicon Macs and
+x86-64 Linux. For a manual install, download the archive from
+[GitHub Releases](https://github.com/10wpressure/adit/releases) and verify it against `SHA256SUMS` before extracting.
 
-```sh
-brew install 10wpressure/tap/adit
-```
-
-**[mise](https://mise.jdx.dev/dev-tools/backends/github.html)**
-
-```sh
-mise use -g github:10wpressure/adit@latest
-```
-
-If mise's minimum release age hides a new release, you can pin a specific
-version, for example `mise use -g github:10wpressure/adit@0.1.0`.
-
-**Manual download**
-
-Download the archive for your platform from [GitHub Releases](https://github.com/10wpressure/adit/releases).
-Verify it against `SHA256SUMS` before extracting it into a new directory.
-
-### Build from source
-
-With Rust 1.98 or later, install the `adit-db` package to get the `adit` command.
-
-```sh
-cargo install adit-db --locked
-adit --version
-```
+<details>
+<summary>Build from source</summary>
 
 For the latest development version, build from GitHub.
 
@@ -63,133 +37,52 @@ cd adit
 cargo install --path . --locked --bin adit
 ```
 
-## Agent skill
+</details>
 
-The [Adit skill](https://github.com/10wpressure/adit/tree/master/skills/adit)
-helps agents inspect schemas, run read-only queries and spot incomplete results.
-Install it separately from the CLI. Skip this step if you already have a
-personal skill named `adit`.
+## Quick start
 
-Run these commands from the repository root for Codex. For Claude Code,
-replace `.agents` with `.claude` in the first line.
+In the demo, expand `main` and press Enter on `orders` to preview the
+table. Press Space in Normal mode for shortcuts.
 
-```sh
-skills="$HOME/.agents/skills"
-mkdir -p "$skills" && mkdir "$skills/adit" &&
-  cp skills/adit/SKILL.md "$skills/adit/"
-```
+### Try the CLI
 
-Start a new session and try a prompt with a profile you have configured.
-
-> Use the Adit skill on the shop profile. Check the orders schema and show the
-> first two order totals by ID. Tell me if any data was cut off.
-
-## Try the CLI
-
-Run this example in a POSIX shell with `sqlite3` installed. It creates a
-temporary database and profile. Your usual config stays unchanged.
+The [SQLite quickstart](https://github.com/10wpressure/adit/blob/master/docs/getting-started.md#try-the-cli)
+creates a temporary `shop` profile and runs this query. Adit returns JSON
+by default.
 
 ```sh
-(
-  set -e
-  umask 077
-  sample=$(mktemp -d)
-  trap 'rm -f "$sample/shop.db" "$sample/adit/config.toml"; rmdir "$sample/adit" "$sample"' EXIT
-  export XDG_CONFIG_HOME="$sample"
-  mkdir "$sample/adit"
-  sqlite3 "$sample/shop.db" <<'SQL'
-CREATE TABLE orders (id INTEGER PRIMARY KEY, total TEXT);
-INSERT INTO orders VALUES (1, '19.99'), (2, '4.50');
-SQL
-  cat > "$sample/adit/config.toml" <<EOF
-[profiles.shop]
-backend = "sqlite"
-group = "sample"
-url = "$sample/shop.db"
-EOF
-  adit profiles
-  adit tables -p shop
-  adit describe -p shop orders
-  adit query -p shop -f csv 'select id, total from orders order by id limit 2'
-)
+adit query -p shop 'select id, total from orders order by id limit 2'
 ```
 
-The last command prints the first two orders.
+The result includes `"rows": [["1", "19.99"], ["2", "4.50"]]`.
+For CSV, add `-f csv` before the SQL.
 
-```csv
-id,total
-1,19.99
-2,4.50
-```
+### Connect to a database
 
-## Connect to a database
+[Add a profile](https://github.com/10wpressure/adit/blob/master/docs/getting-started.md#connect-to-a-database)
+to `~/.config/adit/config.toml`. Open it with `adit -p shop`, replacing
+`shop` with your profile name. CLI queries are read-only by default.
 
-Add a profile to `~/.config/adit/config.toml` or
-`$XDG_CONFIG_HOME/adit/config.toml`. For agents, use `password_command`
-with [gopass](https://www.gopass.pw/) or [pass](https://www.passwordstore.org/).
-Store the password yourself under `db/shop`. Give the agent the profile
-name and keep the password out of prompts and the agent's environment.
+## AI agents
 
-```toml
-[groups.agents]
-read_only = true
+[Install the Adit skill](https://github.com/10wpressure/adit/blob/master/docs/getting-started.md#agent-skill)
+for Codex or Claude Code to inspect schemas, run queries and check for
+incomplete results. Give the agent a profile name and use a restricted
+database role. Keep credentials out of prompts.
 
-[profiles.shop]
-group = "agents"
-backend = "postgres"
-url = "postgres://127.0.0.1:5432/shop"
-user = "reader"
-password_command = "gopass show -o db/shop"
-```
-
-For pass, replace the last line with `password_command = "pass show db/shop"`.
-Use an entry containing only the password. Adit reads the entire output.
-
-`adit query` defaults to read-only. This group stays read-only even with
-`--allow-writes`.
-Use a restricted database role. An agent with shell access as your user
-may still be able to [read the store directly](https://github.com/10wpressure/adit/blob/master/SECURITY.md#agent-credentials).
-
-See the [example config](https://github.com/10wpressure/adit/blob/master/docs/config.example.toml) for password commands,
-groups and other engines. The [CLI reference](https://github.com/10wpressure/adit/blob/master/docs/cli.md) covers batches,
-timeouts, output limits and exit codes.
-
-## Explore tables interactively
-
-Run `adit --demo` to open the sample data without a profile or server.
-Expand `main` and press Enter on `orders` to preview the table.
-
-![Adit showing a SQLite query and seven orders in the terminal](https://github.com/10wpressure/adit/blob/master/docs/demo.png?raw=true)
-
-Use `adit -p shop` to open a configured profile. Press Space in Normal
-mode for shortcuts. See the [terminal guide](https://github.com/10wpressure/adit/blob/master/docs/tui.md) for editing,
-sessions and exports.
-
-### Desktop client for macOS
-
-The optional desktop client ships in the same crate.
+## Desktop client for macOS
 
 ```sh
 cargo install adit-db --locked --features gui --bin adit-gui
 adit-gui
 ```
 
-Each profile opens read-only. Use **+** or ⌘T in a worksheet to open another
-draft. Press ⌘Enter to run the selection or the entire worksheet. Each tab
-keeps its draft and results together until you close it or quit Adit.
-
-Click a table to open a reusable preview. **Previous** and **Next** move
-through 200 rows at a time. Click a preview header to cycle through
-ascending, descending and default order. Each change sorts the full table
-on the server and returns to the first page. Adit uses a declared primary
-key when available. Ties and live changes can shift rows between pages.
-
-**Copy SQL** copies the statement that produced the grid, including the
-extra row requested to detect another page. **Edit in worksheet** opens
-that SQL in a new draft without running it. Drag across cells and press
-⌘C to copy them.
+[Browse tables and run SQL in worksheets](https://github.com/10wpressure/adit/blob/master/docs/getting-started.md#desktop-client-for-macos).
+Each profile opens read-only.
 
 ## Project
+
+[CLI reference](https://github.com/10wpressure/adit/blob/master/docs/cli.md) · [Terminal guide](https://github.com/10wpressure/adit/blob/master/docs/tui.md) · [Example config](https://github.com/10wpressure/adit/blob/master/docs/config.example.toml)
 
 [Contributing](https://github.com/10wpressure/adit/blob/master/CONTRIBUTING.md) · [Architecture](https://github.com/10wpressure/adit/blob/master/docs/ARCHITECTURE.md) · [Security](https://github.com/10wpressure/adit/blob/master/SECURITY.md)
 

@@ -1,0 +1,124 @@
+# Getting started with Adit
+
+[Install Adit](https://github.com/10wpressure/adit#install) to get the `adit` command.
+If mise's minimum release age hides a new release, you can pin a specific
+version, for example `mise use -g github:10wpressure/adit@0.1.0`.
+
+## Try the CLI
+
+The `adit --demo` command opens the terminal UI. For a CLI profile you can
+query from a script, use the SQLite example below.
+
+Run this example in a POSIX shell with `sqlite3` installed. It creates a
+temporary database and profile. Your usual config stays unchanged.
+
+```sh
+(
+  set -e
+  umask 077
+  sample=$(mktemp -d)
+  trap 'rm -f "$sample/shop.db" "$sample/adit/config.toml"; rmdir "$sample/adit" "$sample"' EXIT
+  export XDG_CONFIG_HOME="$sample"
+  mkdir "$sample/adit"
+  sqlite3 "$sample/shop.db" <<'SQL'
+CREATE TABLE orders (id INTEGER PRIMARY KEY, total TEXT);
+INSERT INTO orders VALUES (1, '19.99'), (2, '4.50');
+SQL
+  cat > "$sample/adit/config.toml" <<EOF
+[profiles.shop]
+backend = "sqlite"
+group = "sample"
+url = "$sample/shop.db"
+EOF
+  adit profiles
+  adit tables -p shop
+  adit describe -p shop orders
+  adit query -p shop 'select id, total from orders order by id limit 2'
+  adit query -p shop -f csv 'select id, total from orders order by id limit 2'
+)
+```
+
+The two queries return the same orders, first as [JSON](cli.md#reading-json-results)
+and then as CSV.
+
+```csv
+id,total
+1,19.99
+2,4.50
+```
+
+To try another query, add it before the closing `)`. The shell removes
+the temporary profile and database when the example finishes.
+
+## Connect to a database
+
+Add a profile to `~/.config/adit/config.toml` or
+`$XDG_CONFIG_HOME/adit/config.toml`. For agents, use `password_command`
+with [gopass](https://www.gopass.pw/) or [pass](https://www.passwordstore.org/).
+Store the password yourself under `db/shop`. Give the agent the profile
+name and keep the password out of prompts and the agent's environment.
+
+```toml
+[groups.agents]
+read_only = true
+
+[profiles.shop]
+group = "agents"
+backend = "postgres"
+url = "postgres://127.0.0.1:5432/shop"
+user = "reader"
+password_command = "gopass show -o db/shop"
+```
+
+For pass, replace the last line with `password_command = "pass show db/shop"`.
+Use an entry containing only the password. Adit reads the entire output.
+
+`adit query` defaults to read-only. This group stays read-only even with
+`--allow-writes`.
+Use a restricted database role. An agent with shell access as your user
+may still be able to [read the store directly](https://github.com/10wpressure/adit/blob/master/SECURITY.md#agent-credentials).
+
+See the [example config](config.example.toml) for password commands,
+groups and other engines. The [CLI reference](cli.md) covers batches,
+timeouts, output limits and exit codes.
+
+## Agent skill
+
+The [Adit skill](https://github.com/10wpressure/adit/tree/master/skills/adit)
+helps agents inspect schemas, run read-only queries and spot incomplete results.
+Install it separately from the CLI. Skip this step if you already have a
+personal skill named `adit`.
+
+Run these commands from the repository root for Codex. For Claude Code,
+replace `.agents` with `.claude` in the first line.
+
+```sh
+skills="$HOME/.agents/skills"
+mkdir -p "$skills" && mkdir "$skills/adit" &&
+  cp skills/adit/SKILL.md "$skills/adit/"
+```
+
+Start a new session and try a prompt with a profile you have configured.
+
+> Use the Adit skill on the shop profile. Check the orders schema and show the
+> first two order totals by ID. Tell me if any data was cut off.
+
+## Desktop client for macOS
+
+[Install the optional desktop client](https://github.com/10wpressure/adit#desktop-client-for-macos)
+and run `adit-gui` to open a configured profile.
+
+Each profile opens read-only. Use **+** or ⌘T in a worksheet to open another
+draft. Press ⌘Enter to run the selection or the entire worksheet. Each tab
+keeps its draft and results together until you close it or quit Adit.
+
+Click a table to open a reusable preview. **Previous** and **Next** move
+through 200 rows at a time. Click a preview header to cycle through
+ascending, descending and default order. Each change sorts the full table
+on the server and returns to the first page. Adit uses a declared primary
+key when available. Ties and live changes can shift rows between pages.
+
+**Copy SQL** copies the statement that produced the grid, including the
+extra row requested to detect another page. **Edit in worksheet** opens
+that SQL in a new draft without running it. Drag across cells and press
+⌘C to copy them.

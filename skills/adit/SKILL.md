@@ -11,7 +11,7 @@ Let Adit resolve credentials. Never run a password helper directly, dump
 the environment, open or edit the config, or ask for a password in chat.
 If credentials fail (including `adit:gpg-blocked`), stop and report the
 error code. Ask the user to check access privately. Keep sandbox restrictions
-in place. Users can [configure pass or gopass](https://github.com/10wpressure/adit#connect-to-a-database)
+in place. Users can [configure pass or gopass](https://github.com/10wpressure/adit/blob/master/docs/getting-started.md#connect-to-a-database)
 outside the agent session.
 
 ## Confirm the target
@@ -22,7 +22,7 @@ Pass `-p PROFILE` explicitly to database commands. Never switch profiles to
 work around an error. The `production` flag only labels a profile.
 Ask if the authorized target is unclear.
 
-The [quickstart](https://github.com/10wpressure/adit#try-the-cli) creates
+The [quickstart](https://github.com/10wpressure/adit/blob/master/docs/getting-started.md#try-the-cli) creates
 the temporary SQLite profile below. Run these examples inside its subshell.
 
 ```sh

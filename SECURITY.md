@@ -32,7 +32,7 @@ diagnostics against the [disposable fixtures](dev/README.md).
 ## Agent credentials
 
 Configure [gopass](https://www.gopass.pw/) or [pass](https://www.passwordstore.org/)
-yourself using the [profile example](README.md#connect-to-a-database).
+yourself using the [profile example](docs/getting-started.md#connect-to-a-database).
 Adit runs `password_command` via `sh -c` when connecting. Use a trusted
 executable and PATH. Never put a password in the command itself, a URL,
 the agent's environment or a prompt.
