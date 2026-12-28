@@ -1,6 +1,10 @@
 # Adit
 
 [![CI](https://github.com/10wpressure/adit/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/10wpressure/adit/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/adit-db)](https://crates.io/crates/adit-db)
+[![Homebrew](https://img.shields.io/badge/Homebrew-adit-FBB040?logo=homebrew&logoColor=white)](https://github.com/10wpressure/homebrew-tap)
+[![Crate downloads](https://img.shields.io/crates/d/adit-db)](https://crates.io/crates/adit-db)
+[![License](https://img.shields.io/crates/l/adit-db)](https://github.com/10wpressure/adit#project)
 
 Adit is a SQL client for scripts, AI agents and the terminal. It supports
 PostgreSQL, MySQL, MariaDB, ClickHouse and SQLite.
@@ -19,10 +23,30 @@ Empty or comment-only SQL exits with code 3 before connecting.
 
 ## Install
 
-Download the CLI and TUI for macOS on Apple Silicon or x86-64 Linux
-from [GitHub Releases](https://github.com/10wpressure/adit/releases).
-Verify the archive against `SHA256SUMS` before extracting it into a new
-directory.
+On macOS with Apple Silicon or x86-64 Linux, choose one of the following
+options to install the prebuilt CLI and TUI.
+
+**[Homebrew](https://github.com/10wpressure/homebrew-tap)**
+
+```sh
+brew install 10wpressure/tap/adit
+```
+
+**[mise](https://mise.jdx.dev/dev-tools/backends/github.html)**
+
+```sh
+mise use -g github:10wpressure/adit@latest
+```
+
+If mise's minimum release age hides a new release, you can pin a specific
+version, for example `mise use -g github:10wpressure/adit@0.1.0`.
+
+**Manual download**
+
+Download the archive for your platform from [GitHub Releases](https://github.com/10wpressure/adit/releases).
+Verify it against `SHA256SUMS` before extracting it into a new directory.
+
+### Build from source
 
 With Rust 1.98 or later, install the `adit-db` package to get the `adit` command.
 
