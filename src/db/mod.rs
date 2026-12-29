@@ -432,6 +432,46 @@ impl QueryResult {
         Ok(())
     }
 
+    /// Display text cannot recover an identifier after conversion lost bytes.
+    fn damaged_identifiers(&self, columns: std::ops::Range<usize>) -> Vec<bool> {
+        let mut damaged: Vec<_> = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                row.len() < columns.end || columns.clone().any(|col| self.is_null(i, col))
+            })
+            .collect();
+        for &(row, col) in self
+            .truncated_cells
+            .iter()
+            .chain(&self.unreadable)
+            .chain(&self.not_text)
+        {
+            if row < damaged.len() && columns.contains(&col) {
+                damaged[row] = true;
+            }
+        }
+        damaged
+    }
+
+    fn check_identifier(&self, col: usize, kind: &str) -> Result<()> {
+        anyhow::ensure!(
+            !self.damaged_identifiers(col..col + 1).contains(&true),
+            "{kind} metadata is incomplete"
+        );
+        Ok(())
+    }
+
+    fn database_names(self, col: usize) -> Result<Vec<String>> {
+        self.check_identifier(col, "database")?;
+        Ok(self
+            .rows
+            .into_iter()
+            .filter_map(|row| row.into_iter().nth(col))
+            .collect())
+    }
+
     /// Add a row and the columns of it that are NULL, keeping the two in
     /// step. The only way the engines add a row, so they cannot drift.
     pub fn push_row(&mut self, cells: Vec<String>, nulls: Vec<usize>) {
@@ -623,14 +663,25 @@ impl From<&str> for Relation {
     }
 }
 
-/// Rows of `(name, kind[, parts[, readable]])` from a listing query.
-pub(crate) fn relations(r: QueryResult) -> (Vec<Relation>, bool) {
+/// Keep intact entries and report omissions just like a capped listing.
+fn listing<T>(
+    r: QueryResult,
+    identifiers: usize,
+    parse: impl Fn(&[String]) -> Option<T>,
+) -> (Vec<T>, bool) {
+    let damaged = r.damaged_identifiers(0..identifiers);
+    let incomplete = r.truncated || r.cancelled || damaged.contains(&true);
     let rows = r
         .rows
         .into_iter()
-        .filter_map(|row| relation(&row))
+        .zip(damaged)
+        .filter_map(|(row, bad)| if bad { None } else { parse(&row) })
         .collect();
-    (rows, r.truncated)
+    (rows, incomplete)
+}
+
+pub(crate) fn relations(r: QueryResult) -> (Vec<Relation>, bool) {
+    listing(r, 1, relation)
 }
 
 fn relation(cells: &[String]) -> Option<Relation> {
@@ -643,21 +694,11 @@ fn relation(cells: &[String]) -> Option<Relation> {
     })
 }
 
-/// Rows of `(qualifier, name, kind[, parts])`, for the index queries, and
-/// whether the row cap cut the answer short. Rows with fewer cells are
-/// dropped rather than guessed at.
-///
-/// The truncation flag is not optional here: a short index looks exactly
-/// like a server with fewer tables, and a picker that quietly does not
-/// offer what you are looking for is worse than one that says it ran out.
+/// The index query returns the qualifier before the relation.
 pub(crate) fn qualified(r: QueryResult) -> (Vec<(String, Relation)>, bool) {
-    let truncated = r.truncated;
-    let rows = r
-        .rows
-        .into_iter()
-        .filter_map(|row| Some((row.first()?.clone(), relation(row.get(1..)?)?)))
-        .collect();
-    (rows, truncated)
+    listing(r, 2, |row| {
+        Some((row.first()?.clone(), relation(row.get(1..)?)?))
+    })
 }
 
 pub(crate) fn render_cell(v: &serde_json::Value) -> String {
@@ -1329,12 +1370,14 @@ impl Db {
     /// columns are the same on every engine — name, type, nullable, key,
     /// default — so no UI code branches on backend.
     pub async fn structure(&self, database: &str, table: &str) -> Result<QueryResult> {
-        match self {
+        let columns = match self {
             Db::ClickHouse(c) => c.structure(database, table).await,
             Db::Postgres(p) => p.structure(database, table).await,
             Db::MySql(m) => m.structure(database, table).await,
             Db::Sqlite(s) => s.structure(database, table).await,
-        }
+        }?;
+        columns.check_identifier(0, "column")?;
+        Ok(columns)
     }
 
     /// The database this connection is bound to.
@@ -1759,6 +1802,39 @@ mod tests {
             Kind::Partitioned { parts: 3 }.tag().as_deref(),
             Some("3 parts")
         );
+    }
+
+    #[test]
+    fn damaged_identifiers_are_omitted_by_position() {
+        let mut r = rows(&[
+            &["cut", "orders", "table"],
+            &["public", "cut", "view"],
+            &["public", "", "table"],
+            &["lossy", "orders", "table"],
+            &["public", "NULL", "table"],
+            &["NULL", ELIDED, "table"],
+        ]);
+        r.truncated_cells = vec![(0, 0), (1, 1)];
+        r.unreadable = vec![(2, 1)];
+        r.not_text = vec![(3, 0)];
+        r.nulls.resize(5, vec![]);
+        r.nulls[4].push(1);
+        let (got, incomplete) = qualified(r);
+        assert!(incomplete);
+        assert_eq!(got, [("NULL".to_owned(), Relation::table(ELIDED))]);
+    }
+
+    #[test]
+    fn only_identifier_cells_affect_name_conversion() {
+        let mut dbs = rows(&[&["0", "main", "path"]]);
+        dbs.truncated_cells = vec![(0, 2), (1, 1)];
+        assert_eq!(dbs.clone().database_names(1).unwrap(), ["main"]);
+        dbs.not_text.push((0, 1));
+        assert!(dbs.database_names(1).is_err());
+
+        let mut columns = rows(&[&["id", "int"]]);
+        columns.unreadable.push((0, 0));
+        assert!(columns.check_identifier(0, "column").is_err());
     }
 
     #[test]

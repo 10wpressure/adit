@@ -67,8 +67,11 @@ followed by successes. `adit:not-run` means a statement was skipped.
 
 - Check the exit status and stderr. A nonzero exit can still carry useful
   JSON on stdout. Never interpret a failed query as zero matching rows.
-- Check `truncated` for omitted rows in listings and query results. Even when
-  false, individual values can be cut. Check `truncated_cells` and
+- A partial `tables` list can omit names or qualifiers Adit could not read
+  intact. It exits 0 with a warning on stderr and `truncated=true` in JSON.
+  Do not infer absence from a partial list.
+- For queries, check `truncated` for omitted rows. Even when false,
+  individual values can be cut. Check `truncated_cells` and
   `unreadable_cells` (zero-based row and column pairs), plus `cancelled`,
   `cancel_error` and `caveats` on each result.
 - Match `rows` to `columns` by position. Keep IDs and decimals as exact

@@ -234,10 +234,7 @@ impl SqliteDb {
             )
             .await?;
         // (seq, name, file)
-        Ok(r.rows
-            .into_iter()
-            .filter_map(|row| row.into_iter().nth(1))
-            .collect())
+        r.database_names(1)
     }
 
     pub async fn tables(&self, database: &str) -> Result<(Vec<Relation>, bool)> {

@@ -382,7 +382,7 @@ impl ClickHouseDb {
         let r = self
             .query("SELECT name FROM system.databases ORDER BY name")
             .await?;
-        Ok(r.rows.into_iter().filter_map(|mut c| c.pop()).collect())
+        r.database_names(0)
     }
 
     /// Columns, types, nullability and key membership.

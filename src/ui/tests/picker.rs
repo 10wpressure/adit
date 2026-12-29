@@ -244,7 +244,7 @@ async fn a_failed_index_is_reported_and_not_cached() {
 }
 
 /// A short index looks exactly like a server with fewer tables, so the
-/// row cap has to be visible.
+/// picker has to disclose incomplete results.
 #[tokio::test]
 async fn a_truncated_index_says_so() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
@@ -258,7 +258,7 @@ async fn a_truncated_index_says_so() {
         ),
     );
     let screen = render(&mut a, 120, 40);
-    assert!(screen.contains("row cap"), "{screen}");
+    assert!(screen.contains("incomplete"), "{screen}");
 }
 
 /// The claim the picker cannot make on Postgres: a database with no
