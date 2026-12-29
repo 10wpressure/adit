@@ -32,7 +32,7 @@ use std::time::Duration;
 use adit::batch;
 use adit::config::{Backend, Config};
 use adit::conn::{Registry, conn_key};
-use adit::db::{Db, QUERY_TIMEOUT, QueryResult, new_query_id};
+use adit::db::{Db, QUERY_TIMEOUT, QueryResult, error::whole, new_query_id};
 use tokio_util::sync::CancellationToken;
 
 /// 0 is success. The rest are split so a caller can tell a bad query from
@@ -269,7 +269,7 @@ impl Source {
 /// headless paths cannot disagree about what a row looks like.
 pub fn render(r: &QueryResult, format: Format) -> String {
     match format {
-        Format::Csv => adit::ui::csv::encode(r),
+        Format::Csv => adit::output::encode_csv(r),
         Format::Json => serde_json::to_string_pretty(&result_json(r))
             .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}")),
     }
@@ -305,7 +305,7 @@ pub fn result_json(r: &QueryResult) -> serde_json::Value {
         "cancel_error": r.cancel_error,
         // present even when empty, so a caller can check one field rather
         // than knowing which flags imply which warning
-        "caveats": adit::ui::csv::caveats(r),
+        "caveats": adit::output::caveats(r),
     })
 }
 
@@ -527,7 +527,7 @@ async fn run_with(
     let format = args.format;
     match (!args.demo).then(load).transpose() {
         Ok(cfg) => outcome(cfg, args, stdout, note, interrupt).await,
-        Err(e) => Outcome::failed(CANNOT_CONNECT, CONFIG_FAILURE, adit::ui::whole(&e)),
+        Err(e) => Outcome::failed(CANNOT_CONNECT, CONFIG_FAILURE, whole(&e)),
     }
     .finish(format)
 }
@@ -611,7 +611,7 @@ async fn outcome(
     let (profile, backend) = if let Some(cfg) = cfg {
         match select_profile(cfg, &args) {
             Ok((cfg, name, backend)) => (Some((cfg, name)), backend),
-            Err(e) => return Outcome::failed(USAGE, USAGE_FAILURE, adit::ui::whole(&e)),
+            Err(e) => return Outcome::failed(USAGE, USAGE_FAILURE, whole(&e)),
         }
     } else {
         (None, Backend::Sqlite)
@@ -703,8 +703,8 @@ fn single_outcome(result: anyhow::Result<QueryResult>, format: Format) -> Outcom
     // CSV reports caveats on stderr. JSON has its own fields for them.
     let mut notes = Vec::new();
     if format == Format::Csv {
-        notes = adit::ui::csv::caveats(&rows);
-        if let Some(null) = adit::ui::csv::null_caveat(&rows) {
+        notes = adit::output::caveats(&rows);
+        if let Some(null) = adit::output::null_caveat(&rows) {
             notes.push(format!(
                 "{null}; use -f json, where it is null, if the difference matters"
             ));
@@ -1124,7 +1124,7 @@ mod tests {
                     render(&r, Format::Csv),
                     format!("same,same\n{},{}\n", left.2, right.2)
                 );
-                assert_eq!(adit::ui::csv::null_caveat(&r).is_some(), left.1 || right.1);
+                assert_eq!(adit::output::null_caveat(&r).is_some(), left.1 || right.1);
             }
         }
         Ok(())
@@ -1369,7 +1369,7 @@ mod tests {
     fn csv_is_the_same_encoder_the_export_key_uses() {
         assert_eq!(
             render(&result(), Format::Csv),
-            adit::ui::csv::encode(&result())
+            adit::output::encode_csv(&result())
         );
     }
 

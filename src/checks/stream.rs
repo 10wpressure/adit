@@ -512,9 +512,9 @@ async fn multibyte(reg: &mut Registry) -> Result<String> {
             .sum::<usize>()
     );
     ensure!(
-        adit::ui::csv::caveats(&r).is_empty(),
+        adit::output::caveats(&r).is_empty(),
         "valid text was flagged: {:?}",
-        adit::ui::csv::caveats(&r)
+        adit::output::caveats(&r)
     );
 
     // and bytes that are not text at all, which a `String` may hold: the
@@ -525,7 +525,7 @@ async fn multibyte(reg: &mut Registry) -> Result<String> {
         "the value around the bad byte was not kept: {:?}",
         bad.rows
     );
-    let said = adit::ui::csv::caveats(&bad).join("; ");
+    let said = adit::output::caveats(&bad).join("; ");
     ensure!(
         said.contains("1 value of v (String) holds bytes that are not UTF-8"),
         "a replaced byte was not reported: {said:?}"

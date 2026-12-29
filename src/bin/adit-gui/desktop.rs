@@ -2,7 +2,7 @@ use super::worksheet::{CatalogView, Worksheet};
 use adit::{
     config::Config,
     conn::{self, ProfileRow, Registry},
-    db::SHUTDOWN_GRACE,
+    db::{SHUTDOWN_GRACE, error::whole},
 };
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, StyledExt as _, Theme, ThemeMode, WindowExt as _,
@@ -35,7 +35,7 @@ pub(super) fn run() -> anyhow::Result<()> {
             let warnings = config.warnings().join("\n");
             (config, warnings)
         }
-        Err(e) => (Config::default(), adit::ui::whole(&e)),
+        Err(e) => (Config::default(), whole(&e)),
     };
     let reg = Registry::new(config).read_only();
     let mut profiles = reg.rows();
@@ -244,10 +244,7 @@ impl Desktop {
                     &Config::path().with_file_name("gui-theme"),
                     next.name(),
                 ) {
-                    this.message = format!(
-                        "Couldn't save the theme preference. {}",
-                        adit::ui::whole(&e)
-                    );
+                    this.message = format!("Couldn't save the theme preference. {}", whole(&e));
                 }
                 cx.notify();
             }))

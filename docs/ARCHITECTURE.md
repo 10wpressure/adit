@@ -39,6 +39,8 @@ reopens in the same field, even if the tab was parked.
 | [main.rs](../src/main.rs) | Dispatch commands, startup options, signals and diagnostics |
 | [query.rs](../src/query.rs) | Parse query arguments, run statements and serialize results |
 | [catalog_cli.rs](../src/catalog_cli.rs) | Project profiles and catalog metadata into JSON or CSV |
+| [output.rs](../src/output.rs) | Encode CSV and report result limits and decoding warnings across clients |
+| [db/error.rs](../src/db/error.rs) | Format server errors and full error chains with resolved secrets removed |
 | [batch.rs](../src/batch.rs) | Split SQL by dialect and locate statement ranges in the editor |
 | [config.rs](../src/config.rs) and [config_edit.rs](../src/config_edit.rs) | Validate settings, resolve secrets and edit profiles |
 | [conn.rs](../src/conn.rs) | Select access, open and reuse connections, track generations |

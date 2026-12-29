@@ -18,7 +18,7 @@ use crate::query::{
 };
 use adit::config::{Backend, Config};
 use adit::conn::{Registry, conn_key};
-use adit::db::{Access, Db, KeyTable, Kind, QueryResult, Relation};
+use adit::db::{Access, Db, KeyTable, Kind, QueryResult, Relation, error::whole};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -154,9 +154,7 @@ pub async fn run(args: Args) -> i32 {
 pub(crate) async fn run_at(path: &std::path::Path, args: Args) -> Outcome {
     match Config::load(path) {
         Ok(cfg) => execute(cfg, args).await,
-        Err(e) => {
-            Outcome::failed(CANNOT_CONNECT, CONFIG_FAILURE, adit::ui::whole(&e)).finish(args.format)
-        }
+        Err(e) => Outcome::failed(CANNOT_CONNECT, CONFIG_FAILURE, whole(&e)).finish(args.format),
     }
 }
 
@@ -168,14 +166,14 @@ pub async fn execute(cfg: Config, args: Args) -> Outcome {
 async fn outcome(cfg: Config, args: Args) -> Outcome {
     let (cfg, _) = match cfg.scoped(&args.groups, args.profile.as_deref()) {
         Ok(x) => x,
-        Err(e) => return Outcome::failed(USAGE, USAGE_FAILURE, adit::ui::whole(&e)),
+        Err(e) => return Outcome::failed(USAGE, USAGE_FAILURE, whole(&e)),
     };
     if args.command == Command::Profiles {
         return profiles(&cfg, args.format);
     }
     let (name, profile) = match cfg.select(args.profile.as_deref()) {
         Ok(selected) => selected,
-        Err(e) => return Outcome::failed(USAGE, USAGE_FAILURE, adit::ui::whole(&e)),
+        Err(e) => return Outcome::failed(USAGE, USAGE_FAILURE, whole(&e)),
     };
     if matches!(args.command, Command::ForeignKeys(_)) && profile.backend == Backend::ClickHouse {
         return Outcome::failed(

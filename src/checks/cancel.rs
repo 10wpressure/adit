@@ -8,7 +8,7 @@
 //! successful cancel if you only check that the statement is gone afterwards.
 
 use super::CH_URL as URL;
-use adit::db::{Access, Creds, Db};
+use adit::db::{Access, Creds, Db, error::whole};
 
 use super::dev_creds;
 use adit::db::ROW_CAP;
@@ -353,10 +353,7 @@ async fn sql_cancel_phase(name: &str, url: &str, slow: &str, count: &str) -> boo
         Ok(d) => d,
         // a server that would not open proved nothing about cancelling
         Err(e) => {
-            println!(
-                "  {name:<12} FAIL (could not connect: {})",
-                adit::ui::whole(&e)
-            );
+            println!("  {name:<12} FAIL (could not connect: {})", whole(&e));
             return false;
         }
     };
@@ -469,7 +466,7 @@ async fn sql_exit_phase(name: &str, url: &str, slow: &str, count: &str) -> bool 
             println!(
                 "  {:<12} FAIL (could not connect: {})",
                 format!("{name}-exit"),
-                adit::ui::whole(&e)
+                whole(&e)
             );
             return false;
         }

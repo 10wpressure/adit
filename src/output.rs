@@ -1,37 +1,14 @@
-//! Getting a result out of adit, as CSV.
+//! Shared CSV encoding and warnings about incomplete query results.
 //!
-//! RFC 4180 quoting, with one deliberate departure: rows end with `\n`
-//! rather than `\r\n`. This is a terminal tool on Unix, where a stray `\r`
-//! shows up as `^M` in every other program the file passes through, and
-//! every spreadsheet reads `\n` anyway.
-//!
-//! ## What a CSV cannot say
-//!
-//! By the time a result reaches here, every value is already a display
-//! string — that is what the grid renders and what `y` copies. So the
-//! export inherits exactly what the display knows, and three things it
-//! does not:
-//!
-//! - a real `NULL` and the four-character string `NULL` are the same here.
-//!   The result does know which is which (`QueryResult::nulls`), and
-//!   `adit query -f json` says so with a JSON null; CSV has no spelling of
-//!   NULL every reader agrees on, so it keeps `NULL`, and `null_caveat`
-//!   says so whenever the output contains one: on stderr from
-//!   `adit query -f csv`, and on the status line from `e` and `w`
-//! - a cell cut by the retention cap carries `…[truncated]` and is not the
-//!   value the server sent
-//! - a result stopped by the row cap or by `esc` is a prefix
-//!
-//! None of that is fixable at this layer, so none of it is hidden:
-//! `caveats` states whichever apply and the caller puts them where the
-//! user will read them. Silently handing over a truncated export is the
-//! same lie as a display that truncates without saying so.
+//! Fields use RFC 4180 quoting with LF row endings. CSV renders SQL NULL
+//! and the text NULL identically. Only CSV callers add the null warning.
+//! All clients share the other warnings, including JSON and the desktop grid.
 
 use crate::db::QueryResult;
 
 /// The whole result — every row retained and every column, not the window
 /// currently on screen. An export is not a screenshot.
-pub fn encode(r: &QueryResult) -> String {
+pub fn encode_csv(r: &QueryResult) -> String {
     let mut out = String::new();
     let header: Vec<&str> = r.columns.iter().map(|(n, _)| n.as_str()).collect();
     push_row(&mut out, header.into_iter());
@@ -129,20 +106,6 @@ pub fn caveats(r: &QueryResult) -> Vec<String> {
     out
 }
 
-/// A filename nobody has to invent, in the directory they ran adit from,
-/// which is where a file is easiest to find again.
-pub fn filename(profile: &str, ext: &str) -> String {
-    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
-    let (year, month, day) = now.to_calendar_date();
-    let (h, m, s) = now.to_hms();
-    let stamp = format!("{year:04}{:02}{day:02}-{h:02}{m:02}{s:02}", u8::from(month));
-    let safe: String = profile
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    format!("adit-{safe}-{stamp}.{ext}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,7 +127,7 @@ mod tests {
     #[test]
     fn the_header_is_the_column_names() {
         let r = result(&["id", "name"], &[&["1", "alpha"]]);
-        assert_eq!(encode(&r), "id,name\n1,alpha\n");
+        assert_eq!(encode_csv(&r), "id,name\n1,alpha\n");
     }
 
     /// The three characters that make a field ambiguous, and the one
@@ -182,7 +145,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            encode(&r),
+            encode_csv(&r),
             "a\nplain\n\"has,comma\"\n\"has\"\"quote\"\n\"has\nnewline\"\n\"has\rreturn\"\n"
         );
     }
@@ -192,14 +155,14 @@ mod tests {
     #[test]
     fn a_quote_doubles_rather_than_escaping() {
         let r = result(&["a"], &[&["say \"hi\", then go"]]);
-        assert_eq!(encode(&r), "a\n\"say \"\"hi\"\", then go\"\n");
+        assert_eq!(encode_csv(&r), "a\n\"say \"\"hi\"\", then go\"\n");
     }
 
     #[test]
     fn an_empty_result_is_still_a_header() {
         let r = result(&["id"], &[]);
-        assert_eq!(encode(&r), "id\n");
-        assert_eq!(encode(&QueryResult::default()), "");
+        assert_eq!(encode_csv(&r), "id\n");
+        assert_eq!(encode_csv(&QueryResult::default()), "");
     }
 
     /// Every way the export can be less than the truth has to announce
@@ -227,20 +190,5 @@ mod tests {
         all.truncated = true;
         all.cancelled = true;
         assert_eq!(caveats(&all).len(), 3, "all three must be reported at once");
-    }
-
-    #[test]
-    fn a_filename_cannot_escape_its_directory() {
-        let name = filename("../../etc/pass wd", "csv");
-        assert!(!name.contains('/'), "{name}");
-        assert!(!name.contains(".."), "{name}");
-        assert!(name.starts_with("adit-"), "{name}");
-        assert_eq!(
-            std::path::Path::new(&name)
-                .extension()
-                .and_then(|e| e.to_str()),
-            Some("csv"),
-            "{name}"
-        );
     }
 }

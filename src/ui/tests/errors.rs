@@ -43,9 +43,12 @@ fn every_error_is_worded_by_reason_or_whole() {
         root.join("query.rs"),
         root.join("catalog_cli.rs"),
     ];
-    let mut stack = vec![root.join("ui")];
+    let mut stack = vec![root.join("ui"), root.join("bin/adit-gui")];
     while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).expect("src/ui").flatten() {
+        for entry in std::fs::read_dir(&dir)
+            .expect("interface sources")
+            .flatten()
+        {
             let path = entry.path();
             if path.is_dir() {
                 // the tests word errors to assert on them
@@ -63,8 +66,7 @@ fn every_error_is_worded_by_reason_or_whole() {
         let code = text.split("#[cfg(test)]").next().unwrap_or_default();
         for (n, line) in code.lines().enumerate() {
             let line = line.trim_start();
-            // prose about the patterns, and the one place that may chain
-            if line.starts_with("//") || line.contains("scrub_known(") {
+            if line.starts_with("//") {
                 continue;
             }
             // `{e}` is left to review rather than scanned: it is also how a
@@ -83,7 +85,7 @@ fn every_error_is_worded_by_reason_or_whole() {
     }
     assert!(
         found.is_empty(),
-        "word these with ui::reason or ui::whole:\n{}",
+        "word these with db::error::reason or db::error::whole:\n{}",
         found.join("\n")
     );
 }

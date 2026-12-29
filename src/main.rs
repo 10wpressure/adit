@@ -9,7 +9,7 @@ mod query;
 
 use adit::config::Config;
 use adit::conn::Registry;
-use adit::db::{Access, Db};
+use adit::db::{Access, Db, error::whole};
 use adit::ui::Settings;
 use adit::ui::langmap::LangMap;
 use anyhow::{Context, Result};
@@ -104,7 +104,7 @@ async fn main() -> Result<()> {
 
 fn or_usage<T>(result: Result<T>) -> T {
     result.unwrap_or_else(|error| {
-        eprintln!("adit: {}", adit::ui::whole(&error));
+        eprintln!("adit: {}", whole(&error));
         std::process::exit(query::USAGE)
     })
 }
@@ -136,7 +136,7 @@ async fn run_profile(startup: Startup<'_>, started: std::time::Instant) -> Resul
         // not fatal: the tunnel may be down or a password command may have
         // failed, and exiting to the shell is the least useful response.
         // Start, say why, and leave the tree to open another.
-        Err(e) => (None, Some(adit::ui::whole(&e))),
+        Err(e) => (None, Some(whole(&e))),
     };
     // connecting is network and possibly a GPG prompt, so it is reported
     // apart from the frame: the 100 ms target is ours, not the server's
@@ -420,7 +420,7 @@ async fn open(profile: Option<&str>, read_only: bool, groups: &[String]) -> Resu
     };
     let (cfg, scope_note) = match cfg.scoped(groups, profile) {
         Ok(x) => x,
-        Err(e) => refuse(adit::ui::whole(&e)),
+        Err(e) => refuse(whole(&e)),
     };
     let (theme, mut theme_notes) = adit::ui::theme::Palette::from_config(&cfg.theme);
     // groups a profile asks to be looser than, and the like: said once on
