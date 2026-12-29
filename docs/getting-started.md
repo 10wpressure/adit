@@ -6,8 +6,18 @@ version, for example `mise use -g github:10wpressure/adit@0.1.0`.
 
 ## Try the CLI
 
-The `adit --demo` command opens the terminal UI. For a CLI profile you can
-query from a script, use the SQLite example below.
+With a build from source, query the read-only SQLite demo without a
+profile, `sqlite3` or a prior terminal UI session. On 0.1.1 and earlier,
+use the [temporary profile](#try-a-temporary-profile) below.
+
+```sh
+adit query --demo 'select id, total from orders order by id limit 2'
+```
+
+Add `-f csv` before the SQL for CSV. Use `adit --demo` to browse the same
+data interactively.
+
+## Try a temporary profile
 
 Run this example in a POSIX shell with `sqlite3` installed. It creates a
 temporary database and profile. Your usual config stays unchanged.

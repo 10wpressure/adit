@@ -22,7 +22,11 @@ Pass `-p PROFILE` explicitly to database commands. Never switch profiles to
 work around an error. The `production` flag only labels a profile.
 Ask if the authorized target is unclear.
 
-The [quickstart](https://github.com/10wpressure/adit/blob/master/docs/getting-started.md#try-the-cli) creates
+For a demo only, use `adit query --demo 'select count(*) from orders'` if
+`adit query --help` lists `--demo`. It uses built-in sample data and skips
+profiles. Never substitute demo results for a requested database.
+
+The [profile example](https://github.com/10wpressure/adit/blob/master/docs/getting-started.md#try-a-temporary-profile) creates
 the temporary SQLite profile below. Run these examples inside its subshell.
 
 ```sh

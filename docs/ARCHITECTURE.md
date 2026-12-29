@@ -63,6 +63,10 @@ reopens in the same field, even if the tab was parked.
    serializes the result or a structured error. The terminal renders
    retained rows and routes completion to the tab that started the work.
 
+`adit query --demo` uses the [TUI demo](../src/demo.rs) directly. It skips
+profile selection and uses the same SQL validation and result handling as
+other SQLite queries.
+
 `Db` is an enum over the four adapters. Adding an engine requires handling
 its connection, metadata, access, cancellation and session behavior.
 PostgreSQL, MySQL and SQLite use SQLx. ClickHouse uses HTTP. Keep

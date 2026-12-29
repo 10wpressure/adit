@@ -50,6 +50,7 @@ const ENGINES: [Engine; 3] = [
 
 fn args(profile: &'static str, sql: &str, allow_writes: bool) -> Args {
     Args {
+        demo: false,
         profile: Some(profile.to_string()),
         database: None,
         timeout: adit::db::QUERY_TIMEOUT,

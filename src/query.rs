@@ -60,11 +60,14 @@ pub fn interrupt(signal: i32) -> bool {
 pub const HELP: &str = "\
 adit query — run one statement and print the result
 
+    adit query --demo [-f json|csv] SQL
     adit query [-p PROFILE] [-g GROUP]... [--database D] [--timeout SECONDS] [-f json|csv] [--allow-writes] SQL
     adit query [-p PROFILE] [-f json|csv] --file PATH
     adit query ... --file -            read the statement from stdin
 
-Read-only unless --allow-writes is given, whatever the profile says.
+--demo queries the built-in read-only SQLite database without loading config.
+It cannot be combined with -p, -g, --database or --allow-writes.
+Profile queries are read-only unless --allow-writes is given.
 -g limits the run to profiles in that group; -p outside it is refused.
 --database selects a database on the profile's PostgreSQL, MySQL/MariaDB,
 or ClickHouse server for this invocation, including --batch.
@@ -97,6 +100,7 @@ pub enum Format {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
+    pub demo: bool,
     pub profile: Option<String>,
     pub database: Option<String>,
     pub timeout: Duration,
@@ -145,6 +149,7 @@ pub(crate) fn unknown_option(option: &str, help: &str) -> String {
 }
 
 fn parse_rest(rest: &[String]) -> Result<Args, String> {
+    let mut demo = false;
     let mut profile = None;
     let mut database = None;
     let mut timeout = QUERY_TIMEOUT;
@@ -158,6 +163,7 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--demo" => demo = true,
             "-p" | "--profile" => {
                 profile = Some(it.next().ok_or("--profile needs a name")?.clone());
             }
@@ -203,6 +209,13 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
         }
     }
 
+    if demo && (profile.is_some() || !groups.is_empty() || database.is_some() || allow_writes) {
+        return Err(
+            "--demo cannot be combined with --profile, --group, --database or --allow-writes"
+                .into(),
+        );
+    }
+
     let sql = match (literal, file) {
         (Some(_), Some(_)) => return Err("give the statement, or --file, not both".into()),
         (Some(s), None) => Source::Literal(s),
@@ -211,6 +224,7 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
     };
 
     Ok(Args {
+        demo,
         profile,
         database,
         timeout,
@@ -485,17 +499,17 @@ impl Outcome {
     }
 }
 
-/// Run it against the user's config. Returns the exit code; everything
-/// that is not data has already gone to stderr.
+/// Print the result and return the CLI exit code.
 pub async fn run(args: Args) -> i32 {
     // No fallback here: an agent pointed at a machine with no config must
     // not quietly end up connected to whatever happens to be on loopback.
     let format = args.format;
-    let out = run_at(
-        &Config::path(),
+    let out = run_with(
+        || Config::load(&Config::path()),
         args,
         &mut BufWriter::new(std::io::stdout()),
         &mut |note| eprintln!("adit: {note}"),
+        Some(&ACTIVE_QUERY),
     )
     .await;
     let code = out.print(format);
@@ -503,16 +517,16 @@ pub async fn run(args: Args) -> i32 {
     if signal == 0 { code } else { 128 + signal }
 }
 
-/// Load an explicit config path so even a config failure can be checked in isolation.
-async fn run_at(
-    path: &std::path::Path,
+async fn run_with(
+    load: impl FnOnce() -> anyhow::Result<Config>,
     args: Args,
     stdout: &mut impl Write,
     note: &mut impl FnMut(&str),
+    interrupt: Option<&OnceLock<CancellationToken>>,
 ) -> Outcome {
     let format = args.format;
-    match Config::load(path) {
-        Ok(cfg) => outcome(cfg, args, stdout, note, Some(&ACTIVE_QUERY)).await,
+    match (!args.demo).then(load).transpose() {
+        Ok(cfg) => outcome(cfg, args, stdout, note, interrupt).await,
         Err(e) => Outcome::failed(CANNOT_CONNECT, CONFIG_FAILURE, adit::ui::whole(&e)),
     }
     .finish(format)
@@ -520,13 +534,10 @@ async fn run_at(
 
 /// Let `--query-check` capture the same output against a supplied fixture config.
 pub async fn execute(cfg: Config, args: Args) -> Outcome {
-    let format = args.format;
     let mut data = Vec::new();
     let mut notes = Vec::new();
     let mut capture_note = |note: &str| notes.push(note.to_owned());
-    let mut out = outcome(cfg, args, &mut data, &mut capture_note, None)
-        .await
-        .finish(format);
+    let mut out = run_with(|| Ok(cfg), args, &mut data, &mut capture_note, None).await;
     if !data.is_empty() {
         data.pop(); // The CLI's trailing newline is outside Outcome::data.
         out.data = String::from_utf8_lossy(&data).into_owned();
@@ -560,8 +571,23 @@ fn still_read_only(reg: &Registry, name: &str, profile_says: Option<bool>) -> Op
     ))
 }
 
+fn select_profile(cfg: Config, args: &Args) -> anyhow::Result<(Config, String, Backend)> {
+    let profile = args.profile.as_deref();
+    let (cfg, scope_note) = cfg.scoped(&args.groups, profile)?;
+    // A scoped run must not fall back to the only remaining profile.
+    if profile.is_none()
+        && let Some(note) = scope_note
+    {
+        anyhow::bail!("{note}; give -p");
+    }
+    let (name, selected) = cfg.select(profile)?;
+    let name = name.to_owned();
+    let backend = selected.backend;
+    Ok((cfg, name, backend))
+}
+
 async fn outcome(
-    cfg: Config,
+    cfg: Option<Config>,
     args: Args,
     stdout: &mut impl Write,
     note: &mut impl FnMut(&str),
@@ -582,20 +608,13 @@ async fn outcome(
         return Outcome::failed(USAGE, USAGE_FAILURE, "the statement is empty".into());
     }
 
-    let (cfg, scope_note) = match cfg.scoped(&args.groups, args.profile.as_deref()) {
-        Ok(x) => x,
-        Err(e) => return Outcome::failed(USAGE, USAGE_FAILURE, adit::ui::whole(&e)),
-    };
-    // a limited run names what it opens: with its default outside the
-    // scope, it does not fall back to whatever single profile is left
-    if args.profile.is_none()
-        && let Some(n) = scope_note
-    {
-        return Outcome::failed(USAGE, USAGE_FAILURE, format!("{n}; give -p"));
-    }
-    let (name, backend) = match cfg.select(args.profile.as_deref()) {
-        Ok((n, p)) => (n.to_string(), p.backend),
-        Err(e) => return Outcome::failed(USAGE, USAGE_FAILURE, adit::ui::whole(&e)),
+    let (profile, backend) = if let Some(cfg) = cfg {
+        match select_profile(cfg, &args) {
+            Ok((cfg, name, backend)) => (Some((cfg, name)), backend),
+            Err(e) => return Outcome::failed(USAGE, USAGE_FAILURE, adit::ui::whole(&e)),
+        }
+    } else {
+        (None, Backend::Sqlite)
     };
     if args.database.is_some() && backend == Backend::Sqlite {
         return Outcome::failed(
@@ -635,18 +654,23 @@ async fn outcome(
         );
     }
 
-    let warnings = cfg.warnings();
-    let profile_says = cfg.profiles.get(&name).and_then(|p| p.read_only);
-    let mut reg = Registry::new(cfg);
-    if !args.allow_writes {
-        reg = reg.read_only();
-    }
-    let mut notes = warnings;
-    if args.allow_writes {
-        notes.extend(still_read_only(&reg, &name, profile_says));
-    }
-    let key = conn_key(&name, args.database.as_deref());
-    let opened = reg.acquire(&key).await;
+    let mut notes = Vec::new();
+    let opened = if let Some((cfg, name)) = profile {
+        notes = cfg.warnings();
+        let profile_says = cfg.profiles.get(&name).and_then(|p| p.read_only);
+        let mut reg = Registry::new(cfg);
+        if args.allow_writes {
+            notes.extend(still_read_only(&reg, &name, profile_says));
+        } else {
+            reg = reg.read_only();
+        }
+        let key = conn_key(&name, args.database.as_deref());
+        reg.acquire(&key).await
+    } else {
+        crate::demo::open()
+            .await
+            .map(|(_, db)| std::sync::Arc::new(db))
+    };
     let cancel = interrupt
         .filter(|_| opened.is_ok())
         .map_or_else(CancellationToken::new, |active| {
@@ -817,6 +841,7 @@ mod tests {
             execute(
                 cfg.clone(),
                 Args {
+                    demo: false,
                     profile: Some("maria".into()),
                     database: None,
                     timeout: QUERY_TIMEOUT,
@@ -927,6 +952,18 @@ mod tests {
     fn anything_that_is_not_query_is_left_alone() {
         assert!(parse(&["adit".into()]).is_none());
         assert!(parse(&["adit".into(), "--dump".into()]).is_none());
+    }
+
+    #[test]
+    fn demo_rejects_profile_selection_and_write_access() {
+        for args in [
+            &["-p", "demo", "--demo", "SELECT 1"][..],
+            &["--demo", "-g", "dev", "SELECT 1"],
+            &["--database", "shop", "--demo", "SELECT 1"],
+            &["--demo", "--allow-writes", "SELECT 1"],
+        ] {
+            assert!(err(args).contains("--demo"), "{args:?}");
+        }
     }
 
     #[test]
@@ -1537,11 +1574,12 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         let path = dir.join("config.toml");
         std::fs::write(&path, "[profiles.x\n").expect("write");
-        let out = run_at(
-            &path,
+        let out = run_with(
+            || Config::load(&path),
             ok(&["-p", "x", "SELECT 1"]),
             &mut std::io::sink(),
             &mut |_| {},
+            None,
         )
         .await;
         let _ = std::fs::remove_dir_all(&dir);
