@@ -132,6 +132,16 @@ fn app(focus: Focus, mode: EditorMode) -> App {
 fn test_db() -> Arc<Db> {
     Arc::new(Db::clickhouse_offline())
 }
+fn complete_tables(parent: Parent, relations: Vec<crate::db::Relation>) -> Work {
+    Work::Tables(
+        parent,
+        TableList {
+            relations,
+            incomplete: false,
+        },
+    )
+}
+
 /// A query's reply, addressed as `spawn_query` addresses it.
 fn query_reply(id: &str, tab: crate::ui::tabs::TabId, result: Result<QueryResult, String>) -> Work {
     Work::Query(Box::new(QueryReply {

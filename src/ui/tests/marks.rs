@@ -17,7 +17,7 @@ fn tree(a: &mut App) {
         a,
         Msg::Work(
             g,
-            Work::Tables(
+            complete_tables(
                 Parent::database("beta"),
                 vec!["b_one".into(), "b_two".into()],
             ),

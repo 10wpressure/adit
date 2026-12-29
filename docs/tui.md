@@ -78,7 +78,12 @@ For PostgreSQL, open each database you want to search. In the picker,
 use Ctrl+N and Ctrl+P to move, Enter to open. The preview shows metadata.
 
 `cached` marks a listing loaded from disk while Adit requests current
-metadata. PostgreSQL's `no access` label reflects the privileges reported
+metadata. A `partial` tag on a database or schema means its table list is
+incomplete. The tag stays with a cached list until a complete refresh.
+The picker reports its own coverage. Press `r` in the tree to refresh
+the profile and rebuild its search index the next time you open the picker.
+
+PostgreSQL's `no access` label reflects the privileges reported
 by the server. Hiding a table only changes the tree. Search and completion
 can still find it. See [local state](../SECURITY.md#local-state) for storage paths.
 

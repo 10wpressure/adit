@@ -259,6 +259,18 @@ async fn a_truncated_index_says_so() {
     );
     let screen = render(&mut a, 120, 40);
     assert!(screen.contains("incomplete"), "{screen}");
+    assert!(!screen.contains("row cap"), "{screen}");
+    press_keys(&mut a, &[KeyEvent::from(KeyCode::Esc)]);
+    press(&mut a, " f");
+    assert!(render(&mut a, 120, 40).contains("incomplete"));
+
+    press_keys(&mut a, &[KeyEvent::from(KeyCode::Esc)]);
+    super::selection::on(&mut a, "[ch-dev]");
+    press_catalog(&mut a, "r");
+    press(&mut a, " f");
+    assert_eq!(a.picker.as_ref().map(Picker::pending), Some(1));
+    super::selection::reply(&mut a, "ch-dev", Work::Index(Ok((vec![], false))));
+    assert!(!render(&mut a, 120, 40).contains("incomplete"));
 }
 
 /// The claim the picker cannot make on Postgres: a database with no

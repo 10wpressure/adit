@@ -275,11 +275,15 @@ fn marked(
     spans: Vec<Span<'static>>,
     row: &workspace::Row,
     cached: bool,
+    partial: bool,
     theme: Palette,
 ) -> Vec<Span<'static>> {
     let mut tags = Vec::new();
     if row.hidden {
         tags.push("hidden".to_string());
+    }
+    if partial {
+        tags.push("partial".to_string());
     }
     if cached {
         tags.push("cached".to_string());
@@ -320,18 +324,25 @@ fn tagged(
     spans
 }
 
-/// Enough of a failure to recognise it on one row. The whole chain
-/// stays in the status line, where it can be copied with `␣y`.
-/// Whether a row's children came from the disk cache and have not been
-/// listed afresh; a database answers for a `public` drawn in its place too.
-fn cached_under(cat: &catalog::Catalog, node: &Node) -> bool {
-    node.is_expanded()
-        && (cat.stale.contains(&node.key())
-            || matches!(node, Node::Database { name, .. }
-                if cat.lifts(name)
-                    && cat.stale.contains(&vec![name.clone(), "public".into()])))
+/// A database also carries the listing tags of a lone, lifted public schema.
+fn listing_tags(cat: &catalog::Catalog, node: &Node) -> (bool, bool) {
+    if !node.is_expanded() {
+        return (false, false);
+    }
+    let parent = match node {
+        Node::Database { name, .. } if cat.lifts(name) => catalog::Parent::schema(name, "public"),
+        Node::Database { name, .. } => catalog::Parent::database(name),
+        Node::Schema { database, name, .. } => catalog::Parent::schema(database, name),
+        Node::Table { .. } => return (false, false),
+    };
+    let cached = !cat.stale.is_empty()
+        && (cat.stale.contains(&node.key()) || cat.stale.contains(&parent.key()));
+    let partial = cat.tables.get(&parent).is_some_and(|list| list.incomplete);
+    (cached, partial)
 }
 
+/// Enough of a failure to recognise it on one row. The whole chain
+/// stays in the status line, where it can be copied with `␣y`.
 fn failure_spans(f: &catalog::Failure, theme: Palette) -> [Span<'static>; 2] {
     [
         Span::styled("  ✗ ", theme.alert()),
@@ -591,10 +602,8 @@ fn draw_catalog(f: &mut Frame, app: &mut App, area: Rect) {
                         tagged(spans, &tags, *readable, theme)
                     }
                 };
-                // children drawn from the disk cache, not yet listed afresh;
-                // a database answers for a `public` drawn in its place too
-                let cached = cached_under(&app.catalogs[&row.profile], node);
-                let mut spans = marked(spans, row, cached, theme);
+                let (cached, partial) = listing_tags(&app.catalogs[&row.profile], node);
+                let mut spans = marked(spans, row, cached, partial, theme);
                 // a row that would not open says why, as a connection does
                 if let Some(f) = failure_of(&app.catalogs[&row.profile], node) {
                     spans.extend(failure_spans(f, theme));

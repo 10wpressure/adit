@@ -129,7 +129,7 @@ fn a_catalog_reply_does_not_discard_the_cancel_handle() {
         &mut a,
         Msg::Work(
             g.clone(),
-            Work::Tables(Parent::database("db"), vec!["t".into()]),
+            complete_tables(Parent::database("db"), vec!["t".into()]),
         ),
     );
     assert!(a.running.is_some(), "the cancel handle was thrown away");
@@ -1045,7 +1045,7 @@ fn folding_works_for_an_already_cached_database() {
             &mut a,
             Msg::Work(
                 g,
-                Work::Tables(
+                complete_tables(
                     Parent::database(db),
                     vec![format!("{db}_t").as_str().into()],
                 ),

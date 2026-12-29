@@ -18,6 +18,8 @@ pub(super) fn index_arrived(app: &mut App, origin: &Origin, reply: Result<Index,
                     origin.profile.clone(),
                     format!("{} table list is incomplete", origin.profile),
                 );
+            } else {
+                app.index_notes.remove(&origin.profile);
             }
             tables
         }
@@ -186,8 +188,14 @@ pub(super) fn spawn_schemas(
 pub(super) fn spawn_tables(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, parent: Parent, origin: Origin) {
     let (db, tx) = (db.clone(), tx.clone());
     tokio::spawn(async move {
-        let work = match db.tables(parent.qualifier()).await {
-            Ok(v) => Work::Tables(parent, v),
+        let work = match db.tables_with_truncation(parent.qualifier()).await {
+            Ok((relations, incomplete)) => Work::Tables(
+                parent,
+                catalog::TableList {
+                    relations,
+                    incomplete,
+                },
+            ),
             Err(e) => Work::ListFailed(Unlisted {
                 database: parent.database,
                 qualifier: parent.schema,
@@ -538,7 +546,10 @@ impl App {
             }
         }
         self.failed_index.clear();
-        self.index_notes.clear();
+        // Keep the warning as long as the picker reuses the partial index.
+        self.index.retain(|name, _| self.dbs.contains_key(name));
+        self.index_notes
+            .retain(|name, _| self.index.contains_key(name));
         if !ask.is_empty() {
             self.busy = true;
         }
