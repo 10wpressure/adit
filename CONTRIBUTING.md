@@ -30,17 +30,12 @@ cargo test --all-features
 For adapter or SQL changes, run `mise run full-check` with Docker.
 It includes the [database fixtures and MariaDB regressions](dev/README.md).
 
-On macOS, run `cargo test --locked --features gui --bin adit-gui` when
-changing the GUI, shared APIs or dependencies. The tests run without
-opening a window or loading profiles. For manual testing, run
-`cargo run --features gui --bin adit-gui` with a local profile.
-
-Linux CI runs on PRs and on `master`. The [macOS desktop check](.github/workflows/desktop.yml)
-runs automatically only on PRs touching `src/bin/adit-gui/`, `build.rs`,
-`.cargo/` or the workflow itself. Wait for it when triggered. Changes to
-`Cargo.toml` and `Cargo.lock` alone skip it, including version bumps.
-For shared API or dependency changes without a local Mac, run **Actions →
-desktop → Run workflow** on the PR branch.
+[CI](.github/workflows/ci.yml) runs on Linux for PRs and pushes to `master`.
+For GUI, shared API or dependency changes, run the desktop tests locally
+on macOS. The full `mise run check` includes them on a Mac. To run just
+these tests without opening a window or loading profiles, use
+`cargo test --locked --features gui --bin adit-gui`. For manual testing,
+run `cargo run --features gui --bin adit-gui` with a local profile.
 
 `mise run hooks` installs a pre-commit hook for the fast checks.
 `mise run install-on-commit` installs an optional post-commit hook that
@@ -74,9 +69,10 @@ Use a patch release for fixes and a minor release for new features during
 0.x development. Call out breaking changes in the release notes. Update
 `Cargo.toml` and `Cargo.lock` together through a pull request.
 
-From a clean, current `master` with green CI, run the packaging checks
-below and confirm the version matches the release. Create a signed tag
-only when ready to release. The commands for 0.1.0 are shown below.
+From a clean, current `master` with green CI, run the [local desktop
+tests](#local-checks) on macOS and the packaging checks below. Confirm the
+version matches the release. Create a signed tag only when ready to release.
+The commands for 0.1.0 are shown below.
 
 ```sh
 git tag -s v0.1.0 -m "Adit v0.1.0"
