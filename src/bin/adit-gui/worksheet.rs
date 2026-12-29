@@ -620,7 +620,12 @@ impl Worksheet {
 fn connection_message(details: &str) -> (&'static str, &'static str) {
     // Drivers can flatten transport errors while scrubbing credentials.
     let message = details.to_ascii_lowercase();
-    if message.contains("connection refused") {
+    if message.contains("secret command failed (exit status: 127)") {
+        (
+            "Check the credential helper",
+            "A command may be missing. Check the helper and its dependencies, or use an absolute path in the profile.",
+        )
+    } else if message.contains("connection refused") {
         (
             "Connection refused",
             "Check that the database is running and the profile points to the right host and port.",
@@ -945,6 +950,10 @@ mod tests {
 
     #[test]
     fn connection_summary_handles_wrapped_and_unknown_errors() {
+        assert_eq!(
+            connection_message("resolving url_command: secret command failed (exit status: 127)").0,
+            "Check the credential helper"
+        );
         assert_eq!(
             connection_message(
                 "checking readonly: tcp connect error: Connection refused (os error 61)"

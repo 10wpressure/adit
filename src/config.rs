@@ -986,6 +986,8 @@ fn drain(
 struct Helpers(std::sync::Mutex<HelperState>);
 
 struct HelperState {
+    #[cfg(all(target_os = "macos", feature = "gui"))]
+    path: Option<&'static str>,
     running: Vec<u32>,
     ended: bool,
 }
@@ -993,12 +995,29 @@ struct HelperState {
 /// The process's own.
 static HELPERS: Helpers = Helpers::new();
 
+/// Finder omits Homebrew from PATH. Extend only the desktop helper's
+/// child environment, leaving custom paths and the parent process alone.
+#[cfg(all(target_os = "macos", feature = "gui"))]
+pub fn use_desktop_helper_path() {
+    HELPERS.configure_path(std::env::var_os("PATH").as_deref());
+}
+
 impl Helpers {
     const fn new() -> Self {
         Self(std::sync::Mutex::new(HelperState {
+            #[cfg(all(target_os = "macos", feature = "gui"))]
+            path: None,
             running: Vec::new(),
             ended: false,
         }))
+    }
+
+    #[cfg(all(target_os = "macos", feature = "gui"))]
+    fn configure_path(&self, path: Option<&std::ffi::OsStr>) {
+        if path == Some(std::ffi::OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")) {
+            self.state().path =
+                Some("/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin");
+        }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, HelperState> {
@@ -1014,6 +1033,10 @@ impl Helpers {
     ) -> Result<(std::process::Child, Running<'_>)> {
         let mut state = self.state();
         ensure!(!state.ended, "adit is exiting");
+        #[cfg(all(target_os = "macos", feature = "gui"))]
+        if let Some(path) = state.path {
+            command.env("PATH", path);
+        }
         let child = command.spawn()?;
         let pid = child.id();
         state.running.push(pid);
@@ -1405,6 +1428,21 @@ gpg: decryption failed: No secret key";
             );
             assert_eq!(format!("{e:#}"), "secret command failed (exit status: 2)");
         }
+    }
+
+    #[cfg(all(target_os = "macos", feature = "gui"))]
+    #[test]
+    fn finder_helpers_search_homebrew_after_system_tools() -> Result<()> {
+        let helpers = Helpers::new();
+        helpers.configure_path(Some("/custom/bin".as_ref()));
+        assert!(helpers.state().path.is_none());
+        helpers.configure_path(Some("/usr/bin:/bin:/usr/sbin:/sbin".as_ref()));
+        let path = run_secret_command_in(&helpers, "printf %s \"$PATH\"", SECRET_TIMEOUT)?;
+        assert_eq!(
+            path.expose(),
+            "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+        );
+        Ok(())
     }
 
     /// The deadline has to leave the ordinary case alone.

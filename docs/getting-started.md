@@ -83,6 +83,12 @@ password_command = "gopass show -o db/shop"
 For pass, replace the last line with `password_command = "pass show db/shop"`.
 Use an entry containing only the password. Adit reads the entire output.
 
+When launched from Finder with the default macOS search path, Adit adds
+`/opt/homebrew/bin` and `/usr/local/bin` after the system directories for
+credential commands. Custom paths stay unchanged. If a command exits
+with status 127, check that the helper and its dependencies are on that
+path. You can use the helper's absolute path in the profile.
+
 `adit query` defaults to read-only. This group stays read-only even with
 `--allow-writes`.
 Use a restricted database role. An agent with shell access as your user
