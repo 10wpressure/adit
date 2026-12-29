@@ -1202,8 +1202,7 @@ fn reload(app: &mut App, tx: &mpsc::Sender<Msg>) {
     cat.schemas.clear();
     cat.databases.clear();
     cat.stale.clear();
-    cat.columns.clear();
-    cat.requested.clear();
+    app.clear_profile_completions(&profile);
     app.busy = true;
     app.status = format!("reloading {profile}…");
     let origin = app.origin(&profile);

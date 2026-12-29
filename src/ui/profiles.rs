@@ -173,6 +173,7 @@ impl App {
     }
 
     fn clear_profile_results(&mut self, profile: &str) {
+        self.clear_profile_completions(profile);
         for (conn, tabs) in &mut self.tabs {
             if crate::conn::split_conn(conn).0 == profile {
                 tabs.expire_browse();
@@ -197,6 +198,7 @@ pub(super) fn swept(app: &mut App, names: &[String], by: ClosedBy) {
         .any(|name| app.dbs.get(name).is_some_and(|db| db.keeps_session()));
     for name in names {
         app.dbs.remove(name);
+        app.clear_completion(name);
         app.expire_browse(name);
         app.workspace.went_idle(name);
     }
@@ -731,6 +733,7 @@ pub(super) fn reopened(
         app.expire_browse(&name);
     }
     let active = name == app.active;
+    app.clear_completion(&name);
     app.dbs.insert(name, db);
     if !active {
         return;

@@ -144,7 +144,7 @@ enum Work {
     /// a database's schemas, where the engine has them
     Schemas(String, Vec<crate::db::Schema>),
     /// columns of one table, fetched because completion asked
-    Columns(String, String, Vec<String>),
+    Columns(u64, complete::Located, Option<Vec<String>>),
     /// every table on one connection, fetched because the picker asked.
     /// `Err` and the truncation flag both reach the overlay: a failure
     /// cached as an empty index would drop that connection out of the
@@ -225,6 +225,8 @@ fn verbose(a: Access) -> &'static str {
 struct App {
     /// one per profile; there is no shared cache to leak between connections
     catalogs: HashMap<String, Catalog>,
+    /// Column names and pending lookups belong to a full connection key.
+    completions: HashMap<String, complete::Lookup>,
     /// the cursor and the filter, over every connection at once. The
     /// cursor is deliberately *not* `active`: moving it must not carry
     /// the query buffer to another database.
@@ -252,8 +254,7 @@ struct App {
     failed: HashMap<String, String>,
     /// which connection the editor runs against, as a connection name:
     /// `profile`, or `profile/database` where Postgres has opened a
-    /// second database. The tree, the catalogs and the epochs are all
-    /// keyed by *profile*, so this is split wherever one is wanted.
+    /// second database. Only the profile tree needs the split name.
     active: String,
     /// snapshotted once: drawing a frame must never wait on the registry lock
     profiles: Vec<ProfileRow>,
@@ -711,9 +712,33 @@ impl App {
             .is_some_and(|to| to != name || (self.active == name && self.dbs.contains_key(name)))
     }
 
+    fn clear_completion(&mut self, conn: &str) {
+        if let Some(lookup) = self.completions.get_mut(conn) {
+            lookup.clear();
+        }
+        if self.active == conn {
+            self.menu = None;
+        }
+    }
+
+    fn clear_profile_completions(&mut self, profile: &str) {
+        for (conn, lookup) in &mut self.completions {
+            if crate::conn::split_conn(conn).0 == profile {
+                lookup.clear();
+            }
+        }
+        if self.active_profile() == profile {
+            self.menu = None;
+        }
+    }
+
     /// Invalidate everything in flight for one connection, without
     /// disturbing the others.
     fn invalidate(&mut self, profile: &str) -> Origin {
+        self.completions.remove(profile);
+        if self.active == profile {
+            self.menu = None;
+        }
         let next = self.epoch(profile).next();
         self.epochs.insert(profile.to_owned(), next);
         Origin {
@@ -829,6 +854,7 @@ fn build_app(
     let placeholder = initial_sql.is_none();
     let mut app = App {
         catalogs: HashMap::new(),
+        completions: HashMap::new(),
         workspace: workspace::Workspace::default(),
         // loaded by `run`, which can report a file it cannot read
         marks: marks::Marks::in_memory(),
@@ -1192,8 +1218,8 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             app.view_arrived(&origin.profile, *r);
         }
         Work::Databases(names) => databases_arrived(app, &origin, names, tx),
-        Work::Columns(database, table, names) => {
-            columns_arrived(app, &origin, database, table, names);
+        Work::Columns(generation, key, names) => {
+            columns_arrived(app, &origin, generation, key, names);
         }
         Work::Index(tables) => index_arrived(app, &origin, tables),
         Work::Tables(database, qualifier, names) => {

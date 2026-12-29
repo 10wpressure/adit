@@ -24,8 +24,8 @@ pub(super) fn editing(sql: &str) -> App {
             ),
         ),
     );
-    let cat = a.catalog_of("ch-dev");
-    cat.columns.insert(
+    let lookup = a.completions.entry("ch-dev".into()).or_default();
+    lookup.columns.insert(
         ("adit_dev".into(), "orders".into()),
         vec!["id".into(), "amount".into(), "currency".into()],
     );
@@ -218,7 +218,7 @@ async fn columns_are_requested_once_not_per_keystroke() {
     for c in ['.', 'n', 'a', 'm'] {
         press_keys(&mut a, &[plain(KeyCode::Char(c))]);
     }
-    let asked = &a.catalog_of("ch-dev").requested;
+    let asked = &a.completions["ch-dev"].pending;
     assert_eq!(asked.len(), 1, "one table, one query — got {asked:?}");
 }
 
@@ -314,9 +314,11 @@ async fn an_empty_fetch_says_there_is_nothing_to_complete() {
         &mut a,
         Msg::Work(
             g,
-            Work::Columns("adit_dev".into(), "users".into(), Vec::new()),
+            Work::Columns(0, ("adit_dev".into(), "users".into()), Some(Vec::new())),
         ),
     );
+    press_keys(&mut a, &[ctrl('n')]);
+    assert!(a.completions["ch-dev"].pending.is_empty());
     let screen = render(&mut a, 120, 30);
     assert!(
         screen.contains("no columns to complete here"),
@@ -326,4 +328,143 @@ async fn an_empty_fetch_says_there_is_nothing_to_complete() {
         !screen.contains("┌ complete "),
         "the menu waits on a fetch that finished:\n{screen}"
     );
+}
+
+fn postgres_orders() -> App {
+    let mut a = editing("SELECT o. FROM orders o");
+    a.content.editor().cursor.col = "SELECT o.".len();
+    a.profiles[0].name = "pg-dev".into();
+    for (conn, database) in [("pg-dev", "home"), ("pg-dev/other", "other")] {
+        a.dbs
+            .insert(conn.into(), Arc::new(Db::postgres_offline(database)));
+        a.catalog_of("pg-dev")
+            .tables
+            .insert((database.into(), "public".into()), vec!["orders".into()]);
+    }
+    a.active = "pg-dev/other".into();
+    a
+}
+
+fn orders_reply(a: &App, conn: &str, name: &str) -> Msg {
+    Msg::Work(
+        a.origin(conn),
+        Work::Columns(
+            a.completions[conn].generation,
+            ("public".into(), "orders".into()),
+            Some(vec![name.into()]),
+        ),
+    )
+}
+
+#[tokio::test]
+async fn postgres_completion_uses_the_active_database() {
+    let mut a = postgres_orders();
+    for (conn, name) in [("pg-dev", "home_only"), ("pg-dev/other", "other_only")] {
+        a.active = conn.into();
+        press_keys(&mut a, &[ctrl('n')]);
+        let reply = orders_reply(&a, conn, name);
+        apply_t(&mut a, reply);
+        assert_eq!(offered(&a), [name]);
+        press_keys(&mut a, &[plain(KeyCode::Esc)]);
+    }
+    press_keys(&mut a, &[ctrl('n')]);
+    assert_eq!(offered(&a), ["other_only"]);
+}
+
+#[tokio::test]
+async fn postgres_completion_refreshes_when_secondary_columns_arrive() {
+    let mut a = postgres_orders();
+    press_keys(&mut a, &[ctrl('n')]);
+    assert_eq!(a.menu.as_ref().unwrap().pending.len(), 1);
+    let reply = orders_reply(&a, &a.active, "other_only");
+    apply_t(&mut a, reply);
+    assert_eq!(offered(&a), ["other_only"]);
+    assert_eq!(a.menu.as_ref().unwrap().pending, []);
+}
+
+#[tokio::test]
+async fn late_home_columns_wait_for_the_home_editor() {
+    let mut a = postgres_orders();
+    let reg = open_registry(&a);
+    let activate = |a: &mut App, conn: &str| {
+        let db = a.dbs[conn].clone();
+        assert!(crate::ui::profiles::activate_open(
+            a,
+            &reg,
+            conn.into(),
+            &db
+        ));
+        a.content.editor().mode = EditorMode::Insert;
+        a.content.editor().cursor = edtui::Index2::new(0, "SELECT o.".len());
+        press_keys(a, &[ctrl('n')]);
+    };
+    activate(&mut a, "pg-dev");
+    let home = orders_reply(&a, "pg-dev", "home_only");
+    activate(&mut a, "pg-dev/other");
+    apply_t(&mut a, home);
+    assert_eq!(offered(&a), Vec::<String>::new());
+    assert_eq!(a.menu.as_ref().unwrap().pending.len(), 1);
+    let other = orders_reply(&a, "pg-dev/other", "other_only");
+    apply_t(&mut a, other);
+    assert_eq!(offered(&a), ["other_only"]);
+    activate(&mut a, "pg-dev");
+    assert_eq!(offered(&a), ["home_only"]);
+}
+
+#[tokio::test]
+async fn refresh_and_reconnect_discard_stale_secondary_columns() {
+    let mut a = postgres_orders();
+    let conn = a.active.clone();
+    for reload in [true, false] {
+        press_keys(&mut a, &[ctrl('n')]);
+        let stale = orders_reply(&a, &conn, "stale");
+        if reload {
+            a.focus = Focus::Catalog;
+            a.rebuild_workspace();
+            super::selection::on(&mut a, "[pg-dev]");
+            press_catalog(&mut a, "r");
+            a.catalog_of("pg-dev")
+                .tables
+                .insert(("other".into(), "public".into()), vec!["orders".into()]);
+            a.focus = Focus::Editor;
+        } else {
+            apply_t(&mut a, Msg::Closed(vec![conn.clone()], ClosedBy::Reload));
+            super::selection::reply(
+                &mut a,
+                &conn,
+                Work::Connected(conn.clone(), Arc::new(Db::postgres_offline("other"))),
+            );
+        }
+        assert!(a.menu.is_none());
+        press_keys(&mut a, &[ctrl('n')]);
+        apply_t(&mut a, stale);
+        assert_eq!(offered(&a), Vec::<String>::new());
+        assert_eq!(a.menu.as_ref().unwrap().pending.len(), 1);
+    }
+    let current = orders_reply(&a, &conn, "fresh");
+    apply_t(&mut a, current);
+    assert_eq!(offered(&a), ["fresh"]);
+}
+
+#[tokio::test]
+async fn failed_columns_retry_only_on_explicit_completion() {
+    let mut a = postgres_orders();
+    let (tx, mut rx) = mpsc::channel(2);
+    // The offline connection refuses the fetch. Exercise the worker too.
+    open_menu(&mut a, &tx);
+    let failure = tokio::time::timeout(std::time::Duration::from_secs(4), rx.recv())
+        .await
+        .expect("column reply")
+        .expect("worker");
+    apply_t(&mut a, failure);
+    assert!(a.menu.is_none());
+    assert!(a.status.contains("retry"));
+    press_keys(&mut a, &[plain(KeyCode::Char('n'))]);
+    assert!(a.completions[&a.active].pending.is_empty());
+    press_keys(&mut a, &[ctrl('n')]);
+    assert_eq!(a.menu.as_ref().unwrap().pending.len(), 1);
+    let reply = orders_reply(&a, &a.active, "name");
+    apply_t(&mut a, reply);
+    assert!(!a.status.contains("retry"));
+    assert_eq!(offered(&a), ["name"]);
 }
