@@ -28,6 +28,7 @@ pub(super) struct Worker {
 }
 
 pub(super) fn run() -> anyhow::Result<()> {
+    adit::config::use_desktop_helper_path();
     let runtime = tokio::runtime::Runtime::new()?;
     let path = Config::path();
     let (config, message) = match Config::load(&path) {

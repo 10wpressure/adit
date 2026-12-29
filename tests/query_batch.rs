@@ -265,6 +265,11 @@ fn credential_errors_keep_commands_and_output_private() -> anyhow::Result<()> {
     for (body, reason, blocked) in [
         (":", "produced no output", false),
         (
+            "cat payload; cat payload >&2; exit 127",
+            "exit status: 127",
+            false,
+        ),
+        (
             "cat payload; cat payload >&2; exit 7",
             "exit status: 7",
             false,
