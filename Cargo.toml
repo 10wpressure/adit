@@ -11,7 +11,7 @@ readme = "README.md"
 keywords = ["sql", "cli", "tui", "database", "json"]
 categories = ["command-line-utilities", "database"]
 include = [
-    "/src/**/*.rs", "/tests/*.rs",
+    "/src/**/*.rs", "/tests/**/*.rs",
     "/examples/notices.rs", "/dev/notice-fallbacks.txt",
     "/assets/demo.sql", "/docs/config.example.toml",
     "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT",
