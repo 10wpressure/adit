@@ -118,7 +118,7 @@ impl PgDb {
                 super::QUERY_TIMEOUT,
             )
             .await?;
-        Ok(r.rows.into_iter().filter_map(|mut c| c.pop()).collect())
+        r.database_names(0)
     }
 
     /// Schemas of the connected database, and whether this role may use
@@ -134,6 +134,7 @@ impl PgDb {
                 super::QUERY_TIMEOUT,
             )
             .await?;
+        r.check_identifier(0, "schema")?;
         Ok(super::schemas(r))
     }
 

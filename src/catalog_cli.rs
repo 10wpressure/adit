@@ -32,7 +32,10 @@ adit profiles, tables, describe — the catalog without a terminal
 
 profiles lists names, group, engine, read-only and production — never a url,
 a user or a secret. tables lists names with their kind and whether this role
-can read them. describe is the tree's s and S: columns, then indexes (JSON
+can read them. tables omits entries whose names or qualifiers cannot be
+read intact. Partial lists exit 0 with a warning on stderr in both formats
+and truncated=true in JSON.
+describe is the tree's s and S: columns, then indexes (JSON
 only; CSV has room for the columns alone). TABLE may be schema.table.
 --foreign-keys lists outgoing declared keys as JSON except on ClickHouse.
 --database opens that database on the profile's server. For SQLite it
@@ -62,7 +65,7 @@ pub struct Args {
     pub format: Format,
 }
 
-/// `(database, qualifier, relation)` rows, and whether the cap cut them.
+/// `(database, qualifier, relation)` rows, and whether any were omitted.
 type Listing = (Vec<(String, String, Relation)>, bool);
 
 /// `None` when the first word is not one of the three.
@@ -299,7 +302,7 @@ async fn tables(db: &Arc<Db>, args: &Args) -> Outcome {
     ];
     let mut notes = Vec::new();
     if truncated {
-        notes.push("the table list reached a size limit and is incomplete".into());
+        notes.push("the table list is incomplete (size limit or unreadable identifier)".into());
     }
     Outcome {
         failure: None,
@@ -822,6 +825,49 @@ mod tests {
                     }
                 }
             }
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_catalog_omits_damaged_names_in_both_formats() -> anyhow::Result<()> {
+        use adit::db::{CELL_CAP, ELIDED};
+
+        let (cfg, dir) = lite("names").await;
+        let db = Db::sqlite(&dir.join("l.db").to_string_lossy(), Access::ReadWrite).await?;
+        let exact = "x".repeat(CELL_CAP);
+        for name in [
+            exact.clone(),
+            ELIDED.to_owned(),
+            format!("{exact}xA"),
+            format!("{exact}xB"),
+        ] {
+            db.query(&format!("CREATE VIEW \"{name}\" AS SELECT 42"))
+                .await?;
+        }
+        db.close().await;
+        for database in [None, Some("main".into())] {
+            let mut args = run_args(&["tables", "-p", "lite"]);
+            args.database = database;
+            let json = execute(cfg.clone(), args.clone()).await;
+            args.format = Format::Csv;
+            let csv = execute(cfg.clone(), args).await;
+            assert_eq!((json.code, csv.code), (OK, OK));
+            let data: Value = serde_json::from_str(&json.data)?;
+            assert_eq!(data["truncated"], true);
+            let names: Vec<_> = data["tables"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, ["t", &exact, ELIDED]);
+            assert_eq!(csv.data.lines().count(), 4);
+            assert!(csv.data.contains(&format!(",{exact},")));
+            assert!(csv.data.contains(&format!(",{ELIDED},")));
+            assert_eq!(csv.notes, json.notes);
+            assert!(json.notes.join(" ").contains("incomplete"));
         }
         std::fs::remove_dir_all(dir)?;
         Ok(())

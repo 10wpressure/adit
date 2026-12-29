@@ -112,8 +112,7 @@ enum ClosedBy {
     Reload,
 }
 
-/// `(database, qualifier, name)` per table, and whether the row cap cut
-/// the list short.
+/// `(database, qualifier, name)` per table, and whether the list is incomplete.
 type Index = (Vec<(String, String, crate::db::Relation)>, bool);
 
 /// Which table a preview is of. The connection is the profile, not the
@@ -294,7 +293,7 @@ struct App {
     /// than a cache hit on nothing
     failed_index: HashSet<String>,
     /// what to tell the user about an index, per connection: a failure, or
-    /// a row cap that cut it short
+    /// an incomplete listing
     index_notes: HashMap<String, String>,
     /// structure per previewed table, kept for the session. A picker is
     /// walked back and forth, so the second visit should cost nothing.

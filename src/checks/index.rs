@@ -89,7 +89,7 @@ async fn one(reg: &mut Registry, e: &Engine) -> Result<String> {
     ensure!(!index.is_empty(), "the index is empty");
     // the fixtures are a handful of tables, so a cap hit here would mean
     // the cap is far lower than anything this check could reason about
-    ensure!(!truncated, "the index hit the row cap on the dev stack");
+    ensure!(!truncated, "the index is incomplete on the dev stack");
 
     for want in MUST_HAVE {
         ensure!(

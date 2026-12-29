@@ -29,9 +29,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-// Version 1 cannot distinguish same-named parents, including failure keys.
-// Rebuild it on the next listing. User marks live in a separate file.
-pub const VERSION: u32 = 2;
+// Older snapshots can contain shortened identifiers without the original loss flags.
+pub const VERSION: u32 = 3;
 
 /// One profile's catalog, as last listed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

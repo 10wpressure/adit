@@ -59,9 +59,15 @@ kind, partition count and a `readable` hint. Engines that cannot check
 permissions during listing return `true` for that hint. PostgreSQL
 partitions appear as a count on the parent. Filter with `--schema` on PostgreSQL.
 
-Check the top-level `truncated` flag even for filtered listings. Exactly
-10,000 entries can be complete. When a listing is incomplete, Adit also
-warns on stderr in both JSON and CSV modes.
+Check `truncated` even for filtered listings. Adit omits entries when a
+name or qualifier exceeds 65,536 bytes or cannot be read intact. An identifier
+of exactly 65,536 bytes fits. A literal `…[truncated]` in a name is valid.
+Row and byte limits can also shorten a listing. Exactly 10,000 entries can
+be complete.
+
+Partial listings exit 0, set `truncated` to `true` in JSON and warn on
+stderr in both JSON and CSV modes. A missing entry in a partial list does
+not establish that the object is absent.
 
 `describe` accepts a table name or a qualified name such as `public.orders`.
 JSON includes columns and indexes. CSV includes columns only. If any requested

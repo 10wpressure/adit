@@ -16,7 +16,7 @@ pub(super) fn index_arrived(app: &mut App, origin: &Origin, reply: Result<Index,
             if truncated {
                 app.index_notes.insert(
                     origin.profile.clone(),
-                    format!("{} hit the row cap", origin.profile),
+                    format!("{} table list is incomplete", origin.profile),
                 );
             }
             tables

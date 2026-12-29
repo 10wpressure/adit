@@ -435,7 +435,7 @@ impl MySqlDb {
                 super::QUERY_TIMEOUT,
             )
             .await?;
-        Ok(r.rows.into_iter().filter_map(|mut c| c.pop()).collect())
+        r.database_names(0)
     }
 
     /// Columns, types, nullability and key membership.
