@@ -1,6 +1,6 @@
 [package]
 name = "adit-db"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 # Minimum supported Rust version. The local mise pin is maintained separately.
 rust-version = "1.98"
