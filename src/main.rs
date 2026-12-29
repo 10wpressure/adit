@@ -22,7 +22,8 @@ adit — a terminal SQL client for MySQL, PostgreSQL, ClickHouse and SQLite
     adit query ...        run one statement and print it (adit query --help)
     adit profiles|tables|describe ...
                           the catalog without a terminal (adit tables --help)
-    adit --demo           a small sample database, no config, no server
+    adit --demo           browse the sample database in the terminal UI
+    adit query --demo SQL query the same sample data without a profile
     adit --dump           print the catalog and a sample query
                           (--expect-precision: fail without the dev fixture)
     adit --key-probe      report what your terminal sends, for a bug report

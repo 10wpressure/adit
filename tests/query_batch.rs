@@ -35,6 +35,46 @@ fn run(dir: &std::path::Path, args: &[&str]) -> std::io::Result<std::process::Ou
         .output()
 }
 
+#[test]
+fn query_demo_needs_no_setup_and_ignores_profiles() -> anyhow::Result<()> {
+    let dir = fixture("demo")?;
+    let config = dir.join("adit/config.toml");
+    let query = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_adit"))
+            .env_clear()
+            .env("HOME", &dir)
+            .env("XDG_CONFIG_HOME", &dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("PATH", "")
+            .args(["query", "--demo"])
+            .args(args)
+            .output()
+    };
+    let sql = "select id, total from orders order by id limit 2";
+    let saved = dir.join("saved.toml");
+    fs::rename(&config, &saved)?;
+    let first = query(&[sql])?;
+    assert!(!config.exists());
+    fs::rename(&saved, &config)?;
+    let csv = query(&["-f", "csv", sql])?;
+    let write = query(&["DELETE FROM orders"])?;
+    fs::write(&config, "[broken")?;
+    let batch = query(&["--batch", "select count(*) from orders; select 42"])?;
+    fs::remove_dir_all(dir)?;
+
+    assert!(first.status.success());
+    let doc: Value = serde_json::from_slice(&first.stdout)?;
+    assert_eq!(doc["rows"], json!([["1", "19.99"], ["2", "4.50"]]));
+    assert!(csv.status.success());
+    assert_eq!(csv.stdout, b"id,total\n1,19.99\n2,4.50\n");
+    assert_eq!(write.status.code(), Some(1));
+    assert!(batch.status.success());
+    let batch: Value = serde_json::from_slice(&batch.stdout)?;
+    assert_eq!(batch["statements"][0]["rows"], json!([["7"]]));
+    assert_eq!(batch["statements"][1]["rows"], json!([["42"]]));
+    Ok(())
+}
+
 async fn clickhouse_reply(
     body: &str,
     split: usize,

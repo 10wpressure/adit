@@ -2,10 +2,17 @@
 
 Use `adit profiles` to discover connections, `tables` and `describe` to
 inspect a schema, then `query` to run SQL. These commands work without
-a terminal. The [quickstart](getting-started.md#try-the-cli) creates a
+a terminal. The [profile example](getting-started.md#try-a-temporary-profile) creates a
 disposable SQLite profile named `shop`. To try another query, insert it
 before the closing `)`. Server examples require separate profiles.
-`adit --demo` opens the interactive UI and cannot supply a CLI profile.
+
+## Built-in demo
+
+`adit query --demo 'select count(*) from orders'` opens the same read-only
+SQLite database as the interactive `adit --demo`. It builds the database
+in the cache on first use and skips config and credential lookup.
+The usual output, file, timeout and batch options apply. Combining
+`--demo` with `-p`, `-g`, `--database` or `--allow-writes` exits with code 3.
 
 ## Profiles and access
 

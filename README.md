@@ -41,20 +41,20 @@ cargo install --path . --locked --bin adit
 
 ## Quick start
 
-In the demo, expand `main` and press Enter on `orders` to preview the
+Run `adit --demo`, expand `main` and press Enter on `orders` to preview the
 table. Press Space in Normal mode for shortcuts.
 
 ### Try the CLI
 
-The [SQLite quickstart](https://github.com/10wpressure/adit/blob/master/docs/getting-started.md#try-the-cli)
-creates a temporary `shop` profile and runs this query. Adit returns JSON
-by default.
+Query the same sample data without a profile or a running server.
+Build from source for this command. On 0.1.1 and earlier, use the
+[temporary SQLite profile](https://github.com/10wpressure/adit/blob/master/docs/getting-started.md#try-a-temporary-profile).
 
 ```sh
-adit query -p shop 'select id, total from orders order by id limit 2'
+adit query --demo 'select id, total from orders order by id limit 2'
 ```
 
-The result includes `"rows": [["1", "19.99"], ["2", "4.50"]]`.
+The JSON result includes `"rows": [["1", "19.99"], ["2", "4.50"]]`.
 For CSV, add `-f csv` before the SQL.
 
 ### Connect to a database

@@ -223,6 +223,7 @@ fn sql(engine: &str, cases: &[(&str, Expect)]) -> String {
 
 fn run(profile: &str, sql: String, allow_writes: bool) -> Args {
     Args {
+        demo: false,
         profile: Some(profile.into()),
         database: None,
         timeout: adit::db::QUERY_TIMEOUT,
