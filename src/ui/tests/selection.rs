@@ -46,8 +46,7 @@ fn databases(names: &[&str]) -> Work {
 
 fn tables(database: &str, names: &[&str]) -> Work {
     Work::Tables(
-        database.into(),
-        database.into(),
+        Parent::database(database),
         names.iter().map(|n| (*n).into()).collect(),
     )
 }
@@ -173,8 +172,7 @@ async fn a_schema_its_tables_replace_hands_the_cursor_to_the_first() {
         &mut a,
         "ch-dev",
         Work::Tables(
-            "adit_dev".into(),
-            "public".into(),
+            Parent::schema("adit_dev", "public"),
             vec!["orders".into(), "users".into()],
         ),
     );

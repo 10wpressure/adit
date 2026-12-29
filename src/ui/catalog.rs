@@ -15,6 +15,42 @@ use std::collections::{HashMap, HashSet};
 
 use crate::db::{Kind, Relation, Schema};
 
+/// A table listing belongs to either a database or a schema within it.
+/// A schema may have the same name as its database.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub struct Parent {
+    pub database: String,
+    pub schema: Option<String>,
+}
+
+impl Parent {
+    pub fn database(name: impl Into<String>) -> Self {
+        Self {
+            database: name.into(),
+            schema: None,
+        }
+    }
+
+    pub fn schema(database: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            database: database.into(),
+            schema: Some(name.into()),
+        }
+    }
+
+    pub fn qualifier(&self) -> &str {
+        self.schema.as_deref().unwrap_or(&self.database)
+    }
+
+    pub fn key(&self) -> Vec<String> {
+        let mut key = vec![self.database.clone()];
+        key.extend(self.schema.clone());
+        key
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Node {
     Database {
@@ -31,15 +67,7 @@ pub enum Node {
         readable: bool,
     },
     Table {
-        /// the database it lives in. Not the SQL qualifier on Postgres —
-        /// `"adit_dev"."orders"` is a cross-database reference there and
-        /// is rejected — so it is kept apart from `qualifier` rather than
-        /// doubling as it.
-        database: String,
-        /// what actually qualifies this table in SQL: the schema where
-        /// there is one, the database where there is not. Every `quote`,
-        /// `structure` and completion lookup uses this and only this.
-        qualifier: String,
+        parent: Parent,
         name: String,
         /// table, view, materialized view…, drawn as a tag beside the name
         kind: Kind,
@@ -55,19 +83,7 @@ impl Node {
         match self {
             Node::Database { .. } => 0,
             Node::Schema { .. } => 1,
-            // under a schema when there is one, under the database when
-            // there is not
-            Node::Table {
-                database,
-                qualifier,
-                ..
-            } => {
-                if database == qualifier {
-                    1
-                } else {
-                    2
-                }
-            }
+            Node::Table { parent, .. } => 1 + usize::from(parent.schema.is_some()),
         }
     }
 
@@ -77,18 +93,11 @@ impl Node {
         match self {
             Node::Database { name, .. } => vec![name.clone()],
             Node::Schema { database, name, .. } => vec![database.clone(), name.clone()],
-            Node::Table {
-                database,
-                qualifier,
-                name,
-                ..
-            } if database == qualifier => vec![database.clone(), name.clone()],
-            Node::Table {
-                database,
-                qualifier,
-                name,
-                ..
-            } => vec![database.clone(), qualifier.clone(), name.clone()],
+            Node::Table { parent, name, .. } => {
+                let mut key = parent.key();
+                key.push(name.clone());
+                key
+            }
         }
     }
 
@@ -110,12 +119,8 @@ impl Node {
 #[derive(Default)]
 pub struct Catalog {
     pub nodes: Vec<Node>,
-    /// tables per database, so collapse/expand does not re-query
-    /// tables per `(database, qualifier)`. Keyed by both, because every
-    /// Postgres database has a `public` schema: keyed by qualifier
-    /// alone, the second database's tables landed under the first one's
-    /// `public` and piled up there.
-    pub tables: HashMap<(String, String), Vec<Relation>>,
+    /// Include the database because each PostgreSQL database can have a public schema.
+    pub tables: HashMap<Parent, Vec<Relation>>,
     /// whether the database list has been fetched, so switching back to a
     /// connection does not re-query what is already on screen
     pub loaded: bool,
@@ -211,16 +216,6 @@ fn age(secs: u64) -> String {
     }
 }
 
-/// The key of the row a `(database, qualifier)` level hangs from: the
-/// database itself where it is the qualifier, the schema where it is not.
-pub fn level_key(database: &str, qualifier: &str) -> Vec<String> {
-    if database == qualifier {
-        vec![database.to_owned()]
-    } else {
-        vec![database.to_owned(), qualifier.to_owned()]
-    }
-}
-
 impl Catalog {
     /// Draw what the disk cache had, before anything is fetched.
     ///
@@ -247,8 +242,8 @@ impl Catalog {
             self.schemas.insert(db, list);
         }
         for l in entry.tables {
-            self.stale.insert(level_key(&l.database, &l.qualifier));
-            self.tables.insert((l.database, l.qualifier), l.relations);
+            self.stale.insert(l.parent.key());
+            self.tables.insert(l.parent, l.relations);
         }
         for f in entry.failures {
             self.failures.insert(
@@ -272,15 +267,12 @@ impl Catalog {
         let mut tables: Vec<crate::ui::cache::Level> = self
             .tables
             .iter()
-            .map(
-                |((database, qualifier), relations)| crate::ui::cache::Level {
-                    database: database.clone(),
-                    qualifier: qualifier.clone(),
-                    relations: relations.clone(),
-                },
-            )
+            .map(|(parent, relations)| crate::ui::cache::Level {
+                parent: parent.clone(),
+                relations: relations.clone(),
+            })
             .collect();
-        tables.sort_by(|a, b| (&a.database, &a.qualifier).cmp(&(&b.database, &b.qualifier)));
+        tables.sort_by(|a, b| a.parent.cmp(&b.parent));
         crate::ui::cache::Entry {
             version: crate::ui::cache::VERSION,
             fingerprint: fingerprint.to_owned(),
@@ -316,7 +308,8 @@ impl Catalog {
         // a database that is gone takes what was listed under it along, or
         // it would be saved again on every write and come back as cached
         // if the name ever reappeared
-        self.tables.retain(|(d, _), _| names.contains(d));
+        self.tables
+            .retain(|parent, _| names.contains(&parent.database));
         self.schemas.retain(|d, _| names.contains(d));
         self.stale
             .retain(|k| k.first().is_none_or(|d| names.contains(d)));
@@ -335,18 +328,12 @@ impl Catalog {
         self.loaded = true;
     }
 
-    /// Where a database or schema of this name sits, if it is on screen.
-    /// Where the node for `(database, qualifier)` sits.
-    ///
-    /// The database is part of the question, not context: `public`
-    /// names a schema in every Postgres database on the server, and
-    /// matching the first one puts a reply in the wrong subtree.
-    pub fn position_of(&self, database: &str, qualifier: &str) -> Option<usize> {
-        self.nodes.iter().position(|n| match n {
-            Node::Database { name, .. } => name == qualifier && database == qualifier,
-            Node::Schema {
-                database: d, name, ..
-            } => d == database && name == qualifier,
+    pub fn position_of(&self, parent: &Parent) -> Option<usize> {
+        self.nodes.iter().position(|node| match node {
+            Node::Database { name, .. } => parent.schema.is_none() && *name == parent.database,
+            Node::Schema { database, name, .. } => {
+                *database == parent.database && parent.schema.as_ref() == Some(name)
+            }
             Node::Table { .. } => false,
         })
     }
@@ -355,7 +342,7 @@ impl Catalog {
     /// tree leaves out and draws the tables of in its place. See
     /// `workspace::arrange`, which makes the same call from the nodes.
     pub fn lifts(&self, database: &str) -> bool {
-        let Some(at) = self.position_of(database, database) else {
+        let Some(at) = self.position_of(&Parent::database(database)) else {
             return false;
         };
         let mut schemas = self.nodes[at + 1..]
@@ -377,19 +364,22 @@ impl Catalog {
     pub fn tables_visible(&self, bound: Option<&str>) -> HashMap<String, Vec<String>> {
         self.tables
             .iter()
-            .filter(|((d, _), _)| bound.is_none_or(|b| d == b))
+            .filter(|(parent, _)| bound.is_none_or(|b| parent.database == b))
             // completion wants names; a view completes like a table
-            .map(|((_, q), t)| (q.clone(), t.iter().map(|r| r.name.clone()).collect()))
+            .map(|(parent, t)| {
+                (
+                    parent.qualifier().to_owned(),
+                    t.iter().map(|r| r.name.clone()).collect(),
+                )
+            })
             .collect()
     }
 
-    /// Table rows under `database`.`qualifier`.
-    pub fn table_nodes(database: &str, qualifier: &str, tables: &[Relation]) -> Vec<Node> {
+    pub fn table_nodes(parent: &Parent, tables: &[Relation]) -> Vec<Node> {
         tables
             .iter()
             .map(|r| Node::Table {
-                database: database.to_string(),
-                qualifier: qualifier.to_string(),
+                parent: parent.clone(),
                 name: r.name.clone(),
                 kind: r.kind,
                 readable: r.readable,
@@ -410,7 +400,7 @@ impl Catalog {
             .collect()
     }
 
-    /// Open `database`.`qualifier` and put `kids` under it.
+    /// Open `parent` and put `kids` under it.
     ///
     /// By name rather than by index, because folding the siblings first
     /// moves the index — and every caller that passed one had to know
@@ -422,15 +412,15 @@ impl Catalog {
     /// here rather than in the callers is the difference between the
     /// option working and working only for things not already cached —
     /// which is how it first shipped.
-    pub fn expand(&mut self, database: &str, qualifier: &str, kids: Vec<Node>, fold: bool) -> bool {
-        let Some(i) = self.position_of(database, qualifier) else {
+    pub fn expand(&mut self, parent: &Parent, kids: Vec<Node>, fold: bool) -> bool {
+        let Some(i) = self.position_of(parent) else {
             return false;
         };
         if fold {
             self.fold_siblings_of(i);
         }
         // the fold moved it, so ask again rather than trusting `i`
-        let Some(i) = self.position_of(database, qualifier) else {
+        let Some(i) = self.position_of(parent) else {
             return false;
         };
         if self.nodes[i].is_expanded() {
@@ -570,9 +560,7 @@ mod tests {
                     expanded,
                     ..
                 } => format!("{database}/{name}{}", if *expanded { "+" } else { "-" }),
-                Node::Table {
-                    qualifier, name, ..
-                } => format!("{qualifier}.{name}"),
+                Node::Table { parent, name, .. } => format!("{}.{name}", parent.qualifier()),
             })
             .collect()
     }
@@ -580,7 +568,7 @@ mod tests {
     #[test]
     fn expand_inserts_children_after_the_database() {
         let mut c = catalog();
-        let kids = Catalog::table_nodes("a", "a", &["t1".into(), "t2".into()]);
+        let kids = Catalog::table_nodes(&Parent::database("a"), &["t1".into(), "t2".into()]);
         c.expand_at(0, kids);
         assert_eq!(labels(&c), ["a+", "a.t1", "a.t2", "b-"]);
     }
@@ -588,9 +576,9 @@ mod tests {
     #[test]
     fn collapse_removes_only_its_own_children() {
         let mut c = catalog();
-        let kids = Catalog::table_nodes("a", "a", &["t1".into()]);
+        let kids = Catalog::table_nodes(&Parent::database("a"), &["t1".into()]);
         c.expand_at(0, kids);
-        let kids = Catalog::table_nodes("b", "b", &["t9".into()]);
+        let kids = Catalog::table_nodes(&Parent::database("b"), &["t9".into()]);
         c.expand_at(2, kids);
         assert_eq!(labels(&c), ["a+", "a.t1", "b+", "b.t9"]);
         c.collapse_at(0);
@@ -601,7 +589,7 @@ mod tests {
     fn expand_collapse_round_trips() {
         let mut c = catalog();
         let before = labels(&c);
-        let kids = Catalog::table_nodes("a", "a", &["t1".into(), "t2".into()]);
+        let kids = Catalog::table_nodes(&Parent::database("a"), &["t1".into(), "t2".into()]);
         c.expand_at(0, kids);
         c.collapse_at(0);
         assert_eq!(labels(&c), before);
@@ -626,9 +614,10 @@ mod tests {
             0,
             Catalog::schema_nodes("adit_dev", &["public".into(), "reporting".into()]),
         );
-        let kids = Catalog::table_nodes("adit_dev", "public", &["orders".into()]);
+        let kids = Catalog::table_nodes(&Parent::schema("adit_dev", "public"), &["orders".into()]);
         c.expand_at(1, kids);
-        let kids = Catalog::table_nodes("adit_dev", "reporting", &["daily".into()]);
+        let kids =
+            Catalog::table_nodes(&Parent::schema("adit_dev", "reporting"), &["daily".into()]);
         c.expand_at(3, kids);
         assert_eq!(
             labels(&c),
@@ -661,13 +650,17 @@ mod tests {
         // shop, shop/public, web
         c.expand_at(2, Catalog::schema_nodes("web", &["public".into()]));
 
-        let shop = c.position_of("shop", "public").expect("shop's public");
-        let web = c.position_of("web", "public").expect("web's public");
+        let shop = c
+            .position_of(&Parent::schema("shop", "public"))
+            .expect("shop's public");
+        let web = c
+            .position_of(&Parent::schema("web", "public"))
+            .expect("web's public");
         assert_ne!(shop, web, "both `public` rows resolved to the same node");
 
         c.expand_at(
             web,
-            Catalog::table_nodes("web", "public", &["sessions".into()]),
+            Catalog::table_nodes(&Parent::schema("web", "public"), &["sessions".into()]),
         );
         assert_eq!(
             labels(&c),
@@ -686,16 +679,16 @@ mod tests {
     fn two_profiles_never_share_a_table_cache() {
         let mut per_profile: HashMap<String, Catalog> = HashMap::new();
         per_profile.entry("ch".into()).or_default().tables.insert(
-            ("adit_dev".into(), "adit_dev".into()),
+            Parent::database("adit_dev"),
             vec![Relation::table("events")],
         );
         per_profile.entry("pg".into()).or_default().tables.insert(
-            ("adit_dev".into(), "adit_dev".into()),
+            Parent::database("adit_dev"),
             vec![Relation::table("types_mixed")],
         );
         // same database name on both, different tables: a single shared map
         // would have returned whichever was written last
-        let key = ("adit_dev".to_string(), "adit_dev".to_string());
+        let key = Parent::database("adit_dev");
         assert_eq!(per_profile["ch"].tables[&key], [Relation::table("events")]);
         assert_eq!(
             per_profile["pg"].tables[&key],
@@ -722,7 +715,7 @@ mod fold_tests {
         // a, a/public, b, b/public, x
         assert_eq!(c.nodes.len(), 5);
 
-        let b = c.position_of("b", "b").expect("b");
+        let b = c.position_of(&Parent::database("b")).expect("b");
         c.fold_siblings_of(b);
 
         let names: Vec<String> = c
@@ -752,7 +745,7 @@ mod fold_tests {
         for (i, db) in [(0, "a"), (2, "b"), (4, "c")] {
             c.expand_at(i, Catalog::schema_nodes(db, &["public".into()]));
         }
-        let d = c.position_of("d", "d").expect("d");
+        let d = c.position_of(&Parent::database("d")).expect("d");
         c.fold_siblings_of(d);
         assert_eq!(
             c.nodes.len(),
@@ -782,11 +775,16 @@ mod fold_tests {
             Catalog::schema_nodes("pg", &["public".into(), "old".into()]),
         );
         // public is open, with a table under it
-        let at = c.position_of("pg", "public").expect("public");
-        c.expand_at(at, Catalog::table_nodes("pg", "public", &["orders".into()]));
+        let at = c
+            .position_of(&Parent::schema("pg", "public"))
+            .expect("public");
+        c.expand_at(
+            at,
+            Catalog::table_nodes(&Parent::schema("pg", "public"), &["orders".into()]),
+        );
 
         let fresh = Catalog::schema_nodes("pg", &["new".into(), "public".into()]);
-        assert!(c.expand("pg", "pg", fresh, false));
+        assert!(c.expand(&Parent::database("pg"), fresh, false));
         assert_eq!(
             names(&c),
             ["pg", "  pg.new", "  pg.public", "    pg.public.orders"],
@@ -800,7 +798,10 @@ mod fold_tests {
     fn a_fresh_database_list_keeps_an_open_database_open() {
         let mut c = Catalog::default();
         c.set_databases(vec!["a".into(), "b".into(), "gone".into()]);
-        c.expand_at(1, Catalog::table_nodes("b", "b", &["t".into()]));
+        c.expand_at(
+            1,
+            Catalog::table_nodes(&Parent::database("b"), &["t".into()]),
+        );
         c.set_databases(vec!["a".into(), "b".into(), "c".into()]);
         assert_eq!(names(&c), ["a", "b", "  b.t", "c"]);
     }

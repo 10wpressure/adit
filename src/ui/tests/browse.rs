@@ -17,7 +17,7 @@ fn table(db: Db, name: &str) -> App {
     reply(
         &mut a,
         "pg-dev",
-        Work::Tables("adit_dev".into(), "public".into(), vec![name.into()]),
+        Work::Tables(Parent::schema("adit_dev", "public"), vec![name.into()]),
     );
     on(&mut a, &format!("pg-dev:adit_dev.public.{name}"));
     a

@@ -20,8 +20,7 @@ fn saved(d: &std::path::Path, target: &str) {
         databases: vec!["adit_dev".into(), "logs".into()],
         schemas: std::collections::BTreeMap::default(),
         tables: vec![Level {
-            database: "adit_dev".into(),
-            qualifier: "adit_dev".into(),
+            parent: Parent::database("adit_dev"),
             relations: vec!["orders".into(), "users".into()],
         }],
         failures: Vec::new(),
@@ -98,9 +97,8 @@ async fn the_cached_tag_goes_when_the_server_answers() {
     a.workspace.expand("ch-dev");
     seed_from_cache(&mut a, "ch-dev");
     a.catalog_of("ch-dev").expand(
-        "adit_dev",
-        "adit_dev",
-        catalog::Catalog::table_nodes("adit_dev", "adit_dev", &["orders".into()]),
+        &Parent::database("adit_dev"),
+        catalog::Catalog::table_nodes(&Parent::database("adit_dev"), &["orders".into()]),
         false,
     );
     assert_eq!(
@@ -123,8 +121,7 @@ async fn the_cached_tag_goes_when_the_server_answers() {
         Msg::Work(
             g,
             Work::Tables(
-                "adit_dev".into(),
-                "adit_dev".into(),
+                Parent::database("adit_dev"),
                 vec!["orders".into(), "new_t".into()],
             ),
         ),
@@ -152,7 +149,7 @@ async fn a_fresh_reply_is_written_for_next_time() {
         &mut a,
         Msg::Work(
             g,
-            Work::Tables("adit_dev".into(), "adit_dev".into(), vec!["orders".into()]),
+            Work::Tables(Parent::database("adit_dev"), vec!["orders".into()]),
         ),
     );
     // written on a blocking thread; give it a moment, not a race
@@ -211,7 +208,7 @@ async fn a_second_database_that_fails_closes_its_cached_schemas() {
         tables: Vec::new(),
         failures: Vec::new(),
     });
-    let i = cat.position_of("other", "other").expect("other");
+    let i = cat.position_of(&Parent::database("other")).expect("other");
     cat.expand_at(
         i,
         catalog::Catalog::schema_nodes("other", &["public".into()]),
@@ -229,7 +226,7 @@ async fn a_second_database_that_fails_closes_its_cached_schemas() {
         ),
     );
     let cat = &a.catalogs["ch-dev"];
-    let i = cat.position_of("other", "other").expect("other");
+    let i = cat.position_of(&Parent::database("other")).expect("other");
     assert!(
         !cat.nodes[i].is_expanded(),
         "cached schemas stayed open under a failure"

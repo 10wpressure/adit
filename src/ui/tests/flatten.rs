@@ -1,8 +1,6 @@
 //! A database whose only schema is `public` draws its tables directly.
 //!
-//! Only the drawing changes. The schema node stays in the catalog, so a
-//! table's qualifier, its SQL, completion and every lookup by
-//! `(database, qualifier)` are what they were.
+//! Flattening keeps the schema in each table's key and SQL qualifier.
 
 use super::*;
 use crate::ui::catalog::Node;
@@ -38,8 +36,7 @@ fn tables(a: &mut App, schema: &str, names: &[&str]) {
         Msg::Work(
             g,
             Work::Tables(
-                "adit_dev".into(),
-                schema.into(),
+                Parent::schema("adit_dev", schema),
                 names.iter().map(|n| (*n).into()).collect(),
             ),
         ),
@@ -90,7 +87,10 @@ async fn a_lone_public_is_left_out_and_its_tables_move_up_a_level() {
 
     // and the model under it is untouched
     let cat = a.catalog_of("ch-dev");
-    assert!(cat.position_of("adit_dev", "public").is_some());
+    assert!(
+        cat.position_of(&Parent::schema("adit_dev", "public"))
+            .is_some()
+    );
     assert_eq!(
         cat.tables_visible(None)["public"],
         ["orders", "users"],
@@ -179,20 +179,19 @@ async fn known_tables_open_with_the_database() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
     a.catalog_of("ch-dev")
         .tables
-        .insert(("adit_dev".into(), "public".into()), vec!["orders".into()]);
+        .insert(Parent::schema("public", "public"), vec!["orders".into()]);
     let g = a.origin("ch-dev");
-    apply_t(
-        &mut a,
-        Msg::Work(g, Work::Databases(vec!["adit_dev".into()])),
-    );
+    apply_t(&mut a, Msg::Work(g, Work::Databases(vec!["public".into()])));
     a.workspace.expand("ch-dev");
     let g = a.origin("ch-dev");
     apply_t(
         &mut a,
-        Msg::Work(g, Work::Schemas("adit_dev".into(), vec!["public".into()])),
+        Msg::Work(g, Work::Schemas("public".into(), vec!["public".into()])),
     );
     a.rebuild_workspace();
-    assert_eq!(drawn(&a), ["db:adit_dev", "table:orders"]);
+    assert_eq!(drawn(&a), ["db:public", "table:orders"]);
+
+    super::selection::on(&mut a, "ch-dev:public.public.orders");
 
     // closed and opened again, from what is known, the same
     let row = a
@@ -203,9 +202,9 @@ async fn known_tables_open_with_the_database() {
         .expect("the database row");
     a.workspace.state.select(Some(row));
     press_catalog(&mut a, "\r");
-    assert_eq!(drawn(&a), ["db:adit_dev"], "it did not close");
+    assert_eq!(drawn(&a), ["db:public"], "it did not close");
     press_catalog(&mut a, "\r");
-    assert_eq!(drawn(&a), ["db:adit_dev", "table:orders"], "reopened");
+    assert_eq!(drawn(&a), ["db:public", "table:orders"], "reopened");
 }
 
 /// A `public` someone hid with `-` keeps its row under `H`, so it can be
@@ -263,5 +262,121 @@ async fn the_filter_finds_a_lifted_table_without_bringing_public_back() {
             .iter()
             .any(|r| r.lifted && matches!(r.kind, RowKind::Node(_))),
         "the match lost its place in the tree"
+    );
+}
+
+#[tokio::test]
+async fn same_named_schema_keeps_its_siblings_and_selection() {
+    for schema in ["sales", "adit_dev"] {
+        let mut a = listed(&[schema, "audit"]);
+        tables(&mut a, "audit", &["events"]);
+        super::selection::on(&mut a, "ch-dev:adit_dev.audit.events");
+        tables(&mut a, schema, &["orders"]);
+        assert_eq!(
+            drawn(&a),
+            [
+                "db:adit_dev",
+                &format!("schema:{schema}"),
+                "table:orders",
+                "schema:audit",
+                "table:events",
+                "db:other",
+            ]
+        );
+        assert_eq!(
+            super::selection::under_cursor(&a),
+            "ch-dev:adit_dev.audit.events"
+        );
+        super::selection::on(&mut a, &format!("ch-dev:adit_dev.{schema}.orders"));
+        tables(&mut a, schema, &["items", "orders"]);
+        assert_eq!(
+            super::selection::under_cursor(&a),
+            format!("ch-dev:adit_dev.{schema}.orders")
+        );
+        super::selection::on(&mut a, &format!("ch-dev:adit_dev.{schema}"));
+        press_catalog(&mut a, "\r");
+        assert_eq!(
+            drawn(&a),
+            [
+                "db:adit_dev",
+                &format!("schema:{schema}"),
+                "schema:audit",
+                "table:events",
+                "db:other"
+            ]
+        );
+        press_catalog(&mut a, "\r");
+        assert!(drawn(&a).contains(&"table:orders".to_owned()));
+    }
+}
+
+#[tokio::test]
+async fn cached_schema_failure_and_recovery_leave_the_database_alone() {
+    let mut a = listed(&["adit_dev", "audit"]);
+    tables(&mut a, "adit_dev", &["orders"]);
+    let saved = serde_json::to_string(&a.catalogs["ch-dev"].entry("test")).expect("encode");
+
+    let mut b = app(Focus::Catalog, EditorMode::Normal);
+    b.dbs
+        .insert("ch-dev".into(), Arc::new(Db::postgres_offline("adit_dev")));
+    assert!(
+        b.catalog_of("ch-dev")
+            .seed(serde_json::from_str(&saved).expect("decode"))
+    );
+    b.workspace.expand("ch-dev");
+    b.rebuild_workspace();
+    for row in ["ch-dev:adit_dev", "ch-dev:adit_dev.adit_dev"] {
+        super::selection::on(&mut b, row);
+        press_catalog(&mut b, "\r");
+    }
+    super::selection::on(&mut b, "ch-dev:adit_dev.adit_dev.orders");
+    let db = Parent::database("adit_dev").key();
+    let schema = Parent::schema("adit_dev", "adit_dev").key();
+    assert!(b.catalogs["ch-dev"].stale.contains(&schema));
+
+    super::selection::reply(
+        &mut b,
+        "ch-dev",
+        Work::ListFailed(Unlisted {
+            database: "adit_dev".into(),
+            qualifier: Some("adit_dev".into()),
+            why: "permission denied".into(),
+            code: Some("42501".into()),
+        }),
+    );
+    assert_eq!(
+        drawn(&b),
+        ["db:adit_dev", "schema:adit_dev", "schema:audit", "db:other"]
+    );
+    let cat = &b.catalogs["ch-dev"];
+    assert!(cat.failures.contains_key(&schema));
+    assert!(!cat.failures.contains_key(&db));
+
+    tables(&mut b, "adit_dev", &["items"]);
+    super::selection::on(&mut b, "ch-dev:adit_dev.adit_dev.items");
+    let cat = &b.catalogs["ch-dev"];
+    assert!(cat.stale.contains(&db));
+    assert!(!cat.stale.contains(&schema));
+    assert!(!cat.failures.contains_key(&schema));
+}
+
+#[tokio::test]
+async fn hidden_schema_and_favourite_table_keep_distinct_paths() {
+    let mut a = listed(&["adit_dev", "audit"]);
+    tables(&mut a, "adit_dev", &["users", "audit"]);
+    super::selection::on(&mut a, "ch-dev:adit_dev.audit");
+    press_catalog(&mut a, "-");
+    super::selection::on(&mut a, "ch-dev:adit_dev.adit_dev.audit");
+    press_catalog(&mut a, "m");
+    tables(&mut a, "adit_dev", &["users", "audit"]);
+    assert_eq!(
+        drawn(&a),
+        [
+            "db:adit_dev",
+            "schema:adit_dev",
+            "table:audit",
+            "table:users",
+            "db:other"
+        ]
     );
 }
