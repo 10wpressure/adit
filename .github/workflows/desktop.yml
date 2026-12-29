@@ -2,18 +2,16 @@ name: desktop
 
 on:
   pull_request:
-    paths: &desktop-inputs
-      - 'src/**'
-      - 'assets/**'
-      - 'docs/config.example.toml'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
+    paths:
+      - 'src/bin/adit-gui/**'
       - 'build.rs'
       - '.cargo/**'
       - '.github/workflows/desktop.yml'
-  push:
-    branches: [master]
-    paths: *desktop-inputs
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

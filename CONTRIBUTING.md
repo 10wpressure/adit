@@ -29,12 +29,18 @@ cargo test --all-features
 
 For adapter or SQL changes, run `mise run full-check` with Docker.
 It includes the [database fixtures and MariaDB regressions](dev/README.md).
-On macOS, run `cargo test --locked --features gui --bin adit-gui` for the
-desktop tests. These run without opening a window or loading profiles.
-Wait for the [desktop check](.github/workflows/desktop.yml) on PRs that
-change Rust sources, assets, the example config, build inputs or the
-workflow itself. Other PRs skip it. For manual testing, run
+
+On macOS, run `cargo test --locked --features gui --bin adit-gui` when
+changing the GUI, shared APIs or dependencies. The tests run without
+opening a window or loading profiles. For manual testing, run
 `cargo run --features gui --bin adit-gui` with a local profile.
+
+Linux CI runs on PRs and on `master`. The [macOS desktop check](.github/workflows/desktop.yml)
+runs automatically only on PRs touching `src/bin/adit-gui/`, `build.rs`,
+`.cargo/` or the workflow itself. Wait for it when triggered. Changes to
+`Cargo.toml` and `Cargo.lock` alone skip it, including version bumps.
+For shared API or dependency changes without a local Mac, run **Actions →
+desktop → Run workflow** on the PR branch.
 
 `mise run hooks` installs a pre-commit hook for the fast checks.
 `mise run install-on-commit` installs an optional post-commit hook that
@@ -78,10 +84,10 @@ git verify-tag v0.1.0
 git push origin refs/tags/v0.1.0
 ```
 
-The [release workflow](.github/workflows/release.yml) checks the version,
-builds both CLI archives, verifies their contents and drafts a GitHub
-Release with `SHA256SUMS`. Check the downloaded archives and edit the
-draft notes before starting publication.
+Pushing the signed tag starts the [release workflow](.github/workflows/release.yml).
+It checks the version, builds and verifies CLI archives for Apple Silicon
+macOS and x86-64 Linux, then drafts a GitHub Release with `SHA256SUMS`.
+Check the downloaded archives and edit the draft notes before publication.
 
 ## Publishing to crates.io
 
