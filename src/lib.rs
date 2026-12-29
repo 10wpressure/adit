@@ -5,6 +5,7 @@ pub mod config;
 pub mod config_edit;
 pub mod conn;
 pub mod db;
+pub mod output;
 #[cfg(feature = "dev")]
 pub mod seed;
 pub mod ui;

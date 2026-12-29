@@ -5,8 +5,8 @@ use super::{
 };
 use adit::{
     conn,
-    db::{Db, QUERY_TIMEOUT, QueryResult, Relation, TablePage},
-    ui,
+    db::{Db, QUERY_TIMEOUT, QueryResult, Relation, TablePage, error::whole},
+    output,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, StyledExt as _,
@@ -125,7 +125,7 @@ impl Worksheet {
                         this.db = Some(db);
                         this.load_catalog(None, w, cx);
                     }
-                    Err(e) => this.connect_error = Some(ui::whole(&e)),
+                    Err(e) => this.connect_error = Some(whole(&e)),
                 }
             },
         );
@@ -169,7 +169,7 @@ impl Worksheet {
                         }
                         status.into()
                     }
-                    Err(e) => ui::whole(&e),
+                    Err(e) => whole(&e),
                 }
             },
         );
@@ -302,9 +302,9 @@ impl Worksheet {
                 });
                 if let Err(e) = result {
                     tab.notice = if tab.table.is_some() {
-                        format!("Showing previous result · {}", ui::whole(&e))
+                        format!("Showing previous result · {}", whole(&e))
                     } else {
-                        ui::whole(&e)
+                        whole(&e)
                     };
                 }
             },
@@ -359,7 +359,7 @@ impl Worksheet {
                         tab.status = result_status(&data, started);
                         tab.table = Some(Self::table(Grid::new(data), w, cx));
                     }
-                    Err(e) => tab.status = ui::whole(&e),
+                    Err(e) => tab.status = whole(&e),
                 }
             },
         );
@@ -725,7 +725,7 @@ fn result_status(data: &QueryResult, started: Instant) -> String {
         "{count} {unit} · {} ms",
         started.elapsed().as_millis()
     )];
-    notes.extend(ui::csv::caveats(data));
+    notes.extend(output::caveats(data));
     if let Some(reason) = &data.cancel_error {
         notes.push(format!("Cancellation unconfirmed · {reason}"));
     }

@@ -14,7 +14,11 @@ mod catalog;
 mod catalog_load;
 mod clip;
 pub mod complete;
-pub mod csv;
+/// Compatibility imports for terminal exports.
+pub mod csv {
+    pub use super::export::filename;
+    pub use crate::output::{caveats, encode_csv as encode, null_caveat};
+}
 mod draw;
 mod export;
 mod filter;
@@ -46,6 +50,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::conn::{Generation, ProfileRow, Registry, SWEEP_EVERY};
+pub use crate::db::error::{reason, whole};
 use crate::db::{Access, Db, QueryResult};
 use catalog::{Catalog, Parent, TableList};
 use catalog_load::{
@@ -1289,30 +1294,6 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             );
         }
     }
-}
-
-/// An error as the user needs to read it: the server's own words and code
-/// where a server answered, the whole chain where none did.
-///
-/// It was `{e}`, which prints only the outermost context, and the backends
-/// wrap every query error in `running query` — so for every failed
-/// statement on Postgres, MySQL and SQLite the screen said `running query`
-/// and nothing else. `adit query` formats through the same type.
-///
-/// One of the two ways the TUI turns an error into text; `whole` is the
-/// other. Both cut out every secret this process has resolved, which a
-/// `{e:#}` or an `e.to_string()` does not: a library may quote a password
-/// in an error raised long after the connection opened.
-/// `every_error_is_worded_by_reason_or_whole` keeps it that way.
-pub fn reason(e: &anyhow::Error) -> String {
-    crate::db::ServerError::from_error(e).to_string()
-}
-
-/// The whole chain, adit's contexts included, with every resolved secret
-/// cut out: for what is kept and copied (`y` on a failed row), and for
-/// errors no server wrote — a config file, a password command.
-pub fn whole(e: &anyhow::Error) -> String {
-    crate::db::scrub_known(&crate::db::error::chain(e))
 }
 
 /// Which of a table's two views to fetch. Both land in the result grid,

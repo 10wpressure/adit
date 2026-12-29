@@ -1989,7 +1989,10 @@ mod lock_tests {
         let Err(second) = second.await.expect("joined") else {
             panic!("no such file, yet it opened");
         };
-        assert_eq!(crate::ui::whole(&first), crate::ui::whole(&second));
+        assert_eq!(
+            crate::db::error::whole(&first),
+            crate::db::error::whole(&second)
+        );
         assert_eq!(
             crate::db::ServerError::from_error(&first),
             crate::db::ServerError::from_error(&second)

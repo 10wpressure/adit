@@ -1,7 +1,8 @@
 //! Copying results and writing explicit CSV or SQL exports.
 
-use super::{App, clip, csv, whole};
+use super::{App, clip, whole};
 use crate::db::QueryResult;
+use crate::output;
 use std::borrow::Cow;
 
 /// What `y` in the results pane copies: the failure when there is one,
@@ -81,7 +82,7 @@ pub(super) fn export_clipboard(app: &mut App) {
         app.status = "nothing to export".into();
         return;
     }
-    let text = csv::encode(&app.result);
+    let text = output::encode_csv(&app.result);
     let rows = app.result.rows.len();
     let bytes = text.len();
     app.status = match clip::copy(&text) {
@@ -93,16 +94,30 @@ pub(super) fn export_clipboard(app: &mut App) {
     };
 }
 
+/// A filename nobody has to invent, in the directory they ran adit from,
+/// which is where a file is easiest to find again.
+pub fn filename(profile: &str, ext: &str) -> String {
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    let (year, month, day) = now.to_calendar_date();
+    let (h, m, s) = now.to_hms();
+    let stamp = format!("{year:04}{:02}{day:02}-{h:02}{m:02}{s:02}", u8::from(month));
+    let safe: String = profile
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    format!("adit-{safe}-{stamp}.{ext}")
+}
+
 /// The whole result as CSV, in a file beside wherever adit was started.
 pub(super) fn export_file(app: &mut App) {
     if app.result.columns.is_empty() {
         app.status = "nothing to export".into();
         return;
     }
-    let text = csv::encode(&app.result);
+    let text = output::encode_csv(&app.result);
     let rows = app.result.rows.len();
     let dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
-    app.status = match write_new(&dir, &csv::filename(&app.result_from, "csv"), &text) {
+    app.status = match write_new(&dir, &filename(&app.result_from, "csv"), &text) {
         Ok(path) => with_caveats(format!("wrote {rows} rows to {path}"), &app.result),
         Err(e) => format!("could not write: {}", whole(&e)),
     };
@@ -141,8 +156,8 @@ pub(super) fn write_new(dir: &std::path::Path, name: &str, text: &str) -> anyhow
 }
 
 pub(super) fn with_caveats(head: String, r: &QueryResult) -> String {
-    let mut caveats = csv::caveats(r);
-    caveats.extend(csv::null_caveat(r).map(String::from));
+    let mut caveats = output::caveats(r);
+    caveats.extend(output::null_caveat(r).map(String::from));
     if caveats.is_empty() {
         head
     } else {
@@ -166,7 +181,7 @@ pub(super) fn write_query(app: &mut App) {
         app.status = "cannot tell what directory adit is in".into();
         return;
     };
-    let name = csv::filename(&app.active, "sql");
+    let name = filename(&app.active, "sql");
     app.status = match write_new(&dir, &name, &sql) {
         Ok(path) => {
             app.saved_sql = sql;
@@ -174,4 +189,24 @@ pub(super) fn write_query(app: &mut App) {
         }
         Err(e) => whole(&e),
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filename;
+
+    #[test]
+    fn a_filename_cannot_escape_its_directory() {
+        let name = filename("../../etc/pass wd", "csv");
+        assert!(!name.contains('/'), "{name}");
+        assert!(!name.contains(".."), "{name}");
+        assert!(name.starts_with("adit-"), "{name}");
+        assert_eq!(
+            std::path::Path::new(&name)
+                .extension()
+                .and_then(|e| e.to_str()),
+            Some("csv"),
+            "{name}"
+        );
+    }
 }

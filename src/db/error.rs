@@ -8,8 +8,7 @@
 //! of it carries the SQLSTATE, which is the one part a script can branch
 //! on.
 //!
-//! One formatter for the TUI and `adit query`, so the two cannot disagree
-//! about what an error says.
+//! CLI, terminal and desktop share the same error wording and secret scrubbing.
 
 use std::fmt;
 
@@ -221,6 +220,17 @@ impl fmt::Display for Scrubbed {
 }
 
 impl std::error::Error for Scrubbed {}
+
+/// Show the server message and code, falling back to the context chain.
+/// Both forms remove resolved secrets.
+pub fn reason(e: &anyhow::Error) -> String {
+    ServerError::from_error(e).to_string()
+}
+
+/// Keep the full context chain while removing resolved secrets.
+pub fn whole(e: &anyhow::Error) -> String {
+    super::scrub_known(&chain(e))
+}
 
 /// The chain, joined, without a cause that only repeats what the error
 /// above it already said.
