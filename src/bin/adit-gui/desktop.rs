@@ -1,4 +1,4 @@
-use super::worksheet::{CatalogView, Worksheet};
+use super::worksheet::{CatalogView, SelectDatabase, Worksheet};
 use adit::{
     config::Config,
     conn::{self, ProfileRow, Registry},
@@ -142,6 +142,11 @@ fn apply_theme(mode: ThemeMode, cx: &mut gpui::App) {
     });
 }
 
+// The profile key already owns the default database, even when the URL chose it.
+fn database_key(profile: &str, default: Option<&str>, selected: Option<&str>) -> String {
+    conn::conn_key(profile, selected.filter(|name| Some(*name) != default))
+}
+
 struct Desktop {
     profiles: Vec<ProfileRow>,
     active: Option<String>,
@@ -251,15 +256,33 @@ impl Desktop {
             }))
     }
 
-    fn select(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active.as_deref() == Some(name) {
+    fn select(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active.as_deref() == Some(key) {
             return;
         }
-        self.active = Some(name.to_owned());
-        let sheet = self
-            .sheets
-            .entry(name.to_owned())
-            .or_insert_with(|| cx.new(|cx| Worksheet::new(name, self.worker.clone(), window, cx)));
+        self.active = Some(key.to_owned());
+        // Each connection owns its editors, catalog and async replies for its lifetime.
+        let sheet = self.sheets.entry(key.to_owned()).or_insert_with(|| {
+            let sheet = cx.new(|cx| Worksheet::new(key, self.worker.clone(), window, cx));
+            cx.subscribe_in(
+                &sheet,
+                window,
+                |this, source, event: &SelectDatabase, w, cx| {
+                    let Some(active) = this.active.as_deref() else {
+                        return;
+                    };
+                    if this.sheets.get(active) != Some(source) {
+                        return;
+                    }
+                    let (profile, _) = conn::split_conn(active);
+                    let default = this.sheets.get(profile).and_then(|s| s.read(cx).database());
+                    let target = database_key(profile, default, event.0.as_deref());
+                    this.select(&target, w, cx);
+                },
+            )
+            .detach();
+            sheet
+        });
         self.catalog = Some(cx.new(|cx| CatalogView::new(sheet.clone(), cx)));
         cx.notify();
     }
@@ -292,7 +315,10 @@ impl Desktop {
                 previous = Some(group);
             }
             let name = profile.name.clone();
-            let active = self.active.as_ref() == Some(&name);
+            let active = self
+                .active
+                .as_deref()
+                .is_some_and(|key| conn::split_conn(key).0 == name);
             profiles = profiles.child(
                 Button::new(("profile", index))
                     .ghost()
@@ -383,5 +409,21 @@ impl Render for Desktop {
                 d.child(div().px_3().py_2().text_sm().child(self.message.clone()))
             })
             .child(div().flex().flex_1().min_h_0().child(side).child(main))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn database_selection_reuses_the_default_and_scopes_other_sheets() {
+        let default = Some("main");
+        assert_eq!(database_key("work", default, None), "work");
+        assert_eq!(database_key("work", default, default), "work");
+        assert_eq!(database_key("work", default, Some("other")), "work/other");
+        assert_eq!(database_key("test", default, Some("other")), "test/other");
+        let key = database_key("work", default, Some("other/2026"));
+        assert_eq!(conn::split_conn(&key), ("work", Some("other/2026")));
     }
 }

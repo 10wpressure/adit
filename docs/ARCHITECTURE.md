@@ -3,8 +3,11 @@
 Adit has three entry points into the same database adapters. The CLI
 executes a command and exits. The terminal UI keeps connections, query
 tabs and results alive across interactions. The optional macOS GUI
-keeps a read-only connection and catalog per profile. Each profile has
-independent worksheet tabs and one reusable table preview. A worksheet
+keeps one worksheet set per registry connection key. A PostgreSQL profile
+uses its original key for the default database and opens other databases
+on demand through the same read-only registry. Each set owns its catalog,
+tabs and one reusable table preview. Switching changes which set is visible.
+The set that issued a request always receives its reply. A worksheet
 owns its editor, including selection and undo history. [Tab](../src/bin/adit-gui/tabs.rs)
 keeps the live request ID and cancellation token separate from the
 displayed SQL, status and grid. Only a matching reply can update them.

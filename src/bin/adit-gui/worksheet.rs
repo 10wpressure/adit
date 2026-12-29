@@ -21,8 +21,19 @@ use gpui_kit::{
 };
 use std::{future::Future, ops::Range, sync::Arc};
 
+pub(super) struct SelectDatabase(pub Option<String>);
+
+impl gpui_kit::EventEmitter<SelectDatabase> for Worksheet {}
+
+enum DatabaseList {
+    Loading,
+    Ready(Vec<String>),
+    Failed(String),
+}
+
 pub(super) struct Worksheet {
-    profile: String,
+    connection: String,
+    databases: Option<DatabaseList>,
     worker: Worker,
     db: Option<Arc<Db>>,
     tabs: Vec<Tab>,
@@ -61,9 +72,15 @@ impl Render for CatalogView {
 }
 
 impl Worksheet {
-    pub fn new(profile: &str, worker: Worker, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        connection: &str,
+        worker: Worker,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut sheet = Self {
-            profile: profile.to_owned(),
+            connection: connection.to_owned(),
+            databases: None,
             worker,
             db: None,
             tabs: vec![Tab::draft(1, SharedString::default(), window, cx)],
@@ -112,9 +129,15 @@ impl Worksheet {
         self.connect_error = None;
         self.show_details = false;
         let reg = self.worker.registry.clone();
-        let profile = self.profile.clone();
+        let key = self.connection.clone();
         self.job(
-            async move { conn::acquire(&reg, &profile).await },
+            async move {
+                let db = conn::acquire(&reg, &key).await?;
+                if let (_, Some(target)) = conn::split_conn(&key) {
+                    check_database(target, db.connected_database())?;
+                }
+                Ok(db)
+            },
             w,
             cx,
             |this, result, w, cx| {
@@ -128,6 +151,32 @@ impl Worksheet {
                 }
             },
         );
+        cx.notify();
+    }
+
+    pub fn database(&self) -> Option<&str> {
+        self.db.as_ref()?.connected_database()
+    }
+
+    fn toggle_databases(&mut self, w: &Window, cx: &mut Context<Self>) {
+        if matches!(self.databases, Some(DatabaseList::Loading)) {
+            return;
+        }
+        if self.databases.take().is_none() {
+            let Some(db) = self.db.clone() else { return };
+            self.databases = Some(DatabaseList::Loading);
+            self.job(
+                async move { db.databases().await },
+                w,
+                cx,
+                |this, result, _, _| {
+                    this.databases = Some(match result {
+                        Ok(names) => DatabaseList::Ready(names),
+                        Err(e) => DatabaseList::Failed(whole(&e)),
+                    });
+                },
+            );
+        }
         cx.notify();
     }
 
@@ -334,7 +383,7 @@ impl Worksheet {
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(self.profile.clone()),
+                    .child(self.connection.clone()),
             );
         if let Some(details) = &self.connect_error {
             let (title, hint) = connection_message(details);
@@ -343,7 +392,7 @@ impl Worksheet {
                     div()
                         .id("connection-error")
                         .role(gpui_kit::Role::Alert)
-                        .aria_label(format!("{}. {title}. {hint}", self.profile))
+                        .aria_label(format!("{}. {title}. {hint}", self.connection))
                         .flex()
                         .items_center()
                         .gap_2()
@@ -376,6 +425,14 @@ impl Worksheet {
                                 })),
                         ),
                 )
+                .when(conn::split_conn(&self.connection).1.is_some(), |d| {
+                    d.child(
+                        Button::new("return-default")
+                            .ghost()
+                            .label("Back to default database")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SelectDatabase(None)))),
+                    )
+                })
                 .when(self.show_details, |d| {
                     d.child(Self::error_details(details, cx))
                 });
@@ -440,14 +497,11 @@ impl Worksheet {
         } else {
             "Read-only worksheet"
         };
-        let title = self
-            .db
-            .as_ref()
-            .and_then(|d| d.connected_database())
-            .map_or_else(
-                || self.profile.clone(),
-                |database| format!("{} / {database}", self.profile),
-            );
+        let (profile, _) = conn::split_conn(&self.connection);
+        let title = self.database().map_or_else(
+            || profile.to_owned(),
+            |database| format!("{profile} / {database}"),
+        );
         div()
             .flex()
             .items_center()
@@ -538,11 +592,23 @@ impl Worksheet {
         }
     }
 
+    fn catalog_entries(&self) -> &[String] {
+        match &self.databases {
+            Some(DatabaseList::Ready(names)) => names,
+            Some(_) => &[],
+            None if self.namespace.is_some() => &self.tables,
+            None => &self.namespaces,
+        }
+    }
+
     fn catalog(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = if self.namespace.is_some() {
-            self.tables.len()
-        } else {
-            self.namespaces.len()
+        let choosing = self.databases.is_some();
+        let status = match &self.databases {
+            Some(DatabaseList::Loading) => "Loading databases…",
+            Some(DatabaseList::Failed(error)) => error,
+            Some(DatabaseList::Ready(names)) if names.is_empty() => "No visible databases",
+            Some(DatabaseList::Ready(_)) => "",
+            None => &self.catalog_status,
         };
         div()
             .flex()
@@ -560,61 +626,106 @@ impl Worksheet {
                     .pl_4()
                     .pr_2()
                     .py_2()
-                    .child(div().text_sm().font_semibold().child("Catalog"))
-                    .child(self.catalog_navigation(cx)),
+                    .child(div().text_sm().font_semibold().child(if choosing {
+                        "Databases"
+                    } else {
+                        "Catalog"
+                    }))
+                    .when(!choosing, |d| d.child(self.catalog_navigation(cx))),
             )
-            .when(!self.catalog_status.is_empty(), |d| {
+            .when_some(self.database(), |d, database| {
+                d.child(
+                    div().px_2().pb_1().child(
+                        Button::new("switch-database")
+                            .ghost()
+                            .w_full()
+                            .icon(IconName::HardDrive)
+                            .accessibility_label(format!("Switch database · {database}"))
+                            .tooltip(format!("Switch database · {database}"))
+                            .child(div().flex_1().truncate().child(database.to_owned()))
+                            .child(Icon::new(if choosing {
+                                IconName::ChevronLeft
+                            } else {
+                                IconName::ChevronDown
+                            }))
+                            .disabled(matches!(self.databases, Some(DatabaseList::Loading)))
+                            .on_click(cx.listener(|this, _, w, cx| this.toggle_databases(w, cx))),
+                    ),
+                )
+            })
+            .when(!status.is_empty(), |d| {
                 d.child(
                     div()
                         .px_3()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child(self.catalog_status.clone()),
+                        .child(status.to_owned()),
                 )
             })
-            .child(
-                uniform_list(
-                    "catalog-entries",
-                    count,
-                    cx.processor(|this, range: Range<usize>, _, cx| {
-                        let tables = this.namespace.is_some();
-                        let names = if tables {
-                            &this.tables
-                        } else {
-                            &this.namespaces
-                        };
-                        range
-                            .filter_map(|i| {
-                                names.get(i).map(|name| {
-                                    let name = name.clone();
-                                    Button::new(("entry", i))
-                                        .ghost()
-                                        .w_full()
-                                        .accessibility_label(name.clone())
-                                        .tooltip(name.clone())
-                                        .icon(if tables {
-                                            IconName::Frame
-                                        } else {
-                                            IconName::FolderClosed
-                                        })
-                                        .child(div().flex_1().truncate().child(name.clone()))
-                                        .disabled(this.loading)
-                                        .on_click(cx.listener(move |this, _, w, cx| {
-                                            if let Some(ns) = &this.namespace {
-                                                this.preview(ns.clone(), name.clone(), w, cx);
-                                            } else {
-                                                this.load_catalog(Some(name.clone()), w, cx);
-                                            }
-                                        }))
-                                })
-                            })
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .flex_1()
-                .px_2(),
-            )
+            .child(self.catalog_list(cx))
     }
+
+    fn catalog_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let choosing = self.databases.is_some();
+        uniform_list(
+            if choosing {
+                "database-entries"
+            } else {
+                "catalog-entries"
+            },
+            self.catalog_entries().len(),
+            cx.processor(|this, range: Range<usize>, _, cx| {
+                let choosing = this.databases.is_some();
+                let tables = !choosing && this.namespace.is_some();
+                let names = this.catalog_entries();
+                range
+                    .filter_map(|i| {
+                        names.get(i).map(|name| {
+                            let name = name.clone();
+                            Button::new(("entry", i))
+                                .ghost()
+                                .w_full()
+                                .accessibility_label(name.clone())
+                                .tooltip(name.clone())
+                                .when(choosing && this.database() == Some(&name), |b| {
+                                    b.bg(cx.theme().list_active)
+                                })
+                                .icon(if choosing {
+                                    IconName::HardDrive
+                                } else if tables {
+                                    IconName::Frame
+                                } else {
+                                    IconName::FolderClosed
+                                })
+                                .child(div().flex_1().truncate().child(name.clone()))
+                                .disabled(!choosing && this.loading)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    if choosing {
+                                        this.databases = None;
+                                        cx.emit(SelectDatabase(Some(name.clone())));
+                                        cx.notify();
+                                    } else if let Some(ns) = &this.namespace {
+                                        this.preview(ns.clone(), name.clone(), w, cx);
+                                    } else {
+                                        this.load_catalog(Some(name.clone()), w, cx);
+                                    }
+                                }))
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .flex_1()
+        .px_2()
+    }
+}
+
+fn check_database(target: &str, connected: Option<&str>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        connected == Some(target),
+        "PostgreSQL connected to a different database than requested"
+    );
+    Ok(())
 }
 
 fn connection_message(details: &str) -> (&'static str, &'static str) {
@@ -930,8 +1041,15 @@ impl Worksheet {
 
 #[cfg(test)]
 mod tests {
-    use super::{catalog_status, connection_message, visible_tables};
+    use super::{catalog_status, check_database, connection_message, visible_tables};
     use adit::db::{ROW_CAP, Relation};
+
+    #[test]
+    fn an_explicit_database_must_match_the_server_reply() {
+        assert!(check_database("one", Some("one")).is_ok());
+        assert!(check_database("one", Some("two")).is_err());
+        assert!(check_database("one", None).is_err());
+    }
 
     #[test]
     fn table_notice_survives_access_filtering_until_a_complete_reply() {
