@@ -145,6 +145,12 @@ Remote engines also receive a timeout.
 | ClickHouse | Per-request execution limit | `KILL QUERY … SYNC` by query ID |
 | SQLite | VM progress handler | Cancellation token checked during execution |
 
+Some poolers reject `statement_timeout` during PostgreSQL startup. Adit
+sets it when reading the backend PID. For read-only queries both happen
+inside the transaction, so the timeout follows the query and rolls back
+with it. Writable sessions set their default once and require a stable
+backend across statements.
+
 The ClickHouse adapter closes the response before requesting a kill.
 Otherwise a server blocked writing to a full socket can keep the
 synchronous kill waiting. The control request has its own deadline.

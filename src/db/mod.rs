@@ -681,7 +681,7 @@ pub(super) struct SessionState {
 }
 
 enum Pinned {
-    Postgres(sqlx::pool::PoolConnection<sqlx::Postgres>, i32),
+    Postgres(sqlx::pool::PoolConnection<sqlx::Postgres>, Option<i32>),
     MySql(sqlx::pool::PoolConnection<sqlx::MySql>, u64),
     Sqlite(sqlx::pool::PoolConnection<sqlx::Sqlite>),
     Nothing,
@@ -701,7 +701,7 @@ impl Session<'_> {
         if deadline != QUERY_TIMEOUT {
             tokio::time::timeout(QUERY_TIMEOUT, async {
                 match (self.db, &mut self.state.pinned) {
-                    (Db::Postgres(_), Pinned::Postgres(conn, _)) => {
+                    (Db::Postgres(_), Pinned::Postgres(conn, Some(_))) => {
                         sqlx::query("SELECT set_config('statement_timeout', $1, false)")
                             .bind(deadline.as_millis().to_string())
                             .execute(&mut **conn)
@@ -750,9 +750,17 @@ impl SessionState {
         let pinned = match db {
             Db::Postgres(p) => {
                 let mut c = p.acquire(QUERY_TIMEOUT).await?;
-                let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
-                    .fetch_one(&mut *c)
-                    .await?;
+                let pid = if p.access().is_read_only() {
+                    None // the backend is known only after BEGIN READ ONLY
+                } else {
+                    Some(
+                        tokio::time::timeout(
+                            QUERY_TIMEOUT,
+                            p.prepare_backend(&mut c, QUERY_TIMEOUT),
+                        )
+                        .await??,
+                    )
+                };
                 Pinned::Postgres(c, pid)
             }
             Db::MySql(m) => {
@@ -790,7 +798,7 @@ impl SessionState {
                 ch.query_with_statement_timeout(sql, id, cancel, deadline)
                     .await
             }
-            (Db::Postgres(p), Pinned::Postgres(c, pid)) if !p.access().is_read_only() => {
+            (Db::Postgres(p), Pinned::Postgres(c, Some(pid))) if !p.access().is_read_only() => {
                 p.run(
                     c,
                     postgres::PgStatement::Sql(sql),

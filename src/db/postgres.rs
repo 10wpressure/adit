@@ -52,16 +52,17 @@ impl PgDb {
         if !creds.database.is_empty() {
             opts = opts.database(creds.database);
         }
-        // the server's deadline survives a vanished client
-        opts = opts.options([("statement_timeout", super::QUERY_TIMEOUT.as_millis())]);
-        // the first connection proves the server is there and answers the
-        // one question asked at open; the pool opens its own on first use
+        // Poolers can reject statement_timeout in the startup packet.
+        // Use the same startup options for the probe and the pool.
         let mut first: PgConnection =
             super::first_connection(&opts, deadline, url, creds.database).await?;
-        let database: String = sqlx::query_scalar("SELECT current_database()")
-            .fetch_one(&mut first)
-            .await
-            .context("asking which database this connection is bound to")?;
+        let database: String = tokio::time::timeout(
+            deadline,
+            sqlx::query_scalar("SELECT current_database()").fetch_one(&mut first),
+        )
+        .await
+        .context("timed out asking for the current database")?
+        .context("asking which database this connection is bound to")?;
         let _ = first.close().await;
         let pool = PgPoolOptions::new()
             .max_connections(4)
@@ -286,6 +287,24 @@ impl PgDb {
         out
     }
 
+    // A pooler can assign a different backend to each read-only transaction.
+    // Keep its timeout local. A writable session sets its default once so
+    // the user's SET and transaction control still work across statements.
+    pub(super) async fn prepare_backend(
+        &self,
+        conn: &mut PgConnection,
+        timeout: Duration,
+    ) -> Result<i32> {
+        sqlx::query_scalar(
+            "SELECT pg_backend_pid(), pg_catalog.set_config('statement_timeout', $1, $2)",
+        )
+        .bind(timeout.as_millis().max(1).to_string())
+        .bind(self.access.is_read_only())
+        .fetch_one(conn)
+        .await
+        .context("reading backend pid and setting the statement timeout")
+    }
+
     pub(super) async fn run(
         &self,
         conn: &mut PgConnection,
@@ -304,12 +323,7 @@ impl PgDb {
             id
         } else {
             let Some(id) = deadline
-                .setup(cancel, async {
-                    sqlx::query_scalar("SELECT pg_backend_pid()")
-                        .fetch_one(&mut *conn)
-                        .await
-                        .context("reading backend pid")
-                })
+                .setup(cancel, self.prepare_backend(conn, deadline.limit))
                 .await?
             else {
                 return Ok(cancelled());
@@ -631,4 +645,40 @@ fn render(ty: &sqlx::postgres::PgTypeInfo, bytes: &[u8]) -> Option<String> {
             })
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "requires the PostgreSQL fixture from mise run up"]
+async fn pooled_statement_timeout_stays_in_the_read_only_transaction() -> Result<()> {
+    use super::{Creds, QUERY_TIMEOUT};
+
+    let url = "postgres://adit:adit@127.0.0.1:15432/adit_dev";
+    let db = PgDb::connect(url, Creds::default(), QUERY_TIMEOUT, Access::ReadOnly).await?;
+    let supplied: PgConnectOptions = url.parse()?;
+    let unchanged = db.pool.connect_options().get_options() == supplied.get_options();
+    assert!(unchanged, "Adit changed the PostgreSQL startup options");
+
+    // Simulate a backend borrowed from a pooler with its own timeout.
+    let mut conn = db.acquire(QUERY_TIMEOUT).await?;
+    sqlx::query("SET statement_timeout = '17s'")
+        .execute(&mut *conn)
+        .await?;
+    for timeout in [QUERY_TIMEOUT, Duration::from_secs(8)] {
+        let result = db.query_on(
+            &mut conn,
+            "SELECT current_setting('statement_timeout'), current_setting('transaction_read_only')",
+            "",
+            &CancellationToken::new(),
+            timeout,
+        ).await?;
+        assert_eq!(
+            result.rows,
+            [vec![format!("{}s", timeout.as_secs()), "on".to_owned()]]
+        );
+        let after: String = sqlx::query_scalar("SHOW statement_timeout")
+            .fetch_one(&mut *conn)
+            .await?;
+        assert_eq!(after, "17s");
+    }
+    Ok(())
 }
