@@ -5,16 +5,19 @@ executes a command and exits. The terminal UI keeps connections, query
 tabs and results alive across interactions. The optional macOS GUI
 keeps a read-only connection and catalog per profile. Each profile has
 independent worksheet tabs and one reusable table preview. A worksheet
-owns its editor, including selection and undo history. Each tab keeps the
-submitted SQL with its result grid. Replies match a live request ID.
+owns its editor, including selection and undo history. [Tab](../src/bin/adit-gui/tabs.rs)
+keeps the live request ID and cancellation token separate from the
+displayed SQL, status and grid. Only a matching reply can update them.
 Closing a tab or replacing a preview cancels its pending request and
 discards any late reply.
 
 The desktop preview and terminal Browse share identifier quoting, server
 ordering and lookahead handling in [db/page.rs](../src/db/page.rs).
-The desktop requests 201 rows and displays at most 200. The grid owns
-the applied order and range. A failed or cancelled fetch leaves the
-previous grid and SQL available. Desktop previews can use a declared
+The desktop requests 201 rows and displays at most 200. Only preview
+headers can request a server sort. A successful fetch replaces the
+grid, applied order, range and SQL together. On failure or cancellation
+the previous result stays visible. If the first query fails, generated
+SQL is still available to copy or edit. Desktop previews can use a declared
 primary key to break ties. Neither workflow requests a total count.
 
 For terminal Browse, `Db::prepare_page` checks the read-only PostgreSQL

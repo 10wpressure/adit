@@ -13,9 +13,14 @@ use unicode_width::UnicodeWidthChar as _;
 
 type Cell = (usize, usize);
 
+enum Headers {
+    Local,
+    Preview(TablePage, WeakEntity<Worksheet>),
+}
+
 pub(super) struct Grid {
     data: QueryResult,
-    preview: Option<(TablePage, WeakEntity<Worksheet>)>,
+    headers: Headers,
     selection: Option<(Cell, Cell)>,
 }
 
@@ -23,20 +28,23 @@ impl Grid {
     pub fn new(data: QueryResult) -> Self {
         Self {
             data,
-            preview: None,
+            headers: Headers::Local,
             selection: None,
         }
     }
 
     pub fn preview(data: QueryResult, page: TablePage, owner: WeakEntity<Worksheet>) -> Self {
         Self {
-            preview: Some((page, owner)),
+            headers: Headers::Preview(page, owner),
             ..Self::new(data)
         }
     }
 
     pub fn page(&self) -> Option<&TablePage> {
-        self.preview.as_ref().map(|(page, _)| page)
+        match &self.headers {
+            Headers::Local => None,
+            Headers::Preview(page, _) => Some(page),
+        }
     }
 
     fn column_width(&self, ix: usize) -> f32 {
@@ -111,7 +119,7 @@ impl TableDelegate for Grid {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let name = self.data.columns[col].0.clone();
-        let Some((page, owner)) = &self.preview else {
+        let Headers::Preview(page, owner) = &self.headers else {
             return div().w_full().child(name).into_any_element();
         };
         let (arrow, action) = match page.direction(&name) {
@@ -200,6 +208,13 @@ impl TableDelegate for Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn worksheet_results_have_no_server_page() {
+        let grid = Grid::new(QueryResult::default());
+        assert!(grid.page().is_none());
+        assert!(matches!(grid.headers, Headers::Local));
+    }
+
     #[test]
     fn column_width_fits_wide_characters_and_caps_long_values() {
         let grid = Grid::new(QueryResult {
