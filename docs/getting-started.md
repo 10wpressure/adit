@@ -130,6 +130,11 @@ keeps its draft and results in memory. If any worksheet contains SQL,
 quitting or closing the window asks for confirmation, even when the
 worksheet belongs to a different profile. Choose **Cancel** to keep working.
 
+For PostgreSQL, click the database name under **Catalog** to see databases
+available to your role. Choose one to open its schemas and tables. Each
+database keeps its own tabs, drafts, results and preview. Click the profile
+in **Connections** to return to its default database.
+
 **Partial table list** means Adit could not list every table. The catalog
 only shows readable tables, so even an empty list can be partial.
 
