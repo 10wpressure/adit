@@ -19,6 +19,8 @@
 //! the FROM is already there and you have gone back to fill in the
 //! columns — and a backward scan never sees `o`.
 
+use std::collections::HashSet;
+
 use crate::ui::filter::Filter;
 use crate::ui::sql::{self, Kind, Token};
 
@@ -358,6 +360,44 @@ pub type Tables = std::collections::HashMap<String, Vec<String>>;
 pub type Columns = std::collections::HashMap<(String, String), Vec<String>>;
 /// A concrete table: the database it is in, and its name.
 pub type Located = (String, String);
+
+/// One connection's column lookups, keyed by (qualifier, relation).
+/// A catalog reload can overtake a fetch without closing the connection.
+#[derive(Default)]
+pub(super) struct Lookup {
+    pub columns: Columns,
+    pub pending: HashSet<Located>,
+    failed: HashSet<Located>,
+    pub generation: u64,
+}
+
+impl Lookup {
+    pub fn clear(&mut self) {
+        *self = Self {
+            generation: self.generation.wrapping_add(1),
+            ..Self::default()
+        };
+    }
+
+    pub fn request(&mut self, key: &Located, explicit: bool) -> bool {
+        if explicit {
+            self.failed.remove(key);
+        }
+        !self.failed.contains(key) && self.pending.insert(key.clone())
+    }
+
+    pub fn finish(&mut self, generation: u64, key: Located, names: Option<Vec<String>>) -> bool {
+        if generation != self.generation || !self.pending.remove(&key) {
+            return false;
+        }
+        if let Some(names) = names {
+            self.columns.insert(key, names);
+        } else {
+            self.failed.insert(key);
+        }
+        true
+    }
+}
 
 /// Which concrete `(database, table)` pairs a reference names.
 ///

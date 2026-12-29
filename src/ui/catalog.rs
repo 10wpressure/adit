@@ -116,13 +116,6 @@ pub struct Catalog {
     /// alone, the second database's tables landed under the first one's
     /// `public` and piled up there.
     pub tables: HashMap<(String, String), Vec<Relation>>,
-    /// columns per (database, table), filled only when completion asks.
-    /// Per connection like everything else here, and cleared by `r` with
-    /// the rest of the tree.
-    pub columns: HashMap<(String, String), Vec<String>>,
-    /// tables whose columns have been asked for, so completion firing on
-    /// every keystroke does not fire a query on every keystroke
-    pub requested: HashSet<(String, String)>,
     /// whether the database list has been fetched, so switching back to a
     /// connection does not re-query what is already on screen
     pub loaded: bool,

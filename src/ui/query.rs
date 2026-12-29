@@ -6,7 +6,6 @@ use super::{
 use crate::config::Backend;
 use crate::db::{Db, PageResult, PgPage, QUERY_TIMEOUT, QueryResult, SHUTDOWN_GRACE, new_query_id};
 use edtui::{EditorMode, Index2, Lines};
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -442,6 +441,13 @@ impl App {
 /// three is long enough that people stop expecting it.
 const TRIGGER_LEN: usize = 2;
 
+fn completion_context(app: &App) -> Option<complete::Context> {
+    let tab = app.content.as_sql()?;
+    let text = app.sql();
+    let cursor = complete::offset_of(&text, tab.editor.cursor.row, tab.editor.cursor.col);
+    complete::context(&text, cursor)
+}
+
 /// Reconsider the menu after the editor has taken a key.
 ///
 /// This is what makes completion feel like completion rather than a
@@ -450,16 +456,11 @@ const TRIGGER_LEN: usize = 2;
 /// qualifier opens it immediately, since after `alias.` there is exactly
 /// one useful answer and no reason to wait for two more characters.
 pub(super) fn after_typing(app: &mut App, tx: &mpsc::Sender<Msg>) {
-    let Some(tab) = app.content.as_sql() else {
-        return;
-    };
-    if tab.editor.mode != EditorMode::Insert {
+    if app.editor_mode() != Some(EditorMode::Insert) {
         app.menu = None;
         return;
     }
-    let text = app.sql();
-    let cursor = complete::offset_of(&text, tab.editor.cursor.row, tab.editor.cursor.col);
-    let Some(ctx) = complete::context(&text, cursor) else {
+    let Some(ctx) = completion_context(app) else {
         app.menu = None;
         return;
     };
@@ -468,101 +469,76 @@ pub(super) fn after_typing(app: &mut App, tx: &mpsc::Sender<Msg>) {
         app.menu = None;
         return;
     }
-    open_menu(app, tx);
+    show_menu(app, ctx, Some(tx), false);
 }
 
-/// Open the menu, or rebuild it in place when a column reply arrives.
-///
-/// Fetching happens here and never in the render loop: a context that
-/// needs columns adit does not have yet opens with what it does have and
-/// fills in when the reply lands.
+const RETRY_COLUMNS: &str = "could not load columns · Ctrl+N to retry";
+
+/// Explicit completion may retry a failed lookup. Typing alone must not
+/// keep querying an unavailable table.
 pub(super) fn open_menu(app: &mut App, tx: &mpsc::Sender<Msg>) {
-    let Some(tab) = app.content.as_sql() else {
-        return;
-    };
-    let text = app.sql();
-    let cursor = complete::offset_of(&text, tab.editor.cursor.row, tab.editor.cursor.col);
-    let Some(ctx) = complete::context(&text, cursor) else {
-        app.menu = None;
-        return;
-    };
-
-    let bound = app.bound_database();
-    let (tables, columns) = match app.catalogs.get(app.active_profile()) {
-        Some(c) => (c.tables_visible(bound.as_deref()), c.columns.clone()),
-        None => (HashMap::new(), HashMap::new()),
-    };
-    let (items, missing) = complete::candidates(&ctx.want, &tables, &columns);
-    let ranked = complete::rank(&ctx.prefix, items);
-
-    if ranked.is_empty() && missing.is_empty() {
-        app.menu = None;
-        return;
-    }
-    let mut menu = complete::Menu::new(ranked, ctx.prefix, ctx.replace_from);
-    if let Some(db) = app.db() {
-        let origin = app.origin(&app.active);
-        for (database, table) in missing {
-            menu.pending.push(complete::Qualified {
-                database: Some(database.clone()),
-                table: table.clone(),
-            });
-            // completion now runs on every keystroke, so without this
-            // typing `o.amount` would fire six identical queries
-            let key = (database.clone(), table.clone());
-            let active = app.active.clone();
-            if app.catalog_of(&active).requested.insert(key) {
-                spawn_columns(&db, tx, database, table, origin.clone());
-            }
+    if let Some(ctx) = completion_context(app) {
+        if app.status == RETRY_COLUMNS {
+            app.status.clear();
         }
+        show_menu(app, ctx, Some(tx), true);
+    } else {
+        app.menu = None;
     }
-    app.menu = Some(menu);
 }
 
-/// Rebuild an open menu from the catalog, keeping it open and keeping the
-/// selection at the top. Called when columns arrive late.
-pub(super) fn refresh_menu(app: &mut App) {
+pub(super) fn refresh_menu(app: &mut App, failed: bool) {
     let Some(menu) = app.menu.as_ref() else {
         return;
     };
-    let Some(tab) = app.content.as_sql() else {
+    let Some(ctx) = completion_context(app) else {
         return;
     };
-    let (prefix, replace_from) = (menu.prefix.clone(), menu.replace_from);
-    let text = app.sql();
-    let cursor = complete::offset_of(&text, tab.editor.cursor.row, tab.editor.cursor.col);
-    let Some(ctx) = complete::context(&text, cursor) else {
-        return;
-    };
-    // the user has typed on since the fetch started; that keystroke has
-    // already rebuilt the menu and this reply is stale
-    if ctx.prefix != prefix || ctx.replace_from != replace_from {
+    if ctx.prefix != menu.prefix || ctx.replace_from != menu.replace_from {
         return;
     }
+    show_menu(app, ctx, None, false);
+    if app.menu.is_none() {
+        app.status = if failed {
+            RETRY_COLUMNS
+        } else {
+            "no columns to complete here"
+        }
+        .into();
+    }
+}
+
+fn show_menu(
+    app: &mut App,
+    ctx: complete::Context,
+    tx: Option<&mpsc::Sender<Msg>>,
+    explicit: bool,
+) {
     let bound = app.bound_database();
-    let (tables, columns) = match app.catalogs.get(app.active_profile()) {
-        Some(c) => (c.tables_visible(bound.as_deref()), c.columns.clone()),
-        None => return,
-    };
-    let (items, missing) = complete::candidates(&ctx.want, &tables, &columns);
+    let tables = app
+        .catalogs
+        .get(app.active_profile())
+        .map_or_default(|c| c.tables_visible(bound.as_deref()));
+    let db = app.db();
+    let origin = app.origin(&app.active);
+    let lookup = app.completions.entry(app.active.clone()).or_default();
+    let (items, missing) = complete::candidates(&ctx.want, &tables, &lookup.columns);
     let ranked = complete::rank(&ctx.prefix, items);
-    if ranked.is_empty() && missing.is_empty() {
-        // the fetch came back empty: no such table, or no permission to
-        // read its columns. Saying nothing here leaves a menu that waits
-        // for ever on something that already finished.
-        app.menu = None;
-        app.status = "no columns to complete here".into();
-        return;
+    let mut menu = complete::Menu::new(ranked, ctx.prefix, ctx.replace_from);
+    for key in missing {
+        if let (Some(tx), Some(db)) = (tx, &db)
+            && lookup.request(&key, explicit)
+        {
+            spawn_columns(db, tx, key.clone(), origin.clone(), lookup.generation);
+        }
+        if lookup.pending.contains(&key) {
+            menu.pending.push(complete::Qualified {
+                database: Some(key.0),
+                table: key.1,
+            });
+        }
     }
-    let mut next = complete::Menu::new(ranked, prefix, replace_from);
-    next.pending = missing
-        .into_iter()
-        .map(|(database, table)| complete::Qualified {
-            database: Some(database),
-            table,
-        })
-        .collect();
-    app.menu = Some(next);
+    app.menu = (!menu.items.is_empty() || !menu.pending.is_empty()).then_some(menu);
 }
 
 /// Put the selected candidate into the buffer, replacing what was typed.

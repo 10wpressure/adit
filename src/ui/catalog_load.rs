@@ -2,7 +2,7 @@
 
 use super::{
     App, Catalog, Catalogue, Index, Msg, Origin, PREVIEW_AFTER, Preview, Unlisted, Work, cache,
-    catalog, picker, reason, refresh_menu,
+    catalog, complete, picker, reason, refresh_menu,
 };
 use crate::db::Db;
 use std::sync::Arc;
@@ -205,61 +205,55 @@ pub(super) fn spawn_tables(
     });
 }
 
-/// The structure of one table, into the results pane.
-///
-/// Not through `start_query`: it is not the user's statement, so it must
-/// not take over `running` — pressing `s` should never be the thing that
-/// cancels a query, and `esc` afterwards should still cancel whatever the
-/// user actually started.
-/// One table's column names, for completion.
-///
-/// Reuses `structure`, which already answers identically on all three
-/// engines and takes a schema for Postgres — the same argument the
-/// catalog passes, so the one mistake available here is already made
-/// everywhere else or nowhere.
-/// Cache a column reply, and refresh an open menu that was waiting on it.
+/// Only a live request for the current connection can update its menu.
 pub(super) fn columns_arrived(
     app: &mut App,
     origin: &Origin,
-    database: String,
-    table: String,
-    names: Vec<String>,
+    generation: u64,
+    key: complete::Located,
+    names: Option<Vec<String>>,
 ) {
-    app.busy = app.running.is_some();
-    app.catalog_of(&origin.profile)
-        .columns
-        .insert((database, table), names);
-    if origin.profile == app.active_profile() && app.menu.is_some() {
-        refresh_menu(app);
+    let failed = names.is_none();
+    let waiting = origin.profile == app.active
+        && app.menu.as_ref().is_some_and(|menu| {
+            menu.pending
+                .iter()
+                .any(|q| q.database.as_ref() == Some(&key.0) && q.table == key.1)
+        });
+    if let Some(lookup) = app.completions.get_mut(&origin.profile)
+        && lookup.finish(generation, key, names)
+        && waiting
+    {
+        refresh_menu(app, failed);
     }
 }
 
 pub(super) fn spawn_columns(
     db: &Arc<Db>,
     tx: &mpsc::Sender<Msg>,
-    database: String,
-    table: String,
+    key: complete::Located,
     origin: Origin,
+    generation: u64,
 ) {
     let (db, tx) = (db.clone(), tx.clone());
     tokio::spawn(async move {
-        let work = match db.structure(&database, &table).await {
-            Ok(r) => Work::Columns(
-                database,
-                table,
-                r.rows
-                    .into_iter()
-                    .filter_map(|c| c.into_iter().next())
-                    .collect(),
-            ),
-            // a failed fetch is not worth a status line: the menu simply
-            // offers what it has, and the next keystroke tries again
-            Err(_) => Work::Columns(database, table, Vec::new()),
-        };
+        let names = db.structure(&key.0, &key.1).await.ok().map(|r| {
+            r.rows
+                .into_iter()
+                .filter_map(|c| c.into_iter().next())
+                .collect()
+        });
+        let work = Work::Columns(generation, key, names);
         let _ = tx.send(Msg::Work(origin, work)).await;
     });
 }
 
+/// The structure of one table, into the results pane.
+///
+/// Not through `start_query`: it is not the user's statement, so it must
+/// not take over `running` — pressing `s` should never be the thing that
+/// cancels a query, and `esc` afterwards should still cancel whatever the
+/// user actually started.
 pub(super) fn spawn_catalog_view(
     db: &Arc<Db>,
     tx: &mpsc::Sender<Msg>,

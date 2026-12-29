@@ -132,7 +132,9 @@ Reloading closes connections whose settings changed.
 
 - Completion appears after two characters or after `alias.`. Ctrl+N and
   Ctrl+P open the list and move through it. Tab or Enter accepts a
-  suggestion. Esc dismisses it without leaving Insert mode.
+  suggestion. Esc dismisses it without leaving Insert mode. Column
+  suggestions use the active connection. If loading fails, press Ctrl+N
+  with the list closed to retry.
 - For Alt+Enter, a semicolon belongs to the preceding statement. Whitespace
   between statements selects the next one. After the last statement, the
   cursor selects that statement. A Visual selection must contain one

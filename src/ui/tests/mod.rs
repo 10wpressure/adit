@@ -41,6 +41,7 @@ fn app_with(focus: Focus, mode: EditorMode, result: QueryResult) -> App {
     let widths = draw::column_widths(&result);
     App {
         catalogs: HashMap::new(),
+        completions: HashMap::new(),
         failed: HashMap::new(),
         pending_schemas: HashMap::new(),
         workspace: workspace::Workspace::default(),
