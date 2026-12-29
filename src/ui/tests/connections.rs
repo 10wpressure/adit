@@ -129,7 +129,7 @@ fn a_catalog_reply_does_not_discard_the_cancel_handle() {
         &mut a,
         Msg::Work(
             g.clone(),
-            Work::Tables("db".into(), "db".into(), vec!["t".into()]),
+            Work::Tables(Parent::database("db"), vec!["t".into()]),
         ),
     );
     assert!(a.running.is_some(), "the cancel handle was thrown away");
@@ -979,13 +979,14 @@ async fn a_postgres_database_opens_itself_so_tables_stay_one_keypress_away() {
 
     let cat = a.catalog_of("ch-dev");
     assert!(
-        cat.position_of("adit_dev", "public").is_some(),
+        cat.position_of(&Parent::schema("adit_dev", "public"))
+            .is_some(),
         "the schemas are not in the tree: {:?}",
         cat.nodes
     );
     // and the database says it is open, so the arrow is not lying
     let db = cat
-        .position_of("adit_dev", "adit_dev")
+        .position_of(&Parent::database("adit_dev"))
         .expect("the database");
     assert!(cat.nodes[db].is_expanded());
 }
@@ -1001,18 +1002,23 @@ fn a_table_under_a_schema_is_qualified_by_the_schema() {
         0,
         crate::ui::catalog::Catalog::schema_nodes("adit_dev", &["public".into()]),
     );
-    let kids = crate::ui::catalog::Catalog::table_nodes("adit_dev", "public", &["orders".into()]);
+    let kids = crate::ui::catalog::Catalog::table_nodes(
+        &Parent::schema("adit_dev", "public"),
+        &["orders".into()],
+    );
     cat.expand_at(1, kids);
 
     match cat.nodes.last().expect("a table") {
-        crate::ui::catalog::Node::Table {
-            database,
-            qualifier,
-            name,
-            ..
-        } => {
-            assert_eq!(qualifier, "public", "the SQL qualifier must be the schema");
-            assert_eq!(database, "adit_dev", "but it still knows its database");
+        crate::ui::catalog::Node::Table { parent, name, .. } => {
+            assert_eq!(
+                parent.qualifier(),
+                "public",
+                "the SQL qualifier must be the schema"
+            );
+            assert_eq!(
+                parent.database, "adit_dev",
+                "but it still knows its database"
+            );
             assert_eq!(name, "orders");
         }
         other => panic!("expected a table, got {other:?}"),
@@ -1040,8 +1046,7 @@ fn folding_works_for_an_already_cached_database() {
             Msg::Work(
                 g,
                 Work::Tables(
-                    db.into(),
-                    db.into(),
+                    Parent::database(db),
                     vec![format!("{db}_t").as_str().into()],
                 ),
             ),
@@ -1052,7 +1057,7 @@ fn folding_works_for_an_already_cached_database() {
 
     // `b` was opened last, so `a` should already be folded
     let cat = a.catalog_of("ch-dev");
-    let a_at = cat.position_of("a", "a").expect("a");
+    let a_at = cat.position_of(&Parent::database("a")).expect("a");
     assert!(
         !cat.nodes[a_at].is_expanded(),
         "a stayed open: {:?}",
@@ -1074,7 +1079,7 @@ fn folding_works_for_an_already_cached_database() {
     press(&mut a, "\r");
 
     let cat = a.catalog_of("ch-dev");
-    let b_at = cat.position_of("b", "b").expect("b");
+    let b_at = cat.position_of(&Parent::database("b")).expect("b");
     assert!(
         !cat.nodes[b_at].is_expanded(),
         "b should have folded when a was re-opened from cache: {:?}",

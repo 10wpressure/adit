@@ -95,8 +95,7 @@ fn with_a_table(a: &mut App) {
         Msg::Work(
             g,
             Work::Tables(
-                "adit_dev".into(),
-                "adit_dev".into(),
+                Parent::database("adit_dev"),
                 vec!["orders".into(), "order_items".into()],
             ),
         ),
@@ -324,8 +323,7 @@ fn the_tree_marks_views_and_partitioned_tables() {
         Msg::Work(
             g,
             Work::Tables(
-                "adit_dev".into(),
-                "adit_dev".into(),
+                Parent::database("adit_dev"),
                 vec![
                     "orders".into(),
                     crate::db::Relation {
@@ -396,8 +394,7 @@ fn the_tree_marks_what_this_role_cannot_read() {
         Msg::Work(
             g,
             Work::Tables(
-                "adit_dev".into(),
-                "public".into(),
+                Parent::schema("adit_dev", "public"),
                 vec![
                     "orders".into(),
                     crate::db::Relation {

@@ -104,7 +104,7 @@ async fn a_schema_list_that_failed_marks_the_database_instead_of_opening_empty()
     let row = line_of(&mut a, "adit_dev");
     assert!(row.contains("✗ [42501]"), "{row}");
     let cat = &a.catalogs["ch-dev"];
-    let db = cat.position_of("adit_dev", "adit_dev").unwrap();
+    let db = cat.position_of(&Parent::database("adit_dev")).unwrap();
     assert!(!cat.nodes[db].is_expanded(), "it opened onto nothing");
 }
 
@@ -137,7 +137,7 @@ async fn success_takes_the_mark_away() {
     assert!(line_of(&mut a, "audit").contains("✗"));
     send(
         &mut a,
-        Work::Tables("adit_dev".into(), "audit".into(), vec!["t".into()]),
+        Work::Tables(Parent::schema("adit_dev", "audit"), vec!["t".into()]),
     );
     assert!(!line_of(&mut a, "audit").contains("✗"));
 
@@ -160,7 +160,7 @@ async fn enter_on_a_marked_row_tries_again() {
     let mut a = listed();
     send(&mut a, list_failed("adit_dev", None));
     let db = a.catalogs["ch-dev"]
-        .position_of("adit_dev", "adit_dev")
+        .position_of(&Parent::database("adit_dev"))
         .unwrap();
     select_node(&mut a, db);
     press_catalog(&mut a, "\r");
@@ -178,12 +178,12 @@ async fn y_on_a_marked_row_is_the_whole_reason() {
     let why = why.clone();
     send(&mut a, work);
     let i = a.catalogs["ch-dev"]
-        .position_of("adit_refused", "adit_refused")
+        .position_of(&Parent::database("adit_refused"))
         .unwrap();
     select_node(&mut a, i);
     assert_eq!(keys::failed_here(&a), Some(why));
     let i = a.catalogs["ch-dev"]
-        .position_of("adit_dev", "adit_dev")
+        .position_of(&Parent::database("adit_dev"))
         .unwrap();
     select_node(&mut a, i);
     assert_eq!(keys::failed_here(&a), None);
@@ -248,7 +248,7 @@ async fn a_lifted_public_that_failed_is_marked_on_its_database() {
     );
     send(
         &mut a,
-        Work::Tables("adit_dev".into(), "public".into(), vec!["orders".into()]),
+        Work::Tables(Parent::schema("adit_dev", "public"), vec!["orders".into()]),
     );
     assert!(a.catalogs["ch-dev"].lifts("adit_dev"));
     send(&mut a, list_failed("adit_dev", Some("public")));
@@ -291,7 +291,7 @@ async fn cached_rows_under_a_failed_listing_are_taken_away() {
         )]),
         ..Entry::default()
     });
-    let db = cat.position_of("adit_dev", "adit_dev").unwrap();
+    let db = cat.position_of(&Parent::database("adit_dev")).unwrap();
     cat.expand_at(
         db,
         Catalog::schema_nodes("adit_dev", &["public".into(), "audit".into()]),

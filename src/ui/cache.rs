@@ -29,7 +29,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const VERSION: u32 = 1;
+// Version 1 cannot distinguish same-named parents, including failure keys.
+// Rebuild it on the next listing. User marks live in a separate file.
+pub const VERSION: u32 = 2;
 
 /// One profile's catalog, as last listed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,9 +44,7 @@ pub struct Entry {
     pub schemas: BTreeMap<String, Vec<Schema>>,
     #[serde(default)]
     pub tables: Vec<Level>,
-    /// rows that would not open last time. Added without a version bump:
-    /// an older file simply has none, and bumping would throw away every
-    /// profile's cache for a field that defaults to empty.
+    /// Rows that would not open last time.
     #[serde(default)]
     pub failures: Vec<Remembered>,
 }
@@ -58,12 +58,10 @@ pub struct Remembered {
     pub at: u64,
 }
 
-/// One `(database, qualifier)`'s relations — a list rather than a map,
-/// because JSON keys are strings and this key is two of them.
+/// JSON object keys cannot encode a structured parent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Level {
-    pub database: String,
-    pub qualifier: String,
+    pub parent: super::catalog::Parent,
     pub relations: Vec<Relation>,
 }
 
@@ -182,8 +180,7 @@ mod tests {
                 ],
             )]),
             tables: vec![Level {
-                database: "adit_dev".into(),
-                qualifier: "public".into(),
+                parent: crate::ui::catalog::Parent::schema("adit_dev", "public"),
                 relations: vec![
                     Relation::table("orders"),
                     Relation {
@@ -233,6 +230,16 @@ mod tests {
         old.version = VERSION + 1;
         save(&d, "pg-dev", &serde_json::to_string(&old).expect("encode")).expect("save");
         assert_eq!(load(&d, "pg-dev", "abc"), None, "another version");
+    }
+
+    #[test]
+    fn a_legacy_level_with_an_ambiguous_parent_is_a_cache_miss() {
+        let d = dir("legacy");
+        let old = r#"{"version":1,"fingerprint":"abc","databases":["shop"],
+            "tables":[{"database":"shop","qualifier":"shop","relations":[]}],
+            "failures":[{"key":["shop"],"label":"denied","at":1}]}"#;
+        save(&d, "pg-dev", old).expect("save");
+        assert_eq!(load(&d, "pg-dev", "abc"), None);
     }
 
     /// A profile name cannot reach outside the directory or collide with

@@ -8,7 +8,7 @@ use super::{
     step_history, which_connection, yank_target,
 };
 use crate::conn::Registry;
-use crate::ui::catalog::Node;
+use crate::ui::catalog::{Catalog, Node, Parent};
 use crate::ui::marks::Mark;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use edtui::EditorMode;
@@ -600,20 +600,14 @@ fn selected_table(app: &mut App, what: &str) -> Option<super::Preview> {
         .get(&profile)
         .and_then(|c| c.nodes.get(idx))
         .cloned();
-    let Some(Node::Table {
-        database,
-        qualifier,
-        name,
-        ..
-    }) = node
-    else {
+    let Some(Node::Table { parent, name, .. }) = node else {
         app.status = format!("{what} is for a table; ⏎ opens a database");
         return None;
     };
     Some(super::Preview {
         connection: profile,
-        database,
-        qualifier,
+        qualifier: parent.qualifier().to_owned(),
+        database: parent.database,
         name,
     })
 }
@@ -787,9 +781,9 @@ fn catalog_key(app: &mut App, k: KeyEvent, reg: &Arc<Mutex<Registry>>, tx: &mpsc
                     // the qualifier, never the database: on Postgres
                     // "adit_dev"."orders" is a cross-database reference
                     // and the server rejects it
-                    Some(Node::Table {
-                        qualifier, name, ..
-                    }) => Some(db.quote(&[qualifier, name])),
+                    Some(Node::Table { parent, name, .. }) => {
+                        Some(db.quote(&[parent.qualifier(), name]))
+                    }
                     None => Some(profile.clone()),
                 }
             });
@@ -1069,7 +1063,7 @@ fn open_database(
             spawn_schemas(&db, tx, name, origin);
         }
         // no schema level: a database's children are its tables
-        None => fetch_tables(app, tx, profile, &name, &name),
+        None => fetch_tables(app, tx, profile, Parent::database(name)),
     }
 }
 
@@ -1091,15 +1085,14 @@ pub(super) fn open_lone_public(
         cat.schemas.get(database).map(Vec::as_slice),
         Some([only]) if only.name == "public" && only.readable
     );
-    let Some(i) = cat.position_of(database, "public") else {
+    let parent = Parent::schema(database, "public");
+    let Some(i) = cat.position_of(&parent) else {
         return;
     };
     if !lone || cat.nodes[i].is_expanded() {
         return;
     }
-    let cached = cat
-        .tables
-        .contains_key(&(database.to_owned(), "public".to_owned()));
+    let cached = cat.tables.contains_key(&parent);
     if !cached
         && !app
             .dbs
@@ -1107,7 +1100,7 @@ pub(super) fn open_lone_public(
     {
         return;
     }
-    fetch_tables(app, tx, profile, database, "public");
+    fetch_tables(app, tx, profile, parent);
 }
 
 /// Open a database's row onto what the disk cache had for it — its schemas,
@@ -1115,7 +1108,8 @@ pub(super) fn open_lone_public(
 fn show_cached_children(app: &mut App, profile: &str, database: &str) -> bool {
     let fold = app.fold_others;
     let cat = app.catalog_of(profile);
-    let Some(i) = cat.position_of(database, database) else {
+    let parent = Parent::database(database);
+    let Some(i) = cat.position_of(&parent) else {
         return false;
     };
     if cat.nodes[i].is_expanded() {
@@ -1123,63 +1117,40 @@ fn show_cached_children(app: &mut App, profile: &str, database: &str) -> bool {
     }
     let kids = if let Some(schemas) = cat.schemas.get(database) {
         crate::ui::catalog::Catalog::schema_nodes(database, schemas)
-    } else if let Some(tables) = cat.tables.get(&(database.to_owned(), database.to_owned())) {
-        crate::ui::catalog::Catalog::table_nodes(database, database, tables)
+    } else if let Some(tables) = cat.tables.get(&parent) {
+        Catalog::table_nodes(&parent, tables)
     } else {
         return false;
     };
-    cat.expand(database, database, kids, fold)
+    cat.expand(&parent, kids, fold)
 }
 
-/// Load a qualifier's tables, from cache where they are already known.
-///
-/// `database` is not decoration: every Postgres database has a
-/// `public`, and keyed by qualifier alone one database's tables land
-/// under another's schema and pile up there.
-fn fetch_tables(
-    app: &mut App,
-    tx: &mpsc::Sender<Msg>,
-    profile: &str,
-    database: &str,
-    qualifier: &str,
-) {
-    let key = (database.to_owned(), qualifier.to_owned());
-    let cached = app.catalog_of(profile).tables.get(&key).cloned();
+/// Show cached tables immediately and refresh stale listings on the
+/// connection bound to their database.
+fn fetch_tables(app: &mut App, tx: &mpsc::Sender<Msg>, profile: &str, parent: Parent) {
+    let fold = app.fold_others;
+    let cat = app.catalog_of(profile);
+    let cached = cat.tables.get(&parent);
+    let showing_cached = cached.is_some();
     if let Some(tables) = cached {
-        // the cached path folds too; it did not, which made the option
-        // look broken for everything already loaded
-        let fold = app.fold_others;
-        let cat = app.catalog_of(profile);
-        let kids = crate::ui::catalog::Catalog::table_nodes(database, qualifier, &tables);
-        cat.expand(database, qualifier, kids, fold);
-        // From the disk cache: shown, and asked for again if the
-        // connection that can answer is open. If it is still opening,
-        // `connected` asks once it is.
-        let stale = cat
-            .stale
-            .contains(&crate::ui::catalog::level_key(database, qualifier));
-        if stale
-            && let Some(db) = app
-                .dbs
-                .get(&which_connection(app, profile, database))
-                .cloned()
-        {
-            let origin = app.origin(profile);
-            spawn_tables(&db, tx, database.to_owned(), qualifier.to_owned(), origin);
+        let kids = Catalog::table_nodes(&parent, tables);
+        cat.expand(&parent, kids, fold);
+        if !cat.stale.contains(&parent.key()) {
+            return;
+        }
+    }
+    let conn = which_connection(app, profile, &parent.database);
+    let Some(db) = app.dbs.get(&conn) else {
+        if !showing_cached {
+            app.status = format!("{} is not open yet — ⏎ it first", parent.database);
         }
         return;
-    }
-    // the connection bound to *that* database, which on Postgres is not
-    // necessarily the profile's first one
-    let conn = which_connection(app, profile, database);
-    let Some(db) = app.dbs.get(&conn).cloned() else {
-        app.status = format!("{database} is not open yet — ⏎ it first");
-        return;
     };
-    app.busy = true;
-    app.status = format!("loading {qualifier}…");
-    let origin = app.origin(profile);
-    spawn_tables(&db, tx, database.to_owned(), qualifier.to_owned(), origin);
+    if !showing_cached {
+        app.busy = true;
+        app.status = format!("loading {}…", parent.qualifier());
+    }
+    spawn_tables(db, tx, parent, app.origin(profile));
 }
 
 /// Refetch the catalog of the connection under the cursor.
@@ -1254,14 +1225,17 @@ pub(super) fn open_row(app: &mut App, reg: &Arc<Mutex<Registry>>, tx: &mpsc::Sen
         Some(n) if n.is_expanded() => app.catalog_of(&profile).collapse_at(idx),
         Some(Node::Database { name, .. }) => open_database(app, reg, tx, &profile, idx, name),
         Some(Node::Schema { database, name, .. }) => {
-            fetch_tables(app, tx, &profile, &database, &name);
+            fetch_tables(app, tx, &profile, Parent::schema(database, name));
         }
-        Some(Node::Table {
-            database,
-            qualifier,
-            name,
-            ..
-        }) => go_to_table(app, reg, tx, &profile, &database, &qualifier, &name),
+        Some(Node::Table { parent, name, .. }) => go_to_table(
+            app,
+            reg,
+            tx,
+            &profile,
+            &parent.database,
+            parent.qualifier(),
+            &name,
+        ),
         None => {}
     }
     app.rebuild_workspace();

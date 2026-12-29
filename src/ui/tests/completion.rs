@@ -18,8 +18,7 @@ pub(super) fn editing(sql: &str) -> App {
         Msg::Work(
             g,
             Work::Tables(
-                "adit_dev".into(),
-                "adit_dev".into(),
+                Parent::database("adit_dev"),
                 vec!["orders".into(), "users".into()],
             ),
         ),
@@ -339,7 +338,7 @@ fn postgres_orders() -> App {
             .insert(conn.into(), Arc::new(Db::postgres_offline(database)));
         a.catalog_of("pg-dev")
             .tables
-            .insert((database.into(), "public".into()), vec!["orders".into()]);
+            .insert(Parent::schema(database, "public"), vec!["orders".into()]);
     }
     a.active = "pg-dev/other".into();
     a
@@ -425,7 +424,7 @@ async fn refresh_and_reconnect_discard_stale_secondary_columns() {
             press_catalog(&mut a, "r");
             a.catalog_of("pg-dev")
                 .tables
-                .insert(("other".into(), "public".into()), vec!["orders".into()]);
+                .insert(Parent::schema("other", "public"), vec!["orders".into()]);
             a.focus = Focus::Editor;
         } else {
             apply_t(&mut a, Msg::Closed(vec![conn.clone()], ClosedBy::Reload));

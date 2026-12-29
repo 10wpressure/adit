@@ -47,7 +47,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::conn::{Generation, ProfileRow, Registry, SWEEP_EVERY};
 use crate::db::{Access, Db, QueryResult};
-use catalog::Catalog;
+use catalog::{Catalog, Parent};
 use catalog_load::{
     columns_arrived, databases_arrived, drop_cached_under, index_arrived, list_failed,
     load_catalog_if_needed, not_open, preview_due, refresh_stale_tables, save_cache,
@@ -138,9 +138,7 @@ const PREVIEW_AFTER: std::time::Duration = std::time::Duration::from_millis(120)
 
 enum Work {
     Databases(Vec<String>),
-    /// `(database, qualifier, relations)`. The database is carried
-    /// because `public` names a schema in every Postgres database.
-    Tables(String, String, Vec<crate::db::Relation>),
+    Tables(Parent, Vec<crate::db::Relation>),
     /// a database's schemas, where the engine has them
     Schemas(String, Vec<crate::db::Schema>),
     /// columns of one table, fetched because completion asked
@@ -202,8 +200,8 @@ pub struct QueryReply {
     pub still_running: bool,
 }
 
-/// What could not be listed: a database's schemas (no qualifier) or a
-/// level's tables, why, and the server's code where one survived.
+/// A failed listing. The parent is the database unless `qualifier`
+/// names a schema within it.
 pub struct Unlisted {
     pub database: String,
     pub qualifier: Option<String>,
@@ -1222,24 +1220,19 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             columns_arrived(app, &origin, generation, key, names);
         }
         Work::Index(tables) => index_arrived(app, &origin, tables),
-        Work::Tables(database, qualifier, names) => {
+        Work::Tables(parent, names) => {
             app.busy = app.running.is_some();
-            let narrate = origin.profile == app.active_profile();
+            if origin.profile == app.active_profile() {
+                app.status = format!("{}: {} tables", parent.qualifier(), names.len());
+            }
             let fold = app.fold_others;
             let cat = app.catalog_of(&origin.profile);
-            cat.failures
-                .remove(&catalog::level_key(&database, &qualifier));
-            cat.tables
-                .insert((database.clone(), qualifier.clone()), names.clone());
-            // the parent is a database on a two-level engine and a
-            // schema on Postgres; `position_of` does not care which,
-            // but it does care which database
-            let kids = catalog::Catalog::table_nodes(&database, &qualifier, &names);
-            cat.expand(&database, &qualifier, kids, fold);
-            cat.stale.remove(&catalog::level_key(&database, &qualifier));
-            if narrate {
-                app.status = format!("{qualifier}: {} tables", names.len());
-            }
+            let key = parent.key();
+            cat.failures.remove(&key);
+            cat.stale.remove(&key);
+            let kids = Catalog::table_nodes(&parent, &names);
+            cat.expand(&parent, kids, fold);
+            cat.tables.insert(parent, names);
             save_cache(app, &origin.profile);
         }
         Work::Schemas(database, names) => {
@@ -1249,7 +1242,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             let cat = app.catalog_of(&origin.profile);
             cat.failures.remove(&vec![database.clone()]);
             let kids = catalog::Catalog::schema_nodes(&database, &names);
-            cat.expand(&database, &database, kids, fold);
+            cat.expand(&Parent::database(&database), kids, fold);
             cat.schemas.insert(database.clone(), names.clone());
             cat.stale.remove(&vec![database.clone()]);
             if narrate {
@@ -1270,7 +1263,7 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
         Work::Connected(name, _) | Work::SwitchFailed(name, ..) if app.overtaken(&name) => {}
         Work::Connected(name, db) => connected(app, &name, &db, tx),
         Work::SwitchFailed(name, why, server) => switch_failed(app, name, why, &server),
-        Work::ListFailed(u) => list_failed(app, &origin.profile, &u),
+        Work::ListFailed(u) => list_failed(app, &origin.profile, u),
         Work::ReopenFailed(..) if origin.profile != app.active => {}
         Work::Reopened(access, db) => profiles::reopened(app, origin.profile, access, db, tx),
         Work::ReopenFailed(access, why) => {

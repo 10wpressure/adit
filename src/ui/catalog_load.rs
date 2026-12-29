@@ -1,8 +1,8 @@
 //! Catalog loading, picker previews and the catalog cache.
 
 use super::{
-    App, Catalog, Catalogue, Index, Msg, Origin, PREVIEW_AFTER, Preview, Unlisted, Work, cache,
-    catalog, complete, picker, reason, refresh_menu,
+    App, Catalog, Catalogue, Index, Msg, Origin, PREVIEW_AFTER, Parent, Preview, Unlisted, Work,
+    cache, catalog, complete, picker, reason, refresh_menu,
 };
 use crate::db::Db;
 use std::sync::Arc;
@@ -126,26 +126,26 @@ pub(super) fn spawn_databases(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, origin: Orig
 
 /// A listing that failed is not an empty one: the row it would have opened
 /// says so, instead of expanding to nothing.
-pub(super) fn list_failed(app: &mut App, profile: &str, u: &Unlisted) {
-    let (database, qualifier, why) = (u.database.as_str(), u.qualifier.as_deref(), &u.why);
-    app.busy = app.running.is_some();
-    let key = match qualifier {
-        Some(q) => catalog::level_key(database, q),
-        None => vec![database.to_owned()],
+pub(super) fn list_failed(app: &mut App, profile: &str, u: Unlisted) {
+    let parent = Parent {
+        database: u.database,
+        schema: u.qualifier,
     };
+    let key = parent.key();
+    let why = u.why;
+    app.busy = app.running.is_some();
     let failure = catalog::Failure::now(why.clone(), why.clone(), u.code.as_deref(), false);
     let cat = app.catalog_of(profile);
     // what the disk cache drew under it goes, as it does when a connection
     // fails: cached rows under a failure read as working
-    let parent = qualifier.unwrap_or(database);
     if cat.stale.contains(&key)
-        && let Some(i) = cat.position_of(database, parent)
+        && let Some(i) = cat.position_of(&parent)
         && cat.nodes[i].is_expanded()
     {
         cat.collapse_at(i);
     }
     cat.failures.insert(key, failure);
-    app.status = format!("{parent}: {why}");
+    app.status = format!("{}: {why}", parent.qualifier());
     save_cache(app, profile);
 }
 
@@ -183,20 +183,14 @@ pub(super) fn spawn_schemas(
     });
 }
 
-pub(super) fn spawn_tables(
-    db: &Arc<Db>,
-    tx: &mpsc::Sender<Msg>,
-    database: String,
-    name: String,
-    origin: Origin,
-) {
+pub(super) fn spawn_tables(db: &Arc<Db>, tx: &mpsc::Sender<Msg>, parent: Parent, origin: Origin) {
     let (db, tx) = (db.clone(), tx.clone());
     tokio::spawn(async move {
-        let work = match db.tables(&name).await {
-            Ok(v) => Work::Tables(database, name, v),
+        let work = match db.tables(parent.qualifier()).await {
+            Ok(v) => Work::Tables(parent, v),
             Err(e) => Work::ListFailed(Unlisted {
-                database,
-                qualifier: Some(name),
+                database: parent.database,
+                qualifier: parent.schema,
                 why: reason(&e),
                 code: crate::db::ServerError::from_error(&e).code,
             }),
@@ -339,23 +333,20 @@ pub(super) fn refresh_stale_tables(
     let Some(cat) = app.catalogs.get(&profile) else {
         return;
     };
-    let levels: Vec<(String, String)> = cat
+    let levels = cat
         .nodes
         .iter()
         .filter(|n| n.is_expanded() && cat.stale.contains(&n.key()))
         .filter_map(|n| match n {
             // a schema's tables; its schema list is fetched by `connected`
-            catalog::Node::Schema { database, name, .. } => Some((database.clone(), name.clone())),
+            catalog::Node::Schema { database, name, .. } => Some(Parent::schema(database, name)),
             // a two-level engine's database, whose children are tables
-            catalog::Node::Database { name, .. } if bound.is_none() => {
-                Some((name.clone(), name.clone()))
-            }
+            catalog::Node::Database { name, .. } if bound.is_none() => Some(Parent::database(name)),
             _ => None,
         })
-        .filter(|(database, _)| bound.as_deref().is_none_or(|b| b == database))
-        .collect();
-    for (database, qualifier) in levels {
-        spawn_tables(db, tx, database, qualifier, origin.clone());
+        .filter(|parent| bound.as_deref().is_none_or(|b| b == parent.database));
+    for parent in levels {
+        spawn_tables(db, tx, parent, origin.clone());
     }
 }
 
@@ -372,7 +363,7 @@ pub(super) fn drop_cached_under(app: &mut App, name: &str) {
         // a second Postgres database: close it if what it shows is cached
         Some(db) => {
             if cat.stale.contains(&vec![db.clone()])
-                && let Some(i) = cat.position_of(&db, &db)
+                && let Some(i) = cat.position_of(&Parent::database(&db))
                 && cat.nodes[i].is_expanded()
             {
                 cat.collapse_at(i);

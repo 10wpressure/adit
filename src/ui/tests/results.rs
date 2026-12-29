@@ -274,7 +274,7 @@ async fn structure_on_a_table_does_not_touch_the_running_query() {
         &mut a,
         Msg::Work(
             g,
-            Work::Tables("adit_dev".into(), "adit_dev".into(), vec!["users".into()]),
+            Work::Tables(Parent::database("adit_dev"), vec!["users".into()]),
         ),
     );
     // put the cursor on the table rather than counting rows: the tables
@@ -488,7 +488,7 @@ async fn a_failed_table_list_says_why() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
     let origin = a.origin(&a.active.clone());
 
-    spawn_tables(&db, &tx, "nowhere".into(), "nowhere".into(), origin);
+    spawn_tables(&db, &tx, Parent::database("nowhere"), origin);
     let reply = rx.recv().await.expect("a reply");
     apply_t(&mut a, reply);
 
