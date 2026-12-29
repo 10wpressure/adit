@@ -88,7 +88,7 @@ fn on_widgets(a: &mut App) {
     reply(
         a,
         "pg-dev",
-        Work::Tables(Parent::schema("other", "public"), vec!["widgets".into()]),
+        complete_tables(Parent::schema("other", "public"), vec!["widgets".into()]),
     );
     on(a, "pg-dev:other.public.widgets");
 }

@@ -17,7 +17,7 @@ pub(super) fn editing(sql: &str) -> App {
         &mut a,
         Msg::Work(
             g,
-            Work::Tables(
+            complete_tables(
                 Parent::database("adit_dev"),
                 vec!["orders".into(), "users".into()],
             ),
@@ -336,9 +336,13 @@ fn postgres_orders() -> App {
     for (conn, database) in [("pg-dev", "home"), ("pg-dev/other", "other")] {
         a.dbs
             .insert(conn.into(), Arc::new(Db::postgres_offline(database)));
-        a.catalog_of("pg-dev")
-            .tables
-            .insert(Parent::schema(database, "public"), vec!["orders".into()]);
+        a.catalog_of("pg-dev").tables.insert(
+            Parent::schema(database, "public"),
+            TableList {
+                relations: vec!["orders".into()],
+                incomplete: false,
+            },
+        );
     }
     a.active = "pg-dev/other".into();
     a
@@ -422,9 +426,13 @@ async fn refresh_and_reconnect_discard_stale_secondary_columns() {
             a.rebuild_workspace();
             super::selection::on(&mut a, "[pg-dev]");
             press_catalog(&mut a, "r");
-            a.catalog_of("pg-dev")
-                .tables
-                .insert(Parent::schema("other", "public"), vec!["orders".into()]);
+            a.catalog_of("pg-dev").tables.insert(
+                Parent::schema("other", "public"),
+                TableList {
+                    relations: vec!["orders".into()],
+                    incomplete: false,
+                },
+            );
             a.focus = Focus::Editor;
         } else {
             apply_t(&mut a, Msg::Closed(vec![conn.clone()], ClosedBy::Reload));

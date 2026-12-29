@@ -35,7 +35,7 @@ fn tables(a: &mut App, schema: &str, names: &[&str]) {
         a,
         Msg::Work(
             g,
-            Work::Tables(
+            complete_tables(
                 Parent::schema("adit_dev", schema),
                 names.iter().map(|n| (*n).into()).collect(),
             ),
@@ -177,9 +177,13 @@ async fn the_row_shows_while_loading_and_comes_back_with_a_second_schema() {
 #[tokio::test]
 async fn known_tables_open_with_the_database() {
     let mut a = app(Focus::Catalog, EditorMode::Normal);
-    a.catalog_of("ch-dev")
-        .tables
-        .insert(Parent::schema("public", "public"), vec!["orders".into()]);
+    a.catalog_of("ch-dev").tables.insert(
+        Parent::schema("public", "public"),
+        TableList {
+            relations: vec!["orders".into()],
+            incomplete: false,
+        },
+    );
     let g = a.origin("ch-dev");
     apply_t(&mut a, Msg::Work(g, Work::Databases(vec!["public".into()])));
     a.workspace.expand("ch-dev");
@@ -246,6 +250,31 @@ async fn the_database_says_cached_for_a_lifted_public() {
         .stale
         .insert(vec!["adit_dev".into(), "public".into()]);
     assert!(line(&mut a).contains("cached"), "{}", line(&mut a));
+}
+
+#[tokio::test]
+async fn a_partial_schema_marks_its_visible_parent_only() {
+    for (schemas, label) in [
+        (vec!["public"], "adit_dev"),
+        (vec!["public", "audit"], "public"),
+    ] {
+        let mut a = listed(&schemas);
+        super::selection::reply(
+            &mut a,
+            "ch-dev",
+            Work::Tables(
+                Parent::schema("adit_dev", "public"),
+                TableList {
+                    relations: vec!["orders".into()],
+                    incomplete: true,
+                },
+            ),
+        );
+        a.status.clear();
+        let screen = render(&mut a, 140, 20);
+        assert!(screen.contains(&format!("{label}  partial")), "{screen}");
+        assert_eq!(screen.matches("partial").count(), 1);
+    }
 }
 
 /// The `/` filter works on the drawn rows, so the schema left out stays

@@ -5,7 +5,7 @@ use super::{
 };
 use adit::{
     conn,
-    db::{Db, QUERY_TIMEOUT, QueryResult, ROW_CAP, TablePage},
+    db::{Db, QUERY_TIMEOUT, QueryResult, Relation, TablePage},
     ui,
 };
 use gpui_kit::component::{
@@ -141,44 +141,33 @@ impl Worksheet {
         self.job(
             async move {
                 if let Some(ns) = namespace {
-                    Ok(db
-                        .tables(&ns)
-                        .await?
-                        .into_iter()
-                        .filter(|t| t.readable)
-                        .map(|t| t.name)
-                        .collect())
-                } else if db.capabilities().has_schemas {
-                    Ok(db
-                        .schemas()
+                    return Ok(visible_tables(db.tables_with_truncation(&ns).await?));
+                }
+                let names = if db.capabilities().has_schemas {
+                    db.schemas()
                         .await?
                         .into_iter()
                         .filter(|s| s.readable)
                         .map(|s| s.name)
-                        .collect())
+                        .collect()
                 } else {
-                    db.databases().await
-                }
+                    db.databases().await?
+                };
+                Ok((names, false))
             },
             w,
             cx,
             |this, result, _, _| {
                 this.loading = false;
                 this.catalog_status = match result {
-                    Ok(names) => {
-                        let count = names.len();
+                    Ok((names, incomplete)) => {
+                        let status = catalog_status(names.len(), incomplete);
                         if this.namespace.is_some() {
                             this.tables = names;
                         } else {
                             this.namespaces = names;
                         }
-                        if count == 0 {
-                            "No visible entries".into()
-                        } else if count >= ROW_CAP {
-                            format!("Showing the first {count} entries")
-                        } else {
-                            String::new()
-                        }
+                        status.into()
                     }
                     Err(e) => ui::whole(&e),
                 }
@@ -710,6 +699,25 @@ fn connection_message(details: &str) -> (&'static str, &'static str) {
     }
 }
 
+fn visible_tables((tables, incomplete): (Vec<Relation>, bool)) -> (Vec<String>, bool) {
+    let names = tables
+        .into_iter()
+        .filter(|t| t.readable)
+        .map(|t| t.name)
+        .collect();
+    (names, incomplete)
+}
+
+fn catalog_status(count: usize, incomplete: bool) -> &'static str {
+    if incomplete {
+        "Partial table list"
+    } else if count == 0 {
+        "No visible entries"
+    } else {
+        ""
+    }
+}
+
 fn result_status(data: &QueryResult, started: Instant) -> String {
     let count = data.rows.len();
     let unit = if count == 1 { "row" } else { "rows" };
@@ -989,7 +997,23 @@ impl Worksheet {
 
 #[cfg(test)]
 mod tests {
-    use super::connection_message;
+    use super::{catalog_status, connection_message, visible_tables};
+    use adit::db::{ROW_CAP, Relation};
+
+    #[test]
+    fn table_notice_survives_access_filtering_until_a_complete_reply() {
+        let mut hidden = Relation::table("private");
+        hidden.readable = false;
+        let (names, partial) =
+            visible_tables((vec![hidden.clone(), Relation::table("orders")], true));
+        assert_eq!(names, ["orders"]);
+        assert_eq!(catalog_status(names.len(), partial), "Partial table list");
+        let (names, partial) = visible_tables((vec![hidden], true));
+        assert_eq!(catalog_status(names.len(), partial), "Partial table list");
+        assert_eq!(catalog_status(0, false), "No visible entries");
+        assert_eq!(catalog_status(ROW_CAP, false), "");
+        assert_eq!(catalog_status(ROW_CAP, true), "Partial table list");
+    }
 
     #[test]
     fn connection_summary_handles_wrapped_and_unknown_errors() {

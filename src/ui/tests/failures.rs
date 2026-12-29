@@ -137,7 +137,7 @@ async fn success_takes_the_mark_away() {
     assert!(line_of(&mut a, "audit").contains("✗"));
     send(
         &mut a,
-        Work::Tables(Parent::schema("adit_dev", "audit"), vec!["t".into()]),
+        complete_tables(Parent::schema("adit_dev", "audit"), vec!["t".into()]),
     );
     assert!(!line_of(&mut a, "audit").contains("✗"));
 
@@ -248,7 +248,7 @@ async fn a_lifted_public_that_failed_is_marked_on_its_database() {
     );
     send(
         &mut a,
-        Work::Tables(Parent::schema("adit_dev", "public"), vec!["orders".into()]),
+        complete_tables(Parent::schema("adit_dev", "public"), vec!["orders".into()]),
     );
     assert!(a.catalogs["ch-dev"].lifts("adit_dev"));
     send(&mut a, list_failed("adit_dev", Some("public")));

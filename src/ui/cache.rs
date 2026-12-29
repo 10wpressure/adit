@@ -20,7 +20,8 @@
 //! **Not everything yet.** The picker's index is not kept; the file is
 //! versioned so it can be added here rather than as a second cache.
 
-use crate::db::{Relation, Schema};
+use super::catalog::{Parent, TableList};
+use crate::db::Schema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -29,8 +30,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-// Older snapshots can contain shortened identifiers without the original loss flags.
-pub const VERSION: u32 = 3;
+// Older snapshots did not record whether a table listing was complete.
+pub const VERSION: u32 = 4;
 
 /// One profile's catalog, as last listed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,8 +61,8 @@ pub struct Remembered {
 /// JSON object keys cannot encode a structured parent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Level {
-    pub parent: super::catalog::Parent,
-    pub relations: Vec<Relation>,
+    pub parent: Parent,
+    pub listing: TableList,
 }
 
 /// `$XDG_CACHE_HOME/adit/catalog`, else the platform cache directory
@@ -155,7 +156,7 @@ fn private(_: &Path, _: u32) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Kind;
+    use crate::db::{Kind, Relation};
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("adit-cache-{name}-{}", std::process::id()));
@@ -179,15 +180,18 @@ mod tests {
                 ],
             )]),
             tables: vec![Level {
-                parent: crate::ui::catalog::Parent::schema("adit_dev", "public"),
-                relations: vec![
-                    Relation::table("orders"),
-                    Relation {
-                        name: "events".into(),
-                        kind: Kind::Partitioned { parts: 12 },
-                        readable: true,
-                    },
-                ],
+                parent: Parent::schema("adit_dev", "public"),
+                listing: TableList {
+                    incomplete: true,
+                    relations: vec![
+                        Relation::table("orders"),
+                        Relation {
+                            name: "events".into(),
+                            kind: Kind::Partitioned { parts: 12 },
+                            readable: true,
+                        },
+                    ],
+                },
             }],
             failures: vec![Remembered {
                 key: vec!["postgres".into()],

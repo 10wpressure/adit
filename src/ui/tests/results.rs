@@ -274,7 +274,7 @@ async fn structure_on_a_table_does_not_touch_the_running_query() {
         &mut a,
         Msg::Work(
             g,
-            Work::Tables(Parent::database("adit_dev"), vec!["users".into()]),
+            complete_tables(Parent::database("adit_dev"), vec!["users".into()]),
         ),
     );
     // put the cursor on the table rather than counting rows: the tables

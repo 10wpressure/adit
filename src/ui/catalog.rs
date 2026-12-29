@@ -116,11 +116,17 @@ impl Node {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TableList {
+    pub relations: Vec<Relation>,
+    pub incomplete: bool,
+}
+
 #[derive(Default)]
 pub struct Catalog {
     pub nodes: Vec<Node>,
     /// Include the database because each PostgreSQL database can have a public schema.
-    pub tables: HashMap<Parent, Vec<Relation>>,
+    pub tables: HashMap<Parent, TableList>,
     /// whether the database list has been fetched, so switching back to a
     /// connection does not re-query what is already on screen
     pub loaded: bool,
@@ -243,7 +249,7 @@ impl Catalog {
         }
         for l in entry.tables {
             self.stale.insert(l.parent.key());
-            self.tables.insert(l.parent, l.relations);
+            self.tables.insert(l.parent, l.listing);
         }
         for f in entry.failures {
             self.failures.insert(
@@ -267,9 +273,9 @@ impl Catalog {
         let mut tables: Vec<crate::ui::cache::Level> = self
             .tables
             .iter()
-            .map(|(parent, relations)| crate::ui::cache::Level {
+            .map(|(parent, listing)| crate::ui::cache::Level {
                 parent: parent.clone(),
-                relations: relations.clone(),
+                listing: listing.clone(),
             })
             .collect();
         tables.sort_by(|a, b| a.parent.cmp(&b.parent));
@@ -369,7 +375,7 @@ impl Catalog {
             .map(|(parent, t)| {
                 (
                     parent.qualifier().to_owned(),
-                    t.iter().map(|r| r.name.clone()).collect(),
+                    t.relations.iter().map(|r| r.name.clone()).collect(),
                 )
             })
             .collect()
@@ -680,18 +686,27 @@ mod tests {
         let mut per_profile: HashMap<String, Catalog> = HashMap::new();
         per_profile.entry("ch".into()).or_default().tables.insert(
             Parent::database("adit_dev"),
-            vec![Relation::table("events")],
+            TableList {
+                relations: vec![Relation::table("events")],
+                incomplete: false,
+            },
         );
         per_profile.entry("pg".into()).or_default().tables.insert(
             Parent::database("adit_dev"),
-            vec![Relation::table("types_mixed")],
+            TableList {
+                relations: vec![Relation::table("types_mixed")],
+                incomplete: false,
+            },
         );
         // same database name on both, different tables: a single shared map
         // would have returned whichever was written last
         let key = Parent::database("adit_dev");
-        assert_eq!(per_profile["ch"].tables[&key], [Relation::table("events")]);
         assert_eq!(
-            per_profile["pg"].tables[&key],
+            per_profile["ch"].tables[&key].relations,
+            [Relation::table("events")]
+        );
+        assert_eq!(
+            per_profile["pg"].tables[&key].relations,
             [Relation::table("types_mixed")]
         );
     }

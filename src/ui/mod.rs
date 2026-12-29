@@ -47,7 +47,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::conn::{Generation, ProfileRow, Registry, SWEEP_EVERY};
 use crate::db::{Access, Db, QueryResult};
-use catalog::{Catalog, Parent};
+use catalog::{Catalog, Parent, TableList};
 use catalog_load::{
     columns_arrived, databases_arrived, drop_cached_under, index_arrived, list_failed,
     load_catalog_if_needed, not_open, preview_due, refresh_stale_tables, save_cache,
@@ -137,7 +137,7 @@ const PREVIEW_AFTER: std::time::Duration = std::time::Duration::from_millis(120)
 
 enum Work {
     Databases(Vec<String>),
-    Tables(Parent, Vec<crate::db::Relation>),
+    Tables(Parent, TableList),
     /// a database's schemas, where the engine has them
     Schemas(String, Vec<crate::db::Schema>),
     /// columns of one table, fetched because completion asked
@@ -1219,19 +1219,28 @@ fn apply(app: &mut App, msg: Msg, tx: &mpsc::Sender<Msg>) {
             columns_arrived(app, &origin, generation, key, names);
         }
         Work::Index(tables) => index_arrived(app, &origin, tables),
-        Work::Tables(parent, names) => {
+        Work::Tables(parent, listing) => {
             app.busy = app.running.is_some();
             if origin.profile == app.active_profile() {
-                app.status = format!("{}: {} tables", parent.qualifier(), names.len());
+                let notice = if listing.incomplete {
+                    "partial · "
+                } else {
+                    ""
+                };
+                app.status = format!(
+                    "{notice}{}: {} tables",
+                    parent.qualifier(),
+                    listing.relations.len()
+                );
             }
             let fold = app.fold_others;
             let cat = app.catalog_of(&origin.profile);
             let key = parent.key();
             cat.failures.remove(&key);
             cat.stale.remove(&key);
-            let kids = Catalog::table_nodes(&parent, &names);
+            let kids = Catalog::table_nodes(&parent, &listing.relations);
             cat.expand(&parent, kids, fold);
-            cat.tables.insert(parent, names);
+            cat.tables.insert(parent, listing);
             save_cache(app, &origin.profile);
         }
         Work::Schemas(database, names) => {

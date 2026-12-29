@@ -1118,7 +1118,7 @@ fn show_cached_children(app: &mut App, profile: &str, database: &str) -> bool {
     let kids = if let Some(schemas) = cat.schemas.get(database) {
         crate::ui::catalog::Catalog::schema_nodes(database, schemas)
     } else if let Some(tables) = cat.tables.get(&parent) {
-        Catalog::table_nodes(&parent, tables)
+        Catalog::table_nodes(&parent, &tables.relations)
     } else {
         return false;
     };
@@ -1133,7 +1133,7 @@ fn fetch_tables(app: &mut App, tx: &mpsc::Sender<Msg>, profile: &str, parent: Pa
     let cached = cat.tables.get(&parent);
     let showing_cached = cached.is_some();
     if let Some(tables) = cached {
-        let kids = Catalog::table_nodes(&parent, tables);
+        let kids = Catalog::table_nodes(&parent, &tables.relations);
         cat.expand(&parent, kids, fold);
         if !cat.stale.contains(&parent.key()) {
             return;
@@ -1173,6 +1173,8 @@ fn reload(app: &mut App, tx: &mpsc::Sender<Msg>) {
     cat.schemas.clear();
     cat.databases.clear();
     cat.stale.clear();
+    app.index
+        .retain(|conn, _| crate::conn::split_conn(conn).0 != profile);
     app.clear_profile_completions(&profile);
     app.busy = true;
     app.status = format!("reloading {profile}…");

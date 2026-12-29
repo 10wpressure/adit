@@ -21,7 +21,10 @@ fn saved(d: &std::path::Path, target: &str) {
         schemas: std::collections::BTreeMap::default(),
         tables: vec![Level {
             parent: Parent::database("adit_dev"),
-            relations: vec!["orders".into(), "users".into()],
+            listing: TableList {
+                relations: vec!["orders".into(), "users".into()],
+                incomplete: false,
+            },
         }],
         failures: Vec::new(),
     };
@@ -120,7 +123,7 @@ async fn the_cached_tag_goes_when_the_server_answers() {
         &mut a,
         Msg::Work(
             g,
-            Work::Tables(
+            complete_tables(
                 Parent::database("adit_dev"),
                 vec!["orders".into(), "new_t".into()],
             ),
@@ -132,6 +135,55 @@ async fn the_cached_tag_goes_when_the_server_answers() {
     assert!(
         screen.contains("new_t") && !screen.contains("users"),
         "the fresh list replaces the cached one:\n{screen}"
+    );
+}
+
+#[tokio::test]
+async fn partial_tables_stay_marked_until_a_complete_refresh() {
+    use super::selection::reply;
+    let mut a = app(Focus::Catalog, EditorMode::Normal);
+    a.workspace.expand("ch-dev");
+    reply(&mut a, "ch-dev", Work::Databases(vec!["main".into()]));
+    let parent = Parent::database("main");
+    reply(
+        &mut a,
+        "ch-dev",
+        Work::Tables(
+            parent.clone(),
+            TableList {
+                relations: vec!["orders".into()],
+                incomplete: true,
+            },
+        ),
+    );
+    a.status.clear();
+    assert!(render(&mut a, 140, 20).contains("main  partial"));
+
+    let saved = serde_json::to_string(&a.catalogs["ch-dev"].entry("test")).unwrap();
+    let mut b = app(Focus::Catalog, EditorMode::Normal);
+    b.dbs.clear();
+    assert!(
+        b.catalog_of("ch-dev")
+            .seed(serde_json::from_str(&saved).unwrap())
+    );
+    b.workspace.expand("ch-dev");
+    b.rebuild_workspace();
+    select(&mut b, "main");
+    press_catalog(&mut b, "\r");
+    let screen = render(&mut b, 140, 20);
+    assert!(
+        screen.contains("main  partial  cached") && screen.contains("orders"),
+        "{screen}"
+    );
+    reply(
+        &mut b,
+        "ch-dev",
+        complete_tables(parent, vec!["orders".into()]),
+    );
+    let screen = render(&mut b, 140, 20);
+    assert!(
+        screen.contains("orders") && !screen.contains("partial"),
+        "{screen}"
     );
 }
 
@@ -149,7 +201,7 @@ async fn a_fresh_reply_is_written_for_next_time() {
         &mut a,
         Msg::Work(
             g,
-            Work::Tables(Parent::database("adit_dev"), vec!["orders".into()]),
+            complete_tables(Parent::database("adit_dev"), vec!["orders".into()]),
         ),
     );
     // written on a blocking thread; give it a moment, not a race
@@ -164,7 +216,7 @@ async fn a_fresh_reply_is_written_for_next_time() {
     let e = got.expect("nothing was saved");
     assert_eq!(e.databases, ["adit_dev"]);
     assert_eq!(
-        e.tables[0].relations,
+        e.tables[0].listing.relations,
         [crate::db::Relation::table("orders")]
     );
 }

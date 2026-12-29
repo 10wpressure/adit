@@ -94,7 +94,7 @@ fn with_a_table(a: &mut App) {
         a,
         Msg::Work(
             g,
-            Work::Tables(
+            complete_tables(
                 Parent::database("adit_dev"),
                 vec!["orders".into(), "order_items".into()],
             ),
@@ -322,7 +322,7 @@ fn the_tree_marks_views_and_partitioned_tables() {
         &mut a,
         Msg::Work(
             g,
-            Work::Tables(
+            complete_tables(
                 Parent::database("adit_dev"),
                 vec![
                     "orders".into(),
@@ -393,7 +393,7 @@ fn the_tree_marks_what_this_role_cannot_read() {
         &mut a,
         Msg::Work(
             g,
-            Work::Tables(
+            complete_tables(
                 Parent::schema("adit_dev", "public"),
                 vec![
                     "orders".into(),
