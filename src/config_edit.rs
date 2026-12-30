@@ -113,6 +113,7 @@ pub fn backend_name(b: Backend) -> &'static str {
         Backend::Postgres => "postgres",
         Backend::MySql => "mysql",
         Backend::Sqlite => "sqlite",
+        Backend::Redis => "redis",
     }
 }
 

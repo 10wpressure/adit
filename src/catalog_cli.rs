@@ -30,9 +30,9 @@ adit profiles, tables, describe — the catalog without a terminal
     adit describe [-g GROUP]... -p PROFILE [--database D] [--schema S] TABLE [-f json|csv]
     adit describe [-g GROUP]... -p PROFILE [--database D] [--schema S] TABLE --foreign-keys
 
-profiles lists names, group, engine, read-only and production — never a url,
-a user or a secret. tables lists names with their kind and whether this role
-can read them. tables omits entries whose names or qualifiers cannot be
+profiles lists names, group, engine, read-only and production for SQL and
+Redis. It omits URLs, users and secrets. tables lists names, kinds and read
+access. tables omits entries whose names or qualifiers cannot be
 read intact. Partial lists exit 0 with a warning on stderr in both formats
 and truncated=true in JSON.
 describe is the tree's s and S: columns, then indexes (JSON
@@ -152,7 +152,12 @@ pub async fn run(args: Args) -> i32 {
 /// when it will not load — apart from `run` so a test can give it a
 /// broken file and see what stdout would carry.
 pub(crate) async fn run_at(path: &std::path::Path, args: Args) -> Outcome {
-    match Config::load(path) {
+    let config = if args.command == Command::Profiles {
+        Config::load_with_redis(path)
+    } else {
+        Config::load(path)
+    };
+    match config {
         Ok(cfg) => execute(cfg, args).await,
         Err(e) => Outcome::failed(CANNOT_CONNECT, CONFIG_FAILURE, whole(&e)).finish(args.format),
     }
@@ -222,7 +227,7 @@ fn profiles(cfg: &Config, format: Format) -> Outcome {
                 json!(name),
                 json!(p.group),
                 json!(adit::config_edit::backend_name(p.backend)),
-                json!(reg.access_for(name) == Access::ReadOnly),
+                json!(p.backend == Backend::Redis || reg.access_for(name) == Access::ReadOnly),
                 json!(reg.is_production(name)),
             ]
         })

@@ -63,6 +63,17 @@ For CSV, add `-f csv` before the SQL.
 to `~/.config/adit/config.toml`. Open it with `adit -p shop`, replacing
 `shop` with your profile name. CLI queries are read-only by default.
 
+### Inspect Redis from the CLI
+
+Build from source and [configure a standalone Redis profile](https://github.com/10wpressure/adit/blob/master/docs/cli.md#redis-inspection).
+Inspect a known key or, with explicit permission to see every key name,
+scan one page of names.
+
+```sh
+adit redis inspect -p cache --db 0 prefix:greeting
+adit redis scan -p cache --db 0 --match 'prefix:*' --cursor 0
+```
+
 ## AI agents
 
 [Install the Adit skill](https://github.com/10wpressure/adit/blob/master/docs/getting-started.md#agent-skill)

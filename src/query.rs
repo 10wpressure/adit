@@ -236,7 +236,7 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
     })
 }
 
-fn parse_timeout(value: Option<&str>) -> Result<Duration, String> {
+pub(crate) fn parse_timeout(value: Option<&str>) -> Result<Duration, String> {
     value
         .and_then(|seconds| seconds.parse::<u64>().ok())
         .filter(|seconds| (1..=MAX_TIMEOUT_SECS).contains(seconds))

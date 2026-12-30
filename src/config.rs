@@ -55,12 +55,16 @@ pub enum Backend {
     Postgres,
     MySql,
     Sqlite,
+    Redis,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub backend: Backend,
+    /// SCAN exposes names even beyond the ACL key patterns.
+    #[serde(default)]
+    pub redis_allow_scan: bool,
     /// Every field below comes in three spellings: the value, a `_command`
     /// whose stdout is the value, or a `_env` naming a variable that holds
     /// it. Exactly one per field; two is a config bug and says so at load.
@@ -471,7 +475,14 @@ impl Config {
         )
     }
 
+    /// Keep Redis profiles and their helpers out of SQL entry points.
     pub fn load(path: &Path) -> Result<Self> {
+        let mut cfg = Self::load_with_redis(path)?;
+        cfg.profiles.retain(|_, p| p.backend != Backend::Redis);
+        Ok(cfg)
+    }
+
+    pub fn load_with_redis(path: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         refuse_if_others_can_write(path)?;
@@ -738,6 +749,7 @@ impl Default for Profile {
     fn default() -> Self {
         Self {
             backend: Backend::ClickHouse,
+            redis_allow_scan: false,
             url: String::new(),
             url_command: None,
             url_env: None,

@@ -302,7 +302,7 @@ impl Keywords {
             Backend::Sqlite => Keywords::Sqlite(Lite::Start),
             Backend::Postgres => Keywords::Postgres(Pg::default()),
             Backend::MySql => Keywords::MySql(My::default()),
-            Backend::ClickHouse => Keywords::None,
+            Backend::ClickHouse | Backend::Redis => Keywords::None,
         }
     }
 
@@ -923,6 +923,7 @@ mod tests {
                 format!("CREATE TRIGGER t AFTER INSERT ON a BEGIN {select}; SELECT 2; END")
             }
             Backend::MySql => format!("BEGIN NOT ATOMIC BEGIN {select}; SELECT 2; END; END"),
+            Backend::Redis => unreachable!("only SQL dialects are generated"),
             Backend::ClickHouse => format!("SELECT length(('{escaped}'))"),
         };
         let statements = [select.as_str(), fixtures.choose(rng).unwrap(), &body];

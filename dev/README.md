@@ -71,6 +71,11 @@ optional service separately after testing.
 docker compose -f dev/compose.yaml --profile mariadb stop mariadb
 ```
 
+Run `cargo test --test redis standalone_redis_acl -- --ignored` to exercise
+both Redis commands with synthetic data and a restricted ACL. This test
+starts its own Redis 7.4 container on a random loopback port, checks
+server refusals with redis-cli and removes the container on exit.
+
 ## Data and reset
 
 The main services load [fixtures](fixtures/) when their data directories
