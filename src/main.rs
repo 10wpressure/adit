@@ -6,6 +6,7 @@ mod catalog_cli;
 mod checks;
 mod demo;
 mod query;
+mod redis;
 
 use adit::config::Config;
 use adit::conn::Registry;
@@ -20,6 +21,7 @@ adit — a terminal SQL client for MySQL, PostgreSQL, ClickHouse and SQLite
 
     adit [-p PROFILE] [-g GROUP]... [--read-only] [--sql TEXT | --sql-file PATH]
     adit query ...        run one statement and print it (adit query --help)
+    adit redis ...        inspect a key or scan one page (adit redis --help)
     adit profiles|tables|describe ...
                           the catalog without a terminal (adit tables --help)
     adit --demo           browse the sample database in the terminal UI
@@ -48,7 +50,13 @@ or an environment variable — never the credentials themselves.";
 async fn main() -> Result<()> {
     let started = std::time::Instant::now();
     watch_signals();
-    let args: Vec<String> = std::env::args().collect();
+    let Ok(args) = std::env::args_os()
+        .map(std::ffi::OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("adit: arguments must be UTF-8, use --key-base64 for binary Redis keys");
+        std::process::exit(query::USAGE);
+    };
 
     // A subcommand's option values can look like global flags.
     if let Some(code) = subcommand(&args).await {
@@ -210,9 +218,11 @@ fn watch_signals() {
 #[cfg(not(unix))]
 fn watch_signals() {}
 
-/// `adit query` and the catalog commands, which run without a terminal and
-/// exit with their own code. `None` when the arguments are for the TUI.
+/// CLI commands exit with their own code. `None` leaves startup to the TUI.
 async fn subcommand(args: &[String]) -> Option<i32> {
+    if args.get(1).is_some_and(|arg| arg == "redis") {
+        return Some(redis::run(&args[2..]).await);
+    }
     if let Some(parsed) = catalog_cli::parse(args) {
         return Some(match parsed {
             Ok(a) => catalog_cli::run(a).await,

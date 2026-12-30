@@ -18,7 +18,7 @@ execution and terminal escape sequences from database content.
 
 ## Database access
 
-Adit asks each engine to enforce read-only access and checks the
+Adit asks each SQL engine to enforce read-only access and checks the
 [engine-specific guard](docs/ARCHITECTURE.md#read-only-enforcement)
 when connecting. SQL can still expose data, consume resources and have
 engine-specific side effects. Give agents a dedicated account with the
@@ -28,6 +28,22 @@ Use a read-only group to lock access across CLI and TUI sessions.
 A profile's own `read_only` setting can be changed interactively.
 Use `adit --read-only` to lock a TUI run. Only run write-refusal
 diagnostics against the [disposable fixtures](dev/README.md).
+
+## Redis access
+
+Use a dedicated [ACL user](https://redis.io/docs/latest/operate/oss_and_stack/management/security/acl/)
+with a password, restricted key patterns and only the commands you need.
+Start with `SELECT`, `TYPE` and `PTTL`. For strings grant `STRLEN` and
+`GETRANGE`. Hash metadata needs `HLEN`, `HSCAN` and `HSTRLEN`. Other
+collection counts use `LLEN`, `SCARD`, `ZCARD` or `XLEN`. A credential
+with `HSCAN` can read matching hash values outside Adit.
+
+Grant `SCAN` and enable `redis_allow_scan` only for users who may see
+all key names. Key ACL patterns do not hide names from SCAN.
+`MATCH` filters results and [SELECT](https://redis.io/docs/latest/commands/select/)
+routes the connection. Neither restricts access. Use separate instances
+for isolation. Use loopback or a trusted tunnel because Adit sends AUTH
+and data over plain TCP. See [Redis inspection](docs/cli.md#redis-inspection).
 
 ## Agent credentials
 

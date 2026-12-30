@@ -19,7 +19,7 @@ The usual output, file, timeout and batch options apply. Combining
 Adit reads `$XDG_CONFIG_HOME/adit/config.toml`, normally
 `~/.config/adit/config.toml`. On macOS it can also read a legacy config
 under `~/Library/Application Support/adit`. See the
-[profile examples](config.example.toml) for each engine.
+[profile examples](config.example.toml) for the SQL engines and [Redis inspection](#redis-inspection) for Redis.
 
 ```sh
 adit profiles
@@ -51,6 +51,92 @@ these conditions must hold.
 If the profile still requires read-only access, Adit explains why on stderr.
 `production = true` marks a connection in the UI. For agent access, use
 restricted database credentials and a read-only group. See [Security](../SECURITY.md).
+
+## Redis inspection
+
+Build from source and check `adit redis --help` before adding a profile.
+Older versions of Adit, including desktop builds, may reject a config
+that contains `backend = "redis"`. Use a separate `XDG_CONFIG_HOME` if
+you also use an older build.
+
+```toml
+[profiles.cache]
+backend = "redis"
+url = "redis://127.0.0.1:6379"
+user = "reader"
+password_command = "gopass show -o redis/reader"
+# Enable only if this identity may see all key names on the instance.
+# redis_allow_scan = true
+```
+
+`adit profiles` lists Redis profiles as read-only. SQL commands and
+interactive clients skip them. Use a standalone instance on loopback or
+a trusted tunnel. The connection uses plain TCP without TLS. Supply
+`redis://HOST:PORT` without a path, credentials or query string. Use
+the usual profile secret sources and a named Redis ACL user with a password.
+Omit the config `database` field. Each command requires `-p` and `--db`,
+supports repeated `-g`, authenticates once and sends `SELECT` on a fresh
+connection. A failed selection stops the command.
+
+### Inspect one key
+
+```sh
+adit redis inspect -p cache --db 0 prefix:greeting
+```
+
+The JSON includes `profile`, `db`, `state`, `type`, `pttl_ms`, `length` and
+`truncated`. A present key has a remaining lifetime in milliseconds
+or `-1` for a persistent key. A missing key has `-2`. An empty string
+has state `present`, length 0 and preview `""`. Adit rechecks type and
+lifetime. If a key disappears during inspection (`expired`, including
+deletion) or changes type (`changed`), it drops the preview. Changes
+between reads can still go undetected.
+
+- Strings return up to 4096 bytes in `preview`. Pass `--offset N` with
+  `next_offset` for the next part, until it is null. Lengths are bytes.
+- Hashes report the field count. With Redis 7.4 or newer,
+  [HSCAN NOVALUES](https://redis.io/docs/latest/commands/hscan/) returns
+  one page of names. Adit reads their byte lengths with `HSTRLEN`.
+  Resume with `--cursor N` from `next_cursor`. If the server rejects the
+  syntax, `fields_available` is false and the count is still shown.
+  Adit never fetches hash values.
+- Lists, sets, sorted sets and streams report their element count only.
+  Other types return `unsupported: true` with a null length.
+- Names and previews are strings when valid UTF-8 without NUL, otherwise
+  `{"base64":"..."}`. Pass `--key-base64 DATA` instead of a positional
+  key for binary names, or `--` before a key starting with a dash.
+
+### Scan one page
+
+Enable `redis_allow_scan = true` only after checking the [access
+requirements](../SECURITY.md#redis-access). Then run
+
+```sh
+adit redis scan -p cache --db 0 --match 'prefix:*' --cursor 0
+```
+
+Adit sends one [SCAN](https://redis.io/docs/latest/commands/scan/) and
+returns `keys` without reading values. Keep the same server, identity,
+DB and pattern. Pass the decimal string `cursor` unchanged until it is
+`"0"` and `complete` is true. An empty page can have a nonzero cursor.
+Both scan modes remove duplicates within a page. Names may repeat
+between pages (`possibly_duplicate`). Neither command gives a snapshot.
+
+### Limits and failures
+
+`--count` is a hint from 1 to 64 (default 64) for SCAN and HSCAN.
+Adit caps replies at 64 KiB per invocation including protocol overhead
+and limits JSON to 128 KiB. On `redis:limit`, no partial page is emitted.
+Retry the **input** cursor returned in the error with `--count` set to
+`count_hint`. If count 1 still overflows, stop. Some collections arrive
+in one reply regardless of the hint.
+
+`--timeout SECONDS` covers the whole operation including credential
+lookup (default 30). Cancellation closes the connection without retry.
+Exit 0 represents an observed state, including missing or changed keys.
+Refusal, invalid responses, limits and timeout exit 1. Connection,
+authentication and config errors exit 2. Usage errors exit 3. Ctrl+C
+exits 130. Treat arguments, output and key names as sensitive.
 
 ## Inspecting a schema
 

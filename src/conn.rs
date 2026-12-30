@@ -922,6 +922,9 @@ pub async fn adopt(reg: &Mutex<Registry>, config: Config) -> (Vec<String>, Vec<P
 /// Resolve the password and connect. The password command runs on a blocking
 /// thread: it may be `gopass`, which means GPG, which means a pinentry prompt.
 async fn open(name: &str, profile: &Profile, access: Access) -> Result<Db> {
+    if profile.backend == Backend::Redis {
+        anyhow::bail!("use adit redis for Redis profiles");
+    }
     // one hop to the blocking pool for all of them: each may be a gopass
     // call, which means GPG, which means a pinentry prompt
     let p = profile.clone();
@@ -952,6 +955,7 @@ async fn open(name: &str, profile: &Profile, access: Access) -> Result<Db> {
         // no creds: a file has no user and no password, and passing them
         // would imply a profile could set them usefully
         Backend::Sqlite => Db::sqlite(url, access).await,
+        Backend::Redis => unreachable!("checked before resolving credentials"),
     };
     opened
         .map_err(|e| scrubbed(e, &secrets))
