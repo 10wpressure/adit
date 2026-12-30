@@ -33,13 +33,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
-      - name: Check dependency licenses
+      - name: Check dependency licenses and RustSec advisories
         run: |
           archive=cargo-deny-0.22.3-x86_64-unknown-linux-musl
           curl -fsSL "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$archive.tar.gz" -o "$RUNNER_TEMP/deny.tgz"
           echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $RUNNER_TEMP/deny.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/deny.tgz" -C "$RUNNER_TEMP" "$archive/cargo-deny"
-          "$RUNNER_TEMP/$archive/cargo-deny" --locked --all-features check licenses
+          "$RUNNER_TEMP/$archive/cargo-deny" --locked --all-features check licenses advisories
 
   msrv:
     # Cargo.toml claims rust-version = 1.98. Nothing tested that, and an

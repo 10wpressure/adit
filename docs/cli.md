@@ -54,10 +54,11 @@ restricted database credentials and a read-only group. See [Security](../SECURIT
 
 ## Redis inspection
 
-Build from source and check `adit redis --help` before adding a profile.
-Older versions of Adit, including desktop builds, may reject a config
-that contains `backend = "redis"`. Use a separate `XDG_CONFIG_HOME` if
-you also use an older build.
+Redis inspection requires Adit 0.2.0+ or a build from `master`. Check
+`adit redis --help` before adding a profile. Older releases, including
+the desktop client, may reject the entire config if it contains
+`backend = "redis"`. Use a separate `XDG_CONFIG_HOME` if you still run
+an older release.
 
 ```toml
 [profiles.cache]

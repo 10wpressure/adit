@@ -2,12 +2,13 @@
 
 [Install Adit](https://github.com/10wpressure/adit#install) to get the `adit` command.
 If mise's minimum release age hides a new release, you can pin a specific
-version, for example `mise use -g github:10wpressure/adit@0.1.0`.
+version with `mise use -g github:10wpressure/adit@VERSION`. Replace
+`VERSION` with a published version number.
 
 ## Try the CLI
 
-With a build from source, query the read-only SQLite demo without a
-profile, `sqlite3` or a prior terminal UI session. On 0.1.1 and earlier,
+With Adit 0.2.0+ or a build from `master`, query the read-only SQLite demo
+without a profile, `sqlite3` or a prior terminal UI session. On older releases,
 use the [temporary profile](#try-a-temporary-profile) below.
 
 ```sh

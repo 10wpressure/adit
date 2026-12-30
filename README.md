@@ -8,7 +8,8 @@
 
 Adit is a SQL client for PostgreSQL, MySQL, MariaDB, ClickHouse and SQLite.
 Browse tables in a Vim-style terminal UI or use the CLI to return
-JSON or CSV to scripts and AI agents.
+JSON or CSV to scripts and AI agents. The CLI also supports read-only
+Redis inspection.
 
 Run `adit --demo` to explore sample data without a server or configuration.
 
@@ -44,10 +45,13 @@ cargo install --path . --locked --bin adit
 Run `adit --demo`, expand `main` and press Enter on `orders` to preview the
 table. Press Space in Normal mode for shortcuts.
 
+The CLI demo and Redis commands below require Adit 0.2.0+ or a build
+from `master`.
+
 ### Try the CLI
 
-Query the same sample data without a profile or a running server.
-Build from source for this command. On 0.1.1 and earlier, use the
+Query the sample data without a profile or a running server.
+On older releases, use the
 [temporary SQLite profile](https://github.com/10wpressure/adit/blob/master/docs/getting-started.md#try-a-temporary-profile).
 
 ```sh
@@ -65,7 +69,7 @@ to `~/.config/adit/config.toml`. Open it with `adit -p shop`, replacing
 
 ### Inspect Redis from the CLI
 
-Build from source and [configure a standalone Redis profile](https://github.com/10wpressure/adit/blob/master/docs/cli.md#redis-inspection).
+[Configure a standalone Redis profile](https://github.com/10wpressure/adit/blob/master/docs/cli.md#redis-inspection).
 Inspect a known key or, with explicit permission to see every key name,
 scan one page of names.
 

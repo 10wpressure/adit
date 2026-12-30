@@ -112,11 +112,13 @@ credentials out of repository secrets and source files.
 
 ## Dependency licenses
 
-Run the same check as CI after a dependency change.
+The Linux `licenses` job also checks for known vulnerabilities on each
+pull request and push to `master`. Run the same checks locally after
+changing dependencies. The advisory check fetches the RustSec database.
 
 ```sh
 cargo install cargo-deny --version 0.22.3 --locked
-cargo deny --locked --all-features check licenses
+cargo deny --locked --all-features check licenses advisories
 ```
 
 [deny.toml](deny.toml) covers the active graph across targets, including the
