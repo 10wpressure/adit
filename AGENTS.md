@@ -17,6 +17,13 @@ Run desktop tests locally on macOS for GUI, shared API or dependency
 changes and before tagging a release. Signed tags trigger CLI archive
 builds for macOS and Linux. These builds do not compile `adit-gui`.
 
+## Database libraries
+
+Prefer established libraries with active releases and multiple maintainers
+for database drivers, protocols and SQL parsing. Keep Adit-specific policy
+in small adapters. Check dialect coverage, memory limits and cancellation
+against the existing fixtures before replacing working code.
+
 ## CLI changes
 
 When changing commands, flags, access rules, output, exit codes or batch

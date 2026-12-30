@@ -239,12 +239,11 @@ fn scan_preserves_the_cursor_and_never_fetches_values() {
         "\u{1}".repeat(30000)
     );
     // Each bulk is legal on its own. The aggregate exhausts the wire budget.
-    let mut combined = format!(
+    let combined = format!(
         "*2\r\n$1\r\n0\r\n*2\r\n$33000\r\n{}\r\n$33000\r\n",
         "x".repeat(33_000)
     )
     .into_bytes();
-    combined.resize(65536 - b"+OK\r\n+OK\r\n".len(), b'y');
     for reply in [
         b"*2\r\n$1\r\n0\r\n*1\r\n$900000000\r\n".as_slice(),
         b"*2\r\n$1\r\n0\r\n*900000000\r\n",
