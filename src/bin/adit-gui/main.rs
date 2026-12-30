@@ -1,5 +1,7 @@
 //! Standalone graphical client for macOS.
 #[cfg(target_os = "macos")]
+mod completion;
+#[cfg(target_os = "macos")]
 mod desktop;
 #[cfg(target_os = "macos")]
 mod drafts;

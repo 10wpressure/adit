@@ -1,4 +1,5 @@
 use super::{
+    completion::{Provider, Session},
     desktop::{CopyCells, NewWorksheet, RunSql, Worker, confirm},
     drafts::Draft,
     grid::Grid,
@@ -11,7 +12,7 @@ use adit::{
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, StyledExt as _,
     button::{Button, ButtonVariants as _},
-    input::{Editor, InputEvent},
+    input::{Editor, EditorState, InputEvent},
     resizable::{resizable_panel, v_resizable},
     tab::{Tab as TabItem, TabBar},
     table::{DataTable, TableDelegate as _, TableState},
@@ -39,6 +40,7 @@ enum DatabaseList {
 
 pub(super) struct Worksheet {
     connection: String,
+    pub(super) completion: Option<Session>,
     databases: Option<DatabaseList>,
     worker: Worker,
     db: Option<Arc<Db>>,
@@ -86,6 +88,7 @@ impl Worksheet {
     ) -> Self {
         let mut sheet = Self {
             connection: connection.to_owned(),
+            completion: None,
             databases: None,
             worker,
             db: None,
@@ -189,6 +192,10 @@ impl Worksheet {
 
     fn load_catalog(&mut self, namespace: Option<String>, w: &Window, cx: &mut Context<Self>) {
         let Some(db) = self.db.clone() else { return };
+        if namespace.is_none() {
+            self.dismiss_completions(cx);
+            self.completion = Some(Session::new(db.clone(), self.worker.clone()));
+        }
         self.namespace.clone_from(&namespace);
         self.tables.clear();
         self.loading = true;
@@ -232,12 +239,19 @@ impl Worksheet {
     }
 
     fn select(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_completions(cx);
         self.active = index;
         self.tab_scroll.scroll_to_item(index);
         if let Some(editor) = self.tabs[index].editor() {
             editor.update(cx, |editor, cx| editor.focus(w, cx));
         }
         cx.notify();
+    }
+
+    pub fn dismiss_completions(&self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.tabs.get(self.active).and_then(Tab::editor) {
+            editor.update(cx, EditorState::dismiss_lsp_overlays);
+        }
     }
 
     pub fn draft_key(&self) -> Option<String> {
@@ -259,6 +273,10 @@ impl Worksheet {
     fn draft(number: usize, sql: SharedString, w: &mut Window, cx: &mut Context<Self>) -> Tab {
         let tab = Tab::draft(number, sql, w, cx);
         if let Some(editor) = tab.editor() {
+            let provider = std::rc::Rc::new(Provider(cx.weak_entity()));
+            editor.update(cx, |editor, _| {
+                editor.lsp_mut().completion_provider = Some(provider);
+            });
             cx.subscribe(editor, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.emit(WorksheetEvent::Edited);

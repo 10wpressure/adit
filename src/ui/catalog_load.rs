@@ -239,12 +239,7 @@ pub(super) fn spawn_columns(
 ) {
     let (db, tx) = (db.clone(), tx.clone());
     tokio::spawn(async move {
-        let names = db.structure(&key.0, &key.1).await.ok().map(|r| {
-            r.rows
-                .into_iter()
-                .filter_map(|c| c.into_iter().next())
-                .collect()
-        });
+        let names = complete::column_names(&db, &key).await;
         let work = Work::Columns(generation, key, names);
         let _ = tx.send(Msg::Work(origin, work)).await;
     });

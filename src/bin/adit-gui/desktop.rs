@@ -11,6 +11,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, StyledExt as _, Theme, ThemeMode, WindowExt as _,
     button::{Button, ButtonVariants},
     dialog::DialogFooter,
+    input::ShowCompletions,
 };
 use gpui_kit::{
     self as gpui, AppContext as _, Context, Entity, IntoElement, KeyBinding, Menu, MenuItem,
@@ -71,6 +72,7 @@ pub(super) fn run() -> anyhow::Result<()> {
             apply_theme(mode, cx);
             cx.set_app_identity("io.adit.desktop", "Adit");
             cx.bind_keys([
+                KeyBinding::new("ctrl-n", ShowCompletions, Some("AditWorksheet > Input")),
                 KeyBinding::new("cmd-t", NewWorksheet, Some("AditWorksheet")),
                 KeyBinding::new("cmd-enter", RunSql, Some("AditWorksheet > Input")),
                 KeyBinding::new("cmd-c", CopyCells, Some("AditGrid")),
@@ -375,6 +377,9 @@ impl Desktop {
     fn select(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.active.as_deref() == Some(key) {
             return;
+        }
+        if let Some(sheet) = self.active.as_ref().and_then(|key| self.sheets.get(key)) {
+            sheet.update(cx, |sheet, cx| sheet.dismiss_completions(cx));
         }
         self.active = Some(key.to_owned());
         // Each connection owns its editors, catalog and async replies for its lifetime.

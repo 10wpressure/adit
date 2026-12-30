@@ -24,7 +24,7 @@ default-run = "adit"
 # PATH beside adit. `cargo run --features dev --bin seed`.
 [features]
 dev = ["dep:fake", "dep:rand"]
-gui = ["dep:gpui-kit", "tokio-util/rt"]
+gui = ["dep:gpui-kit", "dep:lsp-types", "tokio-util/rt"]
 
 [lib]
 name = "adit"
@@ -72,6 +72,7 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "proc
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui-kit = { version = "=1.0.0", features = ["tree-sitter-sql"], optional = true }
+lsp-types = { version = "0.97", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"
