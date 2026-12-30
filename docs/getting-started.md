@@ -124,6 +124,13 @@ Start a new session and try a prompt with a profile you have configured.
 [Install the optional desktop client](https://github.com/10wpressure/adit#desktop-client-for-macos)
 and run `adit-gui` to open a configured profile.
 
+To build the app bundle from a checkout, quit Adit and run
+`mise run install-macos`. This installs a locally signed
+`~/Applications/Adit.app` and links `~/.local/bin/adit-gui` to it.
+Run the same command after pulling changes. If you also installed the
+standalone binary with Cargo, put `~/.local/bin` first on your `PATH`
+to launch the bundle from a terminal.
+
 Each profile opens read-only. Use **+** or ⌘T in a worksheet to open another
 draft. Press ⌘Enter to run the selection or the entire worksheet.
 

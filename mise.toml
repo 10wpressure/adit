@@ -36,6 +36,10 @@ run = "docker compose -f dev/compose.yaml logs -f --tail=50"
 description = "Build the binary"
 run = "cargo build"
 
+[tasks.install-macos]
+description = "Build and install or update ~/Applications/Adit.app"
+run = "sh dev/install-macos.sh"
+
 # Every task that connects reads dev/xdg, as smoke does, never the
 # developer's own ~/.config/adit: `dump` used to open whatever the default
 # profile was, which on a work machine is a work database.

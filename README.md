@@ -88,6 +88,9 @@ cargo install adit-db --locked --features gui --bin adit-gui
 adit-gui
 ```
 
+For a Finder and Dock icon, run `mise run install-macos` from a source
+checkout to install or update `~/Applications/Adit.app`.
+
 [Browse tables and run SQL in worksheets](https://github.com/10wpressure/adit/blob/master/docs/getting-started.md#desktop-client-for-macos).
 Each profile opens read-only.
 
