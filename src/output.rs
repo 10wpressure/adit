@@ -69,7 +69,18 @@ pub fn null_caveat(r: &QueryResult) -> Option<&'static str> {
 pub fn caveats(r: &QueryResult) -> Vec<String> {
     let mut out = Vec::new();
     if r.truncated {
-        out.push("stopped at the row cap — this is not the whole result".into());
+        // Both streaming paths check the row count before accepting the next row.
+        let limit = if r.rows.len() == crate::db::ROW_CAP {
+            format!("row cap ({} rows)", crate::db::ROW_CAP)
+        } else {
+            format!(
+                "byte cap ({} MiB)",
+                crate::db::TOTAL_BYTES_CAP / (1024 * 1024)
+            )
+        };
+        out.push(format!(
+            "stopped at the {limit} — this is not the whole result"
+        ));
     }
     if r.cancelled {
         out.push("cancelled — this is a prefix".into());
@@ -174,7 +185,7 @@ mod tests {
 
         let mut capped = result(&["a"], &[&["x"]]);
         capped.truncated = true;
-        assert_eq!(caveats(&capped).len(), 1);
+        assert!(caveats(&capped)[0].contains("byte cap"));
 
         let mut cancelled = result(&["a"], &[&["x"]]);
         cancelled.cancelled = true;

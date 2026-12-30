@@ -13,7 +13,7 @@ use gpui_kit::component::{
     input::Editor,
     resizable::{resizable_panel, v_resizable},
     tab::{Tab as TabItem, TabBar},
-    table::{DataTable, TableState},
+    table::{DataTable, TableDelegate as _, TableState},
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, EntityId, IntoElement, Render, ScrollHandle,
@@ -327,11 +327,16 @@ impl Worksheet {
     }
 
     fn table(grid: Grid, w: &mut Window, cx: &mut Context<Self>) -> Entity<TableState<Grid>> {
-        cx.new(|cx| {
+        let local = grid.page().is_none();
+        let table = cx.new(|cx| {
             TableState::new(grid, w, cx)
                 .row_selectable(false)
                 .col_selectable(false)
-        })
+        });
+        if local {
+            cx.observe(&table, |_, _, cx| cx.notify()).detach();
+        }
+        table
     }
 
     fn run_editor(&mut self, w: &Window, cx: &mut Context<Self>) {
@@ -962,6 +967,47 @@ impl Worksheet {
             )
     }
 
+    fn local_navigation(table: &Entity<TableState<Grid>>, cx: &Context<Self>) -> impl IntoElement {
+        let state = table.read(cx);
+        let count = state.delegate().rows_count(cx);
+        let rows = state.visible_range().rows();
+        let button = |label: &'static str, target: usize, disabled: bool| {
+            let table = table.clone();
+            Button::new(label)
+                .compact()
+                .label(label)
+                .disabled(disabled)
+                .on_click(move |_, _, cx| table.update(cx, |t, cx| t.scroll_to_row(target, cx)))
+        };
+        let range = format!("Rows {}–{} of {count} retained", rows.start + 1, rows.end);
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .py_1()
+            .text_sm()
+            .when(!rows.is_empty(), |d| {
+                d.child(button(
+                    "−200",
+                    rows.start.saturating_sub(200),
+                    rows.start == 0,
+                ))
+                .child(
+                    div()
+                        .id("local-range")
+                        .role(gpui_kit::Role::Label)
+                        .aria_label(range.clone())
+                        .child(range),
+                )
+                .child(button(
+                    "+200",
+                    (rows.start + 200).min(count.saturating_sub(1)),
+                    rows.end >= count,
+                ))
+            })
+    }
+
     fn results(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = &self.tabs[self.active];
         div()
@@ -986,8 +1032,12 @@ impl Worksheet {
                         .child(tab.shown.sql.clone()),
                 )
             })
-            .when_some(tab.page(cx), |d, (id, page)| {
-                d.child(self.pager(id, page, cx))
+            .when_some(tab.shown.table.as_ref(), |d, table| {
+                if let Some((id, page)) = tab.page(cx) {
+                    d.child(self.pager(id, page, cx))
+                } else {
+                    d.child(Self::local_navigation(table, cx))
+                }
             })
             .when(!tab.notice.is_empty(), |d| {
                 d.child(

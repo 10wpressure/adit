@@ -138,6 +138,17 @@ in **Connections** to return to its default database.
 **Partial table list** means Adit could not list every table. The catalog
 only shows readable tables, so even an empty list can be partial.
 
+In worksheet results, click a column header to cycle through ascending,
+descending and original order. Adit sorts all retained rows locally. Scroll
+or jump 200 rows with **−200** and **+200**. Neither action reruns the SQL.
+The range shows which rows are visible. If Adit reached the row or byte
+limit, the status shows where it stopped. Use SQL `ORDER BY` when you need
+the database to sort all matches before applying limits.
+
+Selected cells stay with their rows when you sort. Copying follows the
+displayed order. Italic `NULL` means SQL NULL. Hover over a warning symbol
+to see why a value is incomplete.
+
 Click a table to open a reusable preview. **Previous** and **Next** move
 through 200 rows at a time. Click a preview header to cycle through
 ascending, descending and default order. Each change sorts the full table
