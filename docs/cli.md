@@ -158,8 +158,10 @@ result=$(adit query -p shop 'select count(*) as n from orders') &&
 
 Query results retain up to 10,000 rows. The text budgets are 16 MiB per
 result, 1 MiB per row and 64 KiB per cell. The last row and truncation
-markers can push the total over budget. CSV uses the same limits. For larger reads,
-select fewer columns or query bounded ranges using a stable key.
+markers can push the total over budget. When a query omits rows, the
+warning names the row or byte limit it reached. CSV uses the same limits.
+For larger reads, select fewer columns or query bounded ranges using a
+stable key.
 
 Adit writes non-null cell values as strings, including decimal and
 integer values. A JSON `null` outside `unreadable_cells` means SQL NULL.

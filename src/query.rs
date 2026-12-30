@@ -1197,6 +1197,7 @@ mod tests {
     #[test]
     fn a_capped_result_says_so_in_the_output() {
         let mut r = result();
+        r.rows.resize(adit::db::ROW_CAP, r.rows[0].clone());
         r.truncated = true;
         let out = render(&r, Format::Json);
         let v: serde_json::Value = serde_json::from_str(&out).expect("valid json");

@@ -14,6 +14,10 @@ displayed SQL, status and grid. Only a matching reply can update them.
 Closing a tab or replacing a preview cancels its pending request and
 discards any late reply.
 
+For a worksheet query, [Grid](../src/bin/adit-gui/grid.rs) sorts an index
+of retained rows and scrolls the existing table. Selection, SQL NULL and
+cell warnings use source coordinates. Copy follows the displayed order.
+
 The desktop preview and terminal Browse share identifier quoting, server
 ordering and lookahead handling in [db/page.rs](../src/db/page.rs).
 The desktop requests 201 rows and displays at most 200. Only preview

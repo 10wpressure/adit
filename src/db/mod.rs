@@ -387,7 +387,7 @@ pub struct QueryResult {
     /// (column name, declared type)
     pub columns: Vec<(String, String)>,
     pub rows: Vec<Vec<String>>,
-    /// true when the row cap stopped us short of the full result
+    /// True when the row count or byte budget stopped us short of the full result.
     pub truncated: bool,
     /// Zero-based (row, column) pairs of retained cells cut by a size limit.
     pub truncated_cells: Vec<(usize, usize)>,
