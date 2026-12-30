@@ -125,10 +125,23 @@ Start a new session and try a prompt with a profile you have configured.
 and run `adit-gui` to open a configured profile.
 
 Each profile opens read-only. Use **+** or ⌘T in a worksheet to open another
-draft. Press ⌘Enter to run the selection or the entire worksheet. Each tab
-keeps its draft and results in memory. If any worksheet contains SQL,
-quitting or closing the window asks for confirmation, even when the
-worksheet belongs to a different profile. Choose **Cancel** to keep working.
+draft. Press ⌘Enter to run the selection or the entire worksheet.
+
+By default drafts live only in memory. If any worksheet contains SQL,
+quitting or closing the window asks for confirmation across all profiles.
+
+Choose **Remember drafts…** in the sidebar to save editable tabs locally.
+This stores SQL as **plain text**, including any secrets you type. Adit saves
+after a second of inactivity, when you close a worksheet and on exit.
+Reopen a profile or PostgreSQL database to restore its tabs in order.
+Adit never runs restored SQL automatically. Results and table previews
+stay in memory.
+
+Use **Turn off and erase drafts…** to remove saved drafts for all profiles
+and keep the current tabs open in memory. If another instance holds the
+draft file, the second instance works in memory only. If saving fails,
+choose **Cancel** on exit, resolve the error and quit again. See
+[local storage](../SECURITY.md#local-state) for the file location.
 
 For PostgreSQL, click the database name under **Catalog** to see databases
 available to your role. Choose one to open its schemas and tables. Each

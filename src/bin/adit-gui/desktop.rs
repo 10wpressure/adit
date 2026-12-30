@@ -1,4 +1,7 @@
-use super::worksheet::{CatalogView, SelectDatabase, Worksheet};
+use super::{
+    drafts::{self, Store},
+    worksheet::{CatalogView, Worksheet, WorksheetEvent},
+};
 use adit::{
     config::Config,
     conn::{self, ProfileRow, Registry},
@@ -6,7 +9,7 @@ use adit::{
 };
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, StyledExt as _, Theme, ThemeMode, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonVariants},
     dialog::DialogFooter,
 };
 use gpui_kit::{
@@ -82,7 +85,14 @@ pub(super) fn run() -> anyhow::Result<()> {
             .detach();
             let window = gpui::open_window(WindowOptions::default(), cx, |window, cx| {
                 window.set_window_title("Adit");
+                let (store, draft_error) = match drafts::directory().and_then(Store::load) {
+                    Ok(store) => (store, String::new()),
+                    Err(e) => (None, format!("Drafts are in memory only. {e}")),
+                };
                 let desktop = cx.new(|_| Desktop {
+                    store,
+                    draft_error,
+                    autosave: None,
                     profiles,
                     sheets: HashMap::new(),
                     active: None,
@@ -154,18 +164,22 @@ struct Desktop {
     sheets: HashMap<String, Entity<Worksheet>>,
     worker: Worker,
     message: String,
+    store: Option<Store>,
+    draft_error: String,
+    autosave: Option<gpui::Task<()>>,
 }
 
-pub(super) fn confirm_discard(
+pub(super) fn confirm(
     window: &mut Window,
     cx: &mut gpui::App,
     title: String,
     detail: &'static str,
     label: &'static str,
-    discard: impl Fn(&mut Window, &mut gpui::App) + Clone + 'static,
+    destructive: bool,
+    action: impl Fn(&mut Window, &mut gpui::App) + Clone + 'static,
 ) {
     window.open_dialog(cx, move |dialog, _, _| {
-        let discard = discard.clone();
+        let action = action.clone();
         // Only explicit activation of the destructive button may discard SQL.
         dialog
             .centered()
@@ -180,12 +194,15 @@ pub(super) fn confirm_discard(
                             .label("Cancel")
                             .on_click(|_, w, cx| w.close_dialog(cx)),
                     )
-                    .child(Button::new("discard").danger().label(label).on_click(
-                        move |_, w, cx| {
-                            w.close_dialog(cx);
-                            discard(w, cx);
-                        },
-                    )),
+                    .child(
+                        Button::new("confirm")
+                            .when(destructive, ButtonVariants::danger)
+                            .label(label)
+                            .on_click(move |_, w, cx| {
+                                w.close_dialog(cx);
+                                action(w, cx);
+                            }),
+                    ),
             )
     });
 }
@@ -216,6 +233,21 @@ impl Desktop {
         if window.has_active_dialog(cx) {
             return false;
         }
+        if self.store.is_some() {
+            if self.save(cx) {
+                return true;
+            }
+            confirm(
+                window,
+                cx,
+                "Couldn’t save worksheet drafts".into(),
+                "Cancel to keep working and retry. Quitting now loses changes since the last successful save.",
+                "Quit without saving",
+                true,
+                |w, _| w.remove_window(),
+            );
+            return false;
+        }
         if !self
             .sheets
             .values()
@@ -223,15 +255,99 @@ impl Desktop {
         {
             return true;
         }
-        confirm_discard(
+        confirm(
             window,
             cx,
             "Discard worksheet drafts and quit Adit?".into(),
             "Quitting discards all worksheet drafts and results across all profiles.",
             "Discard and Quit",
+            true,
             |w, _| w.remove_window(),
         );
         false
+    }
+
+    fn snapshot(
+        sheets: &HashMap<String, Entity<Worksheet>>,
+        store: &mut Store,
+        cx: &gpui::App,
+    ) -> anyhow::Result<()> {
+        for sheet in sheets.values() {
+            let sheet = sheet.read(cx);
+            if let Some(key) = sheet.draft_key() {
+                store.sheets.insert(key, sheet.drafts(cx));
+            }
+        }
+        store.save()
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(store) = &mut self.store else {
+            return true;
+        };
+        let result = Self::snapshot(&self.sheets, store, cx);
+        self.draft_error = result.err().map_or_else(String::new, |e| {
+            format!("Couldn’t save drafts. Changes are in memory only. {e}")
+        });
+        cx.notify();
+        self.draft_error.is_empty()
+    }
+
+    fn set_retention(&mut self, enabled: bool, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        if enabled {
+            let mut store = Store::create(drafts::directory()?)?;
+            Self::snapshot(&self.sheets, &mut store, cx)?;
+            self.store = Some(store);
+        } else if let Some(store) = &self.store {
+            store.erase()?;
+            self.autosave = None;
+            self.store = None;
+        }
+        Ok(())
+    }
+
+    fn draft_switch(&self, cx: &Context<Self>) -> Button {
+        let enable = self.store.is_none();
+        let (label, title, detail, action) = if enable {
+            (
+                "Remember drafts…",
+                "Remember worksheet drafts?",
+                "Adit will save SQL for all profiles as plain text on this Mac, including any secrets you type. Reopening a profile restores tabs without running SQL.",
+                "Enable saving",
+            )
+        } else {
+            (
+                "Turn off and erase drafts…",
+                "Turn off saving and erase drafts?",
+                "Delete saved SQL for all profiles from this Mac. Open tabs will stay in memory until you close them.",
+                "Erase saved drafts",
+            )
+        };
+        Button::new("draft-mode")
+            .ghost()
+            .label(label)
+            .on_click(cx.listener(move |_, _, w, cx| {
+                let view = cx.weak_entity();
+                confirm(
+                    w,
+                    cx,
+                    title.into(),
+                    detail,
+                    action,
+                    !enable,
+                    move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.draft_error = this
+                                .set_retention(enable, cx)
+                                .err()
+                                .map_or_else(String::new, |e| {
+                                    format!("Couldn’t change draft settings. {e}")
+                                });
+                            cx.notify();
+                        });
+                    },
+                );
+            }))
     }
 
     fn theme_switch(cx: &mut Context<Self>) -> Button {
@@ -264,27 +380,56 @@ impl Desktop {
         // Each connection owns its editors, catalog and async replies for its lifetime.
         let sheet = self.sheets.entry(key.to_owned()).or_insert_with(|| {
             let sheet = cx.new(|cx| Worksheet::new(key, self.worker.clone(), window, cx));
-            cx.subscribe_in(
-                &sheet,
-                window,
-                |this, source, event: &SelectDatabase, w, cx| {
-                    let Some(active) = this.active.as_deref() else {
-                        return;
-                    };
-                    if this.sheets.get(active) != Some(source) {
-                        return;
-                    }
-                    let (profile, _) = conn::split_conn(active);
-                    let default = this.sheets.get(profile).and_then(|s| s.read(cx).database());
-                    let target = database_key(profile, default, event.0.as_deref());
-                    this.select(&target, w, cx);
-                },
-            )
-            .detach();
+            cx.subscribe_in(&sheet, window, Self::on_worksheet).detach();
             sheet
         });
         self.catalog = Some(cx.new(|cx| CatalogView::new(sheet.clone(), cx)));
         cx.notify();
+    }
+
+    fn on_worksheet(
+        &mut self,
+        source: &Entity<Worksheet>,
+        event: &WorksheetEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            WorksheetEvent::SelectDatabase(database) => {
+                let Some(active) = self.active.as_deref() else {
+                    return;
+                };
+                if self.sheets.get(active) != Some(source) {
+                    return;
+                }
+                let (profile, _) = conn::split_conn(active);
+                let default = self.sheets.get(profile).and_then(|s| s.read(cx).database());
+                let target = database_key(profile, default, database.as_deref());
+                self.select(&target, w, cx);
+            }
+            WorksheetEvent::Connected => {
+                if let Some(store) = &mut self.store
+                    && let Some(key) = source.read(cx).draft_key()
+                    && let Some(tabs) = store.sheets.remove(&key)
+                {
+                    source.update(cx, |sheet, cx| sheet.restore(tabs, w, cx));
+                }
+            }
+            WorksheetEvent::Edited if self.store.is_some() => {
+                let timer = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_secs(1));
+                self.autosave = Some(cx.spawn(async move |this, cx| {
+                    timer.await;
+                    let _ = this.update(cx, Self::save);
+                }));
+            }
+            WorksheetEvent::Edited => {}
+            WorksheetEvent::ClosedDraft => {
+                self.autosave = None;
+                self.save(cx);
+            }
+        }
     }
 
     fn profile_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -375,6 +520,10 @@ impl Render for Desktop {
                     .p_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .child(self.draft_switch(cx))
                     .child(Self::theme_switch(cx)),
             );
         let sheet = self.active.as_ref().and_then(|name| self.sheets.get(name));
@@ -405,6 +554,19 @@ impl Render for Desktop {
             .flex_col()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .when(!self.draft_error.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id("draft-error")
+                        .role(gpui::Role::Alert)
+                        .aria_label(self.draft_error.clone())
+                        .px_3()
+                        .py_2()
+                        .text_sm()
+                        .text_color(cx.theme().warning)
+                        .child(self.draft_error.clone()),
+                )
+            })
             .when(!self.message.is_empty(), |d| {
                 d.child(div().px_3().py_2().text_sm().child(self.message.clone()))
             })

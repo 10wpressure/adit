@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 enum Kind {
-    Worksheet(Entity<EditorState>),
+    Worksheet(usize, Entity<EditorState>),
     Preview,
 }
 
@@ -72,9 +72,19 @@ impl<T> Tab<T> {
 
     pub fn editor(&self) -> Option<&Entity<EditorState>> {
         match &self.kind {
-            Kind::Worksheet(editor) => Some(editor),
+            Kind::Worksheet(_, editor) => Some(editor),
             Kind::Preview => None,
         }
+    }
+
+    pub fn snapshot(&self, cx: &App) -> Option<super::drafts::Draft> {
+        let Kind::Worksheet(number, editor) = &self.kind else {
+            return None;
+        };
+        Some(super::drafts::Draft {
+            number: *number,
+            sql: editor.read(cx).value().to_string(),
+        })
     }
 
     pub fn has_draft(&self, cx: &App) -> bool {
@@ -105,7 +115,7 @@ impl<T> Tab<T> {
                 .line_number(true)
                 .default_value(sql)
         });
-        Self::new(format!("SQL {number}"), Kind::Worksheet(editor))
+        Self::new(format!("SQL {number}"), Kind::Worksheet(number, editor))
     }
 
     pub fn busy(&self) -> bool {
