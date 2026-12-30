@@ -184,6 +184,7 @@ dependencies = [
  "fake",
  "futures",
  "gpui-kit",
+ "lsp-types",
  "nucleo-matcher",
  "rand 0.10.5",
  "ratatui",

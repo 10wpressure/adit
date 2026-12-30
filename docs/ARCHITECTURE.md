@@ -14,6 +14,12 @@ displayed SQL, status and grid. Only a matching reply can update them.
 Closing a tab or replacing a preview cancels its pending request and
 discards any late reply.
 
+[Desktop completion](../src/bin/adit-gui/completion.rs) uses the terminal
+editor's SQL context and ranking. Tabs on one connection share a lazy
+catalog and serialize metadata lookups on the worker. Reloading the catalog
+or reconnecting replaces that cache, so pending requests can only populate
+the old one. GPUI checks focus, caret and document revision before display.
+
 Desktop draft retention is opt-in. [Store](../src/bin/adit-gui/drafts.rs)
 holds an exclusive directory lock across atomic snapshot replacements.
 After connecting, the desktop restores editable tabs by profile and actual

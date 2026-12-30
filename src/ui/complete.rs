@@ -22,6 +22,7 @@
 use std::collections::HashSet;
 
 use crate::ui::filter::Filter;
+pub use crate::ui::sql::is_keyword;
 use crate::ui::sql::{self, Kind, Token};
 
 /// A table, with the database or schema it was qualified by if it was.
@@ -59,10 +60,9 @@ const BEFORE_TABLE: [&str; 4] = ["from", "join", "update", "into"];
 /// where nothing should be offered.
 pub fn context(text: &str, cursor: usize) -> Option<Context> {
     let toks = sql::tokens(text);
-    let end = text.chars().count();
-    let cursor = cursor.min(end);
+    let cursor = cursor.min(text.chars().count());
 
-    if inside_string_or_comment(&toks, cursor, end) {
+    if inside_string_or_comment(&toks, cursor) {
         return None;
     }
 
@@ -75,7 +75,12 @@ pub fn context(text: &str, cursor: usize) -> Option<Context> {
 
     // `alias.` immediately before it?
     if let Some(q) = qualifier(&toks, word_idx, replace_from) {
-        let tables = resolve(&q, &aliases(&toks, stmt));
+        // In FROM schema.partial, the schema itself looks like a table to aliases().
+        let tables = if after_table_keyword(&toks, stmt, word_idx.and_then(|i| i.checked_sub(2))) {
+            resolve(&q, &[])
+        } else {
+            resolve(&q, &aliases(&toks, stmt))
+        };
         return Some(Context {
             want: Want::ColumnsOf(tables),
             prefix,
@@ -84,7 +89,7 @@ pub fn context(text: &str, cursor: usize) -> Option<Context> {
     }
 
     let tables: Vec<Qualified> = aliases(&toks, stmt).into_iter().map(|(_, t)| t).collect();
-    let want = if after_table_keyword(&toks, stmt, word_idx, cursor) {
+    let want = if after_table_keyword(&toks, stmt, word_idx) {
         Want::Tables
     } else {
         Want::Anything { tables }
@@ -97,7 +102,7 @@ pub fn context(text: &str, cursor: usize) -> Option<Context> {
 }
 
 /// A cursor inside a string or a comment is writing prose, not SQL.
-fn inside_string_or_comment(toks: &[Token], cursor: usize, end: usize) -> bool {
+fn inside_string_or_comment(toks: &[Token], cursor: usize) -> bool {
     toks.iter().any(|t| {
         if !matches!(t.kind, Kind::Quoted | Kind::Comment) {
             return false;
@@ -105,9 +110,8 @@ fn inside_string_or_comment(toks: &[Token], cursor: usize, end: usize) -> bool {
         if t.start < cursor && cursor < t.end {
             return true;
         }
-        // an unterminated string or a line comment runs to the end of the
-        // buffer, so sitting at its end is still inside it
-        cursor == t.end && t.end == end && !closed(t)
+        // A line comment ends just before its newline, even in the middle of a buffer.
+        cursor == t.end && !closed(t)
     })
 }
 
@@ -119,7 +123,7 @@ fn closed(t: &Token) -> bool {
             t.text.chars().count() >= 2 && c.last() == open
         }
         // a line comment is never "closed"; a block comment is
-        Kind::Comment => t.text.ends_with("*/"),
+        Kind::Comment => t.text.starts_with("/*") && t.text.ends_with("*/"),
         _ => true,
     }
 }
@@ -232,9 +236,7 @@ fn aliases(toks: &[Token], (from, to): (usize, usize)) -> Vec<(Option<String>, Q
 
 /// Which of the statement's tables a qualifier refers to.
 ///
-/// An alias first, then a table name, then nothing — in which case every
-/// table in the statement is offered rather than none, since a wrong
-/// suggestion costs a keystroke and a missing one costs the feature.
+/// Try aliases and table names before treating the qualifier as a schema.
 fn resolve(q: &str, found: &[(Option<String>, Qualified)]) -> Vec<Qualified> {
     let by_alias: Vec<Qualified> = found
         .iter()
@@ -265,13 +267,11 @@ fn after_table_keyword(
     toks: &[Token],
     (from, to): (usize, usize),
     word_idx: Option<usize>,
-    cursor: usize,
 ) -> bool {
     let prev = match word_idx {
         Some(i) if i >= from && i < to => &toks[i],
         _ => return false,
     };
-    let _ = cursor;
     prev.kind == Kind::Keyword && BEFORE_TABLE.contains(&prev.text.to_ascii_lowercase().as_str())
 }
 
@@ -361,12 +361,22 @@ pub type Columns = std::collections::HashMap<(String, String), Vec<String>>;
 /// A concrete table: the database it is in, and its name.
 pub type Located = (String, String);
 
+/// A failed lookup can be retried. An empty result is a cache hit.
+pub async fn column_names(db: &crate::db::Db, key: &Located) -> Option<Vec<String>> {
+    db.structure(&key.0, &key.1).await.ok().map(|r| {
+        r.rows
+            .into_iter()
+            .filter_map(|c| c.into_iter().next())
+            .collect()
+    })
+}
+
 /// One connection's column lookups, keyed by (qualifier, relation).
 /// A catalog reload can overtake a fetch without closing the connection.
 #[derive(Default)]
-pub(super) struct Lookup {
+pub struct Lookup {
     pub columns: Columns,
-    pub pending: HashSet<Located>,
+    pub(super) pending: HashSet<Located>,
     failed: HashSet<Located>,
     pub generation: u64,
 }
@@ -453,7 +463,16 @@ pub fn candidates(
         Want::Tables => out.extend(table_candidates(tables)),
         Want::ColumnsOf(qs) => {
             for q in qs {
-                push_columns(q, &mut out, &mut missing);
+                if q.table.is_empty() {
+                    // A bare schema offers table names, without fetching every table's columns.
+                    out.extend(
+                        locate(q, tables)
+                            .into_iter()
+                            .map(|(detail, text)| Candidate { text, detail }),
+                    );
+                } else {
+                    push_columns(q, &mut out, &mut missing);
+                }
             }
         }
         Want::Anything { tables: qs } => {
@@ -779,6 +798,24 @@ mod tests {
             items.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
             ["id", "amount"]
         );
+    }
+
+    #[test]
+    fn a_schema_prefix_suggests_only_its_tables_without_column_requests() {
+        let tables = map(&[("sales", &["orders"]), ("support", &["tickets"])]);
+        for sql in ["select * from sales.or⎸", "select * from a join sales.⎸"] {
+            let ctx = at(sql).expect("context");
+            let (items, missing) = candidates(&ctx.want, &tables, &Columns::new());
+            assert!(missing.is_empty(), "unexpected column lookups: {missing:?}");
+            assert_eq!(
+                items,
+                [Candidate {
+                    text: "orders".into(),
+                    detail: "sales".into()
+                }]
+            );
+        }
+        assert!(at("-- comment⎸\nselect 1").is_none());
     }
 
     #[test]

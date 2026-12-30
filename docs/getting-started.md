@@ -127,6 +127,12 @@ and run `adit-gui` to open a configured profile.
 Each profile opens read-only. Use **+** or ⌘T in a worksheet to open another
 draft. Press ⌘Enter to run the selection or the entire worksheet.
 
+Type after `FROM` or `JOIN` to see readable tables. In
+`select * from orders o where o.`, the dot suggests columns from `orders`.
+Press Ctrl+N to request suggestions or retry a failed lookup. Use ↑ and ↓
+to choose, Enter to replace the current word and Esc to dismiss.
+Use **Reload catalog** after a schema change.
+
 By default drafts live only in memory. If any worksheet contains SQL,
 quitting or closing the window asks for confirmation across all profiles.
 
