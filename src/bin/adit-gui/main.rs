@@ -2,6 +2,8 @@
 #[cfg(target_os = "macos")]
 mod desktop;
 #[cfg(target_os = "macos")]
+mod drafts;
+#[cfg(target_os = "macos")]
 mod grid;
 #[cfg(target_os = "macos")]
 mod tabs;

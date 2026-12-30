@@ -52,9 +52,20 @@ and GPG socket out of the agent's reach.
   secrets in process memory for error redaction, including after disconnect.
   Redaction has [limits](docs/ARCHITECTURE.md#credentials-and-errors).
   Keep secrets out of helper stderr, SQL text and bug reports.
-- Query history and unsaved buffers live in memory. Batch JSON includes
+- Query history and terminal buffers live in memory. Batch JSON includes
   SQL text. Saved queries, exports and clipboard contents may contain
   sensitive data.
+- Desktop draft saving is off by default. **Remember drafts…** stores
+  worksheet SQL, tab numbers, profile names and PostgreSQL database names
+  in `$XDG_STATE_HOME/adit/gui-drafts/worksheets.json`, normally
+  `~/.local/state/adit/gui-drafts/worksheets.json`. The directory is private
+  (0700) and the file is plain text (0600). Anyone running as your user can
+  read SQL literals. Keep secrets out of SQL. Use separate state directories
+  if you use different configs with the same profile names.
+- **Turn off and erase drafts…** removes the saved file and any pending
+  write. If the file is damaged, quit all desktop instances and move the
+  directory aside for recovery or delete it to start over. Copies in
+  external backups are outside Adit's control.
 - The catalog cache stores database, schema and table names under
   `$XDG_CACHE_HOME/adit/catalog` or the platform cache directory
   (`~/Library/Caches/adit/catalog` on macOS). Close Adit and remove the

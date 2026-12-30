@@ -1,5 +1,6 @@
 use super::{
-    desktop::{CopyCells, NewWorksheet, RunSql, Worker, confirm_discard},
+    desktop::{CopyCells, NewWorksheet, RunSql, Worker, confirm},
+    drafts::Draft,
     grid::Grid,
     tabs::{PageReply, Tab},
 };
@@ -10,7 +11,7 @@ use adit::{
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, StyledExt as _,
     button::{Button, ButtonVariants as _},
-    input::Editor,
+    input::{Editor, InputEvent},
     resizable::{resizable_panel, v_resizable},
     tab::{Tab as TabItem, TabBar},
     table::{DataTable, TableDelegate as _, TableState},
@@ -21,9 +22,14 @@ use gpui_kit::{
 };
 use std::{future::Future, ops::Range, sync::Arc};
 
-pub(super) struct SelectDatabase(pub Option<String>);
+pub(super) enum WorksheetEvent {
+    SelectDatabase(Option<String>),
+    Connected,
+    Edited,
+    ClosedDraft,
+}
 
-impl gpui_kit::EventEmitter<SelectDatabase> for Worksheet {}
+impl gpui_kit::EventEmitter<WorksheetEvent> for Worksheet {}
 
 enum DatabaseList {
     Loading,
@@ -83,7 +89,7 @@ impl Worksheet {
             databases: None,
             worker,
             db: None,
-            tabs: vec![Tab::draft(1, SharedString::default(), window, cx)],
+            tabs: vec![Self::draft(1, SharedString::default(), window, cx)],
             active: 0,
             next_number: 2,
             tab_scroll: ScrollHandle::new(),
@@ -145,6 +151,7 @@ impl Worksheet {
                 match result {
                     Ok(db) => {
                         this.db = Some(db);
+                        cx.emit(WorksheetEvent::Connected);
                         this.load_catalog(None, w, cx);
                     }
                     Err(e) => this.connect_error = Some(whole(&e)),
@@ -233,8 +240,48 @@ impl Worksheet {
         cx.notify();
     }
 
+    pub fn draft_key(&self) -> Option<String> {
+        let db = self.db.as_ref()?;
+        // A profile's default PostgreSQL database can change between launches.
+        Some(conn::conn_key(
+            conn::split_conn(&self.connection).0,
+            db.connected_database(),
+        ))
+    }
+
+    pub fn drafts(&self, cx: &gpui_kit::App) -> Vec<Draft> {
+        self.tabs
+            .iter()
+            .filter_map(|tab| tab.snapshot(cx))
+            .collect()
+    }
+
+    fn draft(number: usize, sql: SharedString, w: &mut Window, cx: &mut Context<Self>) -> Tab {
+        let tab = Tab::draft(number, sql, w, cx);
+        if let Some(editor) = tab.editor() {
+            cx.subscribe(editor, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.emit(WorksheetEvent::Edited);
+                }
+            })
+            .detach();
+        }
+        tab
+    }
+
+    pub fn restore(&mut self, drafts: Vec<Draft>, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(last) = drafts.last() else { return };
+        self.next_number = last.number + 1;
+        self.tabs = drafts
+            .into_iter()
+            .map(|d| Self::draft(d.number, d.sql.into(), w, cx))
+            .collect();
+        cx.notify();
+    }
+
     fn new_draft(&mut self, sql: SharedString, w: &mut Window, cx: &mut Context<Self>) {
-        self.tabs.push(Tab::draft(self.next_number, sql, w, cx));
+        self.tabs.push(Self::draft(self.next_number, sql, w, cx));
+        cx.emit(WorksheetEvent::Edited);
         self.next_number += 1;
         self.select(self.tabs.len() - 1, w, cx);
     }
@@ -250,12 +297,13 @@ impl Worksheet {
         {
             let id = editor.entity_id();
             let this = cx.weak_entity();
-            confirm_discard(
+            confirm(
                 w,
                 cx,
                 format!("Discard {}?", tab.title),
                 "Closing this worksheet discards its SQL and results.",
                 "Discard",
+                true,
                 move |w, cx| {
                     let _ = this.update(cx, |this, cx| {
                         if this.tabs[this.active]
@@ -273,7 +321,9 @@ impl Worksheet {
     }
 
     fn remove_active(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.tabs.remove(self.active);
+        if !self.tabs.remove(self.active).is_preview() {
+            cx.emit(WorksheetEvent::ClosedDraft);
+        }
         if self.tabs.is_empty() {
             self.new_draft(SharedString::default(), w, cx);
         } else {
@@ -435,7 +485,9 @@ impl Worksheet {
                         Button::new("return-default")
                             .ghost()
                             .label("Back to default database")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SelectDatabase(None)))),
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(WorksheetEvent::SelectDatabase(None));
+                            })),
                     )
                 })
                 .when(self.show_details, |d| {
@@ -707,7 +759,7 @@ impl Worksheet {
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     if choosing {
                                         this.databases = None;
-                                        cx.emit(SelectDatabase(Some(name.clone())));
+                                        cx.emit(WorksheetEvent::SelectDatabase(Some(name.clone())));
                                         cx.notify();
                                     } else if let Some(ns) = &this.namespace {
                                         this.preview(ns.clone(), name.clone(), w, cx);

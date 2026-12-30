@@ -14,6 +14,14 @@ displayed SQL, status and grid. Only a matching reply can update them.
 Closing a tab or replacing a preview cancels its pending request and
 discards any late reply.
 
+Desktop draft retention is opt-in. [Store](../src/bin/adit-gui/drafts.rs)
+holds an exclusive directory lock across atomic snapshot replacements.
+After connecting, the desktop restores editable tabs by profile and actual
+PostgreSQL database. A save merges connected sheets with unopened entries.
+Only editor text and tab numbers are serialized under each key. Restoration
+does not start a query. A second instance or a failed load leaves the
+existing file untouched.
+
 For a worksheet query, [Grid](../src/bin/adit-gui/grid.rs) sorts an index
 of retained rows and scrolls the existing table. Selection, SQL NULL and
 cell warnings use source coordinates. Copy follows the displayed order.
