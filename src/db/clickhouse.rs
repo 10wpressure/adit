@@ -10,6 +10,8 @@ use tokio_util::sync::CancellationToken;
 
 pub struct ClickHouseDb {
     client: Client,
+    #[cfg(feature = "gui")]
+    pub(super) target: String,
     access: Access,
 }
 
@@ -123,7 +125,17 @@ impl ClickHouseDb {
         if access.is_read_only() {
             client = client.with_setting(CLICKHOUSE_READONLY.0, CLICKHOUSE_READONLY.1);
         }
-        Ok(Self { client, access })
+        Ok(Self {
+            client,
+            access,
+            #[cfg(feature = "gui")]
+            target: super::target_id(&[
+                b"clickhouse",
+                target.url.as_bytes(),
+                user.as_bytes(),
+                database.as_bytes(),
+            ]),
+        })
     }
 
     pub fn access(&self) -> Access {

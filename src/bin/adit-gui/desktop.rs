@@ -85,13 +85,19 @@ pub(super) fn run() -> anyhow::Result<()> {
                 }
             })
             .detach();
-            let window = gpui::open_window(WindowOptions::default(), cx, |window, cx| {
+            let window = gpui::open_window(WindowOptions::default(), cx, move |window, cx| {
                 window.set_window_title("Adit");
-                let (store, draft_error) = match drafts::directory().and_then(Store::load) {
+                let draft_dir = drafts::directory(&path);
+                let (store, draft_error) = match draft_dir
+                    .as_ref()
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+                    .and_then(|dir| Store::load(dir.clone()))
+                {
                     Ok(store) => (store, String::new()),
                     Err(e) => (None, format!("Drafts are in memory only. {e}")),
                 };
                 let desktop = cx.new(|_| Desktop {
+                    draft_dir: draft_dir.ok(),
                     store,
                     draft_error,
                     autosave: None,
@@ -166,6 +172,7 @@ struct Desktop {
     sheets: HashMap<String, Entity<Worksheet>>,
     worker: Worker,
     message: String,
+    draft_dir: Option<std::path::PathBuf>,
     store: Option<Store>,
     draft_error: String,
     autosave: Option<gpui::Task<()>>,
@@ -297,7 +304,11 @@ impl Desktop {
 
     fn set_retention(&mut self, enabled: bool, cx: &mut Context<Self>) -> anyhow::Result<()> {
         if enabled {
-            let mut store = Store::create(drafts::directory()?)?;
+            let mut store = Store::create(
+                self.draft_dir
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("No local draft directory"))?,
+            )?;
             Self::snapshot(&self.sheets, &mut store, cx)?;
             self.store = Some(store);
         } else if let Some(store) = &self.store {
@@ -314,14 +325,14 @@ impl Desktop {
             (
                 "Remember drafts…",
                 "Remember worksheet drafts?",
-                "Adit will save SQL for all profiles as plain text on this Mac, including any secrets you type. Reopening a profile restores tabs without running SQL.",
+                "Adit will save SQL for profiles in this configuration as plain text on this Mac, including any secrets you type. Reopening a profile restores tabs without running SQL.",
                 "Enable saving",
             )
         } else {
             (
                 "Turn off and erase drafts…",
                 "Turn off saving and erase drafts?",
-                "Delete saved SQL for all profiles from this Mac. Open tabs will stay in memory until you close them.",
+                "Delete saved SQL for this configuration on this Mac. Open tabs will stay in memory until you close them.",
                 "Erase saved drafts",
             )
         };

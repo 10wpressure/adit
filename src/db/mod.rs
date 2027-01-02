@@ -1380,6 +1380,37 @@ impl Db {
         Ok(columns)
     }
 
+    /// Stable identity of the resolved target, excluding passwords and raw DSNs.
+    #[cfg(feature = "gui")]
+    pub fn target_id(&self) -> String {
+        match self {
+            Self::Postgres(db) => {
+                let opts = db.pool.connect_options();
+                server_id(
+                    b"postgres",
+                    opts.get_host(),
+                    opts.get_port(),
+                    opts.get_socket(),
+                    opts.get_username(),
+                    db.database(),
+                )
+            }
+            Self::MySql(db) => {
+                let opts = db.pool.connect_options();
+                server_id(
+                    b"mysql",
+                    opts.get_host(),
+                    opts.get_port(),
+                    opts.get_socket(),
+                    opts.get_username(),
+                    opts.get_database().unwrap_or_default(),
+                )
+            }
+            Self::ClickHouse(db) => db.target.clone(),
+            Self::Sqlite(db) => db.target.clone(),
+        }
+    }
+
     /// The database this connection is bound to.
     ///
     /// Only Postgres is bound: the other two can name any database in a
@@ -2087,4 +2118,44 @@ mod budget_tests {
             "one row retained {total} bytes"
         );
     }
+}
+
+#[cfg(feature = "gui")]
+fn target_id(parts: &[&[u8]]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update(part.len().to_le_bytes());
+        hash.update(part);
+    }
+    format!("{:x}", hash.finalize())
+}
+
+#[cfg(feature = "gui")]
+fn server_id(
+    engine: &[u8],
+    host: &str,
+    port: u16,
+    socket: Option<&std::path::PathBuf>,
+    user: &str,
+    database: &str,
+) -> String {
+    let socket = socket.map_or(&[][..], |p| p.as_os_str().as_encoded_bytes());
+    target_id(&[
+        engine,
+        host.as_bytes(),
+        &port.to_le_bytes(),
+        socket,
+        user.as_bytes(),
+        database.as_bytes(),
+    ])
+}
+
+#[cfg(all(test, feature = "gui"))]
+#[test]
+fn resolved_targets_separate_servers_and_databases() {
+    let key = |host, db| server_id(b"postgres", host, 5432, None, "reader", db);
+    assert_ne!(key("one", "main"), key("two", "main"));
+    assert_ne!(key("one", "main"), key("one", "other"));
+    assert!(!key("one", "main").contains("reader"));
 }

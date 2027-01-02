@@ -151,7 +151,12 @@ Reopen a profile or PostgreSQL database to restore its tabs in order.
 Adit never runs restored SQL automatically. Results and table previews
 stay in memory.
 
-Use **Turn off and erase drafts…** to remove saved drafts for all profiles
+After upgrading from 0.2.0, enable saving again for each config path.
+The old `gui-drafts/worksheets.json` remains untouched. To recover old SQL,
+review that file locally and copy each draft into the intended worksheet.
+Changing the target of a profile leaves its earlier drafts under the old target.
+
+Use **Turn off and erase drafts…** to remove saved drafts for this configuration
 and keep the current tabs open in memory. If another instance holds the
 draft file, the second instance works in memory only. If saving fails,
 choose **Cancel** on exit, resolve the error and quit again. See

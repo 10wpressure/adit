@@ -72,12 +72,15 @@ and GPG socket out of the agent's reach.
   SQL text. Saved queries, exports and clipboard contents may contain
   sensitive data.
 - Desktop draft saving is off by default. **Remember drafts…** stores
-  worksheet SQL, tab numbers, profile names and PostgreSQL database names
-  in `$XDG_STATE_HOME/adit/gui-drafts/worksheets.json`, normally
-  `~/.local/state/adit/gui-drafts/worksheets.json`. The directory is private
+  worksheet SQL, tab numbers, profile names and target fingerprints in
+  `$XDG_STATE_HOME/adit/gui-drafts/<config-id>/worksheets.json`. The default
+  state root is `~/.local/state`. The directory is private
   (0700) and the file is plain text (0600). Anyone running as your user can
-  read SQL literals. Keep secrets out of SQL. Use separate state directories
-  if you use different configs with the same profile names.
+  read SQL literals. Keep secrets out of SQL. The absolute configuration path scopes opt-in and
+  erasure. Restoration also checks the resolved file path or server endpoint,
+  user and database. Replacing a database behind the same address or file
+  path is indistinguishable. Use distinct config paths for such environments.
+  The legacy unscoped file in `gui-drafts/` must be recovered or removed manually.
 - **Turn off and erase drafts…** removes the saved file and any pending
   write. If the file is damaged, quit all desktop instances and move the
   directory aside for recovery or delete it to start over. Copies in

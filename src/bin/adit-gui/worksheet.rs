@@ -256,10 +256,9 @@ impl Worksheet {
 
     pub fn draft_key(&self) -> Option<String> {
         let db = self.db.as_ref()?;
-        // A profile's default PostgreSQL database can change between launches.
         Some(conn::conn_key(
             conn::split_conn(&self.connection).0,
-            db.connected_database(),
+            Some(&db.target_id()),
         ))
     }
 

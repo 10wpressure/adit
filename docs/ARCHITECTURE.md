@@ -22,8 +22,9 @@ the old one. GPUI checks focus, caret and document revision before display.
 
 Desktop draft retention is opt-in. [Store](../src/bin/adit-gui/drafts.rs)
 holds an exclusive directory lock across atomic snapshot replacements.
-After connecting, the desktop restores editable tabs by profile and actual
-PostgreSQL database. A save merges connected sheets with unopened entries.
+Each absolute config path has its own store. After connecting, the desktop
+matches profile names and fingerprints of resolved targets, including the
+actual PostgreSQL database. Credential helpers run only during connection. A save merges connected sheets with unopened entries.
 Only editor text and tab numbers are serialized under each key. Restoration
 does not start a query. A second instance or a failed load leaves the
 existing file untouched.
