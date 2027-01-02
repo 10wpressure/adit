@@ -41,6 +41,9 @@ grid, applied order, range and SQL together. On failure or cancellation
 the previous result stays visible. If the first query fails, generated
 SQL is still available to copy or edit. Desktop previews can use a declared
 primary key to break ties. Neither workflow requests a total count.
+PostgreSQL previews use the Browse argument encoder for an optional
+cell filter. Values stay separate from generated SQL. Only genuine SQL
+NULL produces IS NULL. Changing a filter resets the offset.
 
 For terminal Browse, `Db::prepare_page` checks the read-only PostgreSQL
 target, validates the two sort slots and encodes the offset and optional

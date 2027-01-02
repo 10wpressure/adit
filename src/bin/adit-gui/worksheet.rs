@@ -381,10 +381,9 @@ impl Worksheet {
         };
         self.job(
             async move {
-                let sql = page.sql(&db, &cancel).await?;
-                let result = db
-                    .query_cancellable(&sql, &id.to_string(), &cancel, QUERY_TIMEOUT)
-                    .await;
+                let (sql, result) = page
+                    .fetch(&db, &id.to_string(), &cancel, QUERY_TIMEOUT)
+                    .await?;
                 Ok(PageReply { page, sql, result })
             },
             w,
@@ -636,7 +635,12 @@ impl Worksheet {
                 Button::new("edit-preview")
                     .primary()
                     .label("Edit in worksheet")
-                    .disabled(sql.is_empty())
+                    .disabled(
+                        sql.is_empty()
+                            || tab.page(cx).is_some_and(|(_, p)| {
+                                p.filter_bindings().is_some_and(|b| !b.is_empty())
+                            }),
+                    )
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.new_draft(sql.clone(), w, cx);
                     }))
@@ -987,7 +991,15 @@ impl Worksheet {
                     Button::new("copy-sql")
                         .ghost()
                         .compact()
-                        .label("Copy SQL")
+                        .label(
+                            if tab.page(cx).is_some_and(|(_, p)| {
+                                p.filter_bindings().is_some_and(|b| !b.is_empty())
+                            }) {
+                                "Copy SQL (placeholders)"
+                            } else {
+                                "Copy SQL"
+                            },
+                        )
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(sql.to_string()));
                         }),
@@ -1009,6 +1021,24 @@ impl Worksheet {
                         .on_click(cx.listener(|this, _, _, cx| this.copy(true, cx))),
                 )
             })
+    }
+
+    fn filter_preview(&mut self, id: EntityId, w: &mut Window, cx: &mut Context<Self>) {
+        let tab = &mut self.tabs[self.active];
+        let (Some(db), Some(table)) = (&self.db, &tab.shown.table) else {
+            return;
+        };
+        if table.entity_id() != id || tab.busy() {
+            return;
+        }
+        let result = table.read(cx).delegate().filtered(db);
+        match result {
+            Ok(page) => self.load_page(page, w, cx),
+            Err(e) => {
+                tab.notice = whole(&e);
+                cx.notify();
+            }
+        }
     }
 
     fn pager(&self, id: EntityId, page: &TablePage, cx: &Context<Self>) -> impl IntoElement {
@@ -1044,6 +1074,31 @@ impl Worksheet {
                     .child(page.range()),
             )
             .child(button("Next", page.next()))
+            .when(self.database().is_some(), |d| {
+                d.child(
+                    Button::new("filter-cell")
+                        .label("Filter by cell")
+                        .compact()
+                        .disabled(busy)
+                        .on_click(
+                            cx.listener(move |this, _, w, cx| this.filter_preview(id, w, cx)),
+                        ),
+                )
+            })
+            .when_some(page.filter_bindings(), |d, bindings| {
+                d.child(button("Clear filter", Some(page.cleared()))).when(
+                    !bindings.is_empty(),
+                    |d| {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(bindings.to_owned()),
+                        )
+                    },
+                )
+            })
             .child(
                 div()
                     .flex_1()

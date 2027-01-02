@@ -66,6 +66,15 @@ impl Grid {
         }
     }
 
+    pub fn filtered(&self, db: &adit::db::Db) -> anyhow::Result<TablePage> {
+        let Some(cell) = self.selection.as_ref().filter(|s| s.anchor == s.end) else {
+            anyhow::bail!("Select one cell to filter by its value");
+        };
+        self.page()
+            .ok_or_else(|| anyhow::anyhow!("Select a table preview"))?
+            .filtered(db, &self.data, cell.anchor)
+    }
+
     fn sort_local(&mut self, col: usize) {
         let Headers::Local(current) = &mut self.headers else {
             return;

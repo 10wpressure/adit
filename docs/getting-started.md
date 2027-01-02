@@ -196,6 +196,13 @@ ascending, descending and default order. Each change sorts the full table
 on the server and returns to the first page. Adit uses a declared primary
 key when available. Ties and live changes can shift rows between pages.
 
+In a PostgreSQL preview select one intact cell and choose **Filter by cell**.
+Adit applies equality on the server for text, varchar, integers, booleans
+and UUIDs. SQL NULL uses `IS NULL`. Sorting and paging retain the filter.
+**Clear filter** returns to the first unfiltered page. For bound values
+the toolbar shows the parameter separately, Copy SQL keeps its placeholder
+and editing is disabled. Filter values stay in memory.
+
 **Copy SQL** copies the statement that produced the grid, including the
 extra row requested to detect another page. **Edit in worksheet** opens
 that SQL in a new draft without running it. Drag across cells and press
