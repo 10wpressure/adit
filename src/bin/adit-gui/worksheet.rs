@@ -1,3 +1,4 @@
+mod search;
 use super::{
     completion::{Provider, Session},
     desktop::{CopyCells, NewWorksheet, RunSql, Worker, confirm},
@@ -52,6 +53,7 @@ pub(super) struct Worksheet {
     namespaces: Vec<String>,
     tables: Vec<String>,
     catalog_status: String,
+    search: Option<search::Picker>,
     connect_error: Option<String>,
     show_details: bool,
     loading: bool,
@@ -100,6 +102,7 @@ impl Worksheet {
             namespaces: vec![],
             tables: vec![],
             catalog_status: String::new(),
+            search: None,
             connect_error: None,
             show_details: false,
             loading: false,
@@ -192,6 +195,7 @@ impl Worksheet {
 
     fn load_catalog(&mut self, namespace: Option<String>, w: &Window, cx: &mut Context<Self>) {
         let Some(db) = self.db.clone() else { return };
+        self.search = None;
         if namespace.is_none() {
             self.dismiss_completions(cx);
             self.completion = Some(Session::new(db.clone(), self.worker.clone()));
@@ -240,6 +244,7 @@ impl Worksheet {
 
     fn select(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_completions(cx);
+        self.search = None;
         self.active = index;
         self.tab_scroll.scroll_to_item(index);
         if let Some(editor) = self.tabs[index].editor() {
@@ -409,6 +414,9 @@ impl Worksheet {
     fn run_editor(&mut self, w: &Window, cx: &mut Context<Self>) {
         let Some(db) = self.db.clone() else { return };
         let cancel = self.worker.stop.child_token();
+        if self.search.is_some() {
+            return;
+        }
         let Some((id, sql)) = self.tabs[self.active].start_query(cancel.clone(), db.backend(), cx)
         else {
             cx.notify();
@@ -609,6 +617,12 @@ impl Worksheet {
                                     .child(mode),
                             ),
                     ),
+            )
+            .child(
+                Button::new("find-table")
+                    .ghost()
+                    .label("Find table  ⌘P")
+                    .on_click(cx.listener(|this, _, w, cx| this.find_table(w, cx))),
             )
             .child(if busy {
                 Button::new("cancel")
@@ -864,7 +878,11 @@ impl Render for Worksheet {
             .on_action(cx.listener(|this, _: &NewWorksheet, w, cx| {
                 this.new_draft(SharedString::default(), w, cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &super::desktop::FindTable, w, cx| this.find_table(w, cx)),
+            )
             .child(self.toolbar(cx))
+            .when_some(self.search.as_ref(), |d, picker| d.child(picker.view(cx)))
             .child(self.tab_bar(cx))
             .child(div().min_h_0().flex_1().child(
                 if let Some(editor) = self.tabs[self.active].editor() {

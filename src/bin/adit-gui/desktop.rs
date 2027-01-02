@@ -21,7 +21,7 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::{runtime::Handle, sync::Mutex};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-gpui::actions!(adit_gui, [RunSql, NewWorksheet, CopyCells, Quit]);
+gpui::actions!(adit_gui, [RunSql, FindTable, NewWorksheet, CopyCells, Quit]);
 
 #[derive(Clone)]
 pub(super) struct Worker {
@@ -73,6 +73,7 @@ pub(super) fn run() -> anyhow::Result<()> {
             cx.set_app_identity("io.adit.desktop", "Adit");
             cx.bind_keys([
                 KeyBinding::new("ctrl-n", ShowCompletions, Some("AditWorksheet > Input")),
+                KeyBinding::new("cmd-p", FindTable, Some("AditWorksheet")),
                 KeyBinding::new("cmd-t", NewWorksheet, Some("AditWorksheet")),
                 KeyBinding::new("cmd-enter", RunSql, Some("AditWorksheet > Input")),
                 KeyBinding::new("cmd-c", CopyCells, Some("AditGrid")),
@@ -390,7 +391,7 @@ impl Desktop {
             return;
         }
         if let Some(sheet) = self.active.as_ref().and_then(|key| self.sheets.get(key)) {
-            sheet.update(cx, |sheet, cx| sheet.dismiss_completions(cx));
+            sheet.update(cx, Worksheet::leave);
         }
         self.active = Some(key.to_owned());
         // Each connection owns its editors, catalog and async replies for its lifetime.

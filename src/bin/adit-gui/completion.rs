@@ -18,11 +18,25 @@ use tokio::sync::Mutex;
 #[derive(Default)]
 struct Catalog {
     tables: Option<Tables>,
+    partial: bool,
     failed: bool,
     lookup: Lookup,
 }
 
 impl Catalog {
+    async fn load(&mut self, db: &Db) -> anyhow::Result<()> {
+        let (rows, partial) = db.all_tables().await?;
+        let mut tables = Tables::new();
+        for (_, qualifier, relation) in rows {
+            if relation.readable {
+                tables.entry(qualifier).or_default().push(relation.name);
+            }
+        }
+        self.tables = Some(tables);
+        self.partial = partial;
+        Ok(())
+    }
+
     async fn suggest(
         &mut self,
         db: &Db,
@@ -33,18 +47,7 @@ impl Catalog {
             && (explicit || !self.failed)
             && !matches!(&ctx.want, Want::Anything { tables } if tables.is_empty() && !explicit)
         {
-            match db.all_tables().await {
-                Ok((rows, _)) => {
-                    let mut tables = Tables::new();
-                    for (_, qualifier, relation) in rows {
-                        if relation.readable {
-                            tables.entry(qualifier).or_default().push(relation.name);
-                        }
-                    }
-                    self.tables = Some(tables);
-                }
-                Err(_) => self.failed = true,
-            }
+            self.failed = self.load(db).await.is_err();
         }
         let empty = Tables::new();
         let tables = self.tables.as_ref().unwrap_or(&empty);
@@ -78,6 +81,14 @@ pub(super) struct Session {
 }
 
 impl Session {
+    pub(super) async fn tables(&self) -> anyhow::Result<(Tables, bool)> {
+        let mut cache = self.catalog.lock().await;
+        if cache.tables.is_none() {
+            cache.load(&self.db).await?;
+        }
+        Ok((cache.tables.clone().unwrap_or_default(), cache.partial))
+    }
+
     pub fn new(db: Arc<Db>, worker: Worker) -> Self {
         Self {
             db,

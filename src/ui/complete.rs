@@ -293,12 +293,19 @@ pub fn rank(prefix: &str, items: Vec<Candidate>) -> Vec<Candidate> {
     if prefix.is_empty() {
         return items;
     }
+    ranked_indices(prefix, items.iter().map(|c| c.text.as_str()))
+        .into_iter()
+        .map(|i| items[i].clone())
+        .collect()
+}
+
+/// Rank display labels without reconstructing object names from them.
+pub fn ranked_indices<'a>(prefix: &str, labels: impl Iterator<Item = &'a str>) -> Vec<usize> {
     let mut f = Filter::default();
     for c in prefix.chars() {
         f.push(c);
     }
-    let hits = f.apply(items.iter().map(|c| c.text.as_str()));
-    hits.into_iter().map(|h| items[h.index].clone()).collect()
+    f.apply(labels).into_iter().map(|h| h.index).collect()
 }
 
 /// Keywords as candidates, offered last because a keyword is short to

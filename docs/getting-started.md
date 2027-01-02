@@ -171,6 +171,11 @@ available to your role. Choose one to open its schemas and tables. Each
 database keeps its own tabs, drafts, results and preview. Click the profile
 in **Connections** to return to its default database.
 
+Press ⌘P in a worksheet or click **Find table**. Type part of a qualified
+name, then use ↑, ↓ and Enter to preview it. Esc returns to the draft.
+PostgreSQL search covers readable schemas of the current database. For
+MySQL and ClickHouse select a database in the catalog first.
+
 **Partial table list** means Adit could not list every table. The catalog
 only shows readable tables, so even an empty list can be partial.
 
