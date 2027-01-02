@@ -92,12 +92,13 @@ async fn build(path: &std::path::Path) -> Result<()> {
     }
     // built beside the target and renamed, so an interrupted build cannot
     // leave a half-made database that every later run then opens happily
-    let temp = path.with_extension("building");
-    let _ = std::fs::remove_file(&temp);
+    // Another process may still have its own staging database open.
+    let temp = tempfile::NamedTempFile::new_in(path.parent().context("missing demo directory")?)?
+        .into_temp_path();
 
     let mut conn = SqliteConnectOptions::new()
         .filename(&temp)
-        .create_if_missing(true)
+        .create_if_missing(false)
         .connect()
         .await
         .with_context(|| format!("creating {}", temp.display()))?;
@@ -111,7 +112,7 @@ async fn build(path: &std::path::Path) -> Result<()> {
         .context("stamping the demo database")?;
     conn.close().await.context("closing the demo database")?;
 
-    std::fs::rename(&temp, path)
+    temp.persist(path)
         .with_context(|| format!("moving the demo database into {}", path.display()))?;
     Ok(())
 }
@@ -160,9 +161,39 @@ mod tests {
         db.close().await;
 
         // and nothing was left behind by the build
-        assert!(!path.with_extension("building").exists());
+        assert_eq!(std::fs::read_dir(&dir).expect("demo directory").count(), 1);
         assert_eq!(std::fs::metadata(&path).expect("stat").len(), before);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_cold_and_stale_opens_publish_complete_databases() -> Result<()> {
+        use sqlx::{ConnectOptions as _, Connection as _, Executor as _};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("demo.db");
+        for stale in [false, true] {
+            if stale {
+                let mut db = sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&path)
+                    .connect()
+                    .await?;
+                db.execute("PRAGMA user_version = 1").await?;
+                db.close().await?;
+            }
+            let start = tokio::sync::Barrier::new(6);
+            let readers = (0..6).map(|_| async {
+                start.wait().await;
+                let (_, db) = open_at(path.clone()).await?;
+                let data = db.query("SELECT count(*) FROM orders").await?;
+                db.close().await;
+                assert_eq!(data.rows[0][0], "7");
+                Ok::<_, anyhow::Error>(())
+            });
+            futures::future::try_join_all(readers).await?;
+            assert_eq!(stamp_of(&path).await, Some(stamp()));
+            assert_eq!(dir.path().read_dir()?.count(), 1);
+        }
+        Ok(())
     }
 
     /// A demo built from older SQL used to be opened as it was for good,
