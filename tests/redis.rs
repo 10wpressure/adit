@@ -360,6 +360,29 @@ impl Server {
             .concat(),
         )
     }
+    fn wait_ready(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ping = Command::new("docker")
+                .args([
+                    "exec",
+                    "-e",
+                    "REDISCLI_AUTH=fixture-owner",
+                    &self.0,
+                    "redis-cli",
+                    "-t",
+                    "1",
+                    "PING",
+                ])
+                .output()
+                .unwrap();
+            if ping.status.success() && ping.stdout.starts_with(b"PONG") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Redis did not become ready");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
     fn prepare(&self) {
         let owner = |args: &[&str]| self.cli(false, args);
         assert_eq!(
@@ -439,6 +462,7 @@ fn standalone_redis_acl() {
     ]));
     let address = docker(&["port", &server.0, "6379/tcp"]);
     let fixture = Fixture::new(address.strip_prefix("127.0.0.1:").unwrap().parse().unwrap());
+    server.wait_ready();
     server.prepare();
     let run = |args: &[&str], status| {
         check(

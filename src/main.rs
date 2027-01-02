@@ -632,6 +632,44 @@ mod tests {
         assert_eq!(local, remote, "mise run smoke and CI differ");
     }
 
+    #[test]
+    fn full_check_and_ci_include_ignored_database_tests() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        if root.join(".cargo_vcs_info.json").is_file() {
+            return;
+        }
+        let mise = std::fs::read_to_string(root.join("mise.toml"))
+            .unwrap()
+            .parse::<toml::Table>()
+            .unwrap();
+        let tasks = &mise["tasks"];
+        let mut local = Vec::new();
+        for command in tasks["full-check"]["run"].as_array().unwrap() {
+            let name = command.as_str().unwrap().strip_prefix("mise run ").unwrap();
+            if let Some(commands) = tasks[name].get("run").and_then(toml::Value::as_array) {
+                local.extend(
+                    commands
+                        .iter()
+                        .filter_map(toml::Value::as_str)
+                        .filter(|s| s.starts_with("cargo test ") && s.contains("--ignored")),
+                );
+            }
+        }
+        let ci = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+        let mut remote: Vec<_> = ci
+            .split_once("  databases:")
+            .unwrap()
+            .1
+            .lines()
+            .filter_map(|s| s.trim().strip_prefix("run: "))
+            .filter(|s| s.starts_with("cargo test ") && s.contains("--ignored"))
+            .collect();
+        local.sort_unstable();
+        remote.sort_unstable();
+        assert!(local.contains(&"cargo test --all-features --test redis -- --ignored"));
+        assert_eq!(local, remote);
+    }
+
     fn argv(rest: &[&str]) -> Vec<String> {
         std::iter::once("adit".to_string())
             .chain(rest.iter().map(|s| (*s).to_string()))
