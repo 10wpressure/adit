@@ -29,6 +29,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
+mod export;
+
 use adit::batch;
 use adit::config::{Backend, Config};
 use adit::conn::{Registry, conn_key};
@@ -94,8 +96,9 @@ adit:not-run (exit 1, a batch statement skipped after an uncertain outcome),
 adit:gpg-blocked (exit 2: GPG reported an access denial). Only a command line adit
 cannot parse is stderr alone: until it is read there is no -f to honour.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
+    Export(std::path::PathBuf),
     Single,
     Complete,
     Batch,
@@ -140,10 +143,12 @@ pub enum Source {
 ///
 /// `args` includes the program name, as `std::env::args` gives it.
 pub fn parse(args: &[String]) -> Option<Result<Args, String>> {
-    if args.get(1).map(String::as_str) != Some("query") {
-        return None;
-    }
-    Some(parse_rest(&args[2..]))
+    let export = match args.get(1)?.as_str() {
+        "query" => false,
+        "export" => true,
+        _ => return None,
+    };
+    Some(parse_rest(&args[2..], export))
 }
 
 pub(crate) fn unknown_option(option: &str, help: &str) -> String {
@@ -156,7 +161,9 @@ pub(crate) fn unknown_option(option: &str, help: &str) -> String {
     format!("unknown option {option:?}\n\n{help}")
 }
 
-fn parse_rest(rest: &[String]) -> Result<Args, String> {
+fn parse_rest(rest: &[String], export: bool) -> Result<Args, String> {
+    let help = if export { export::HELP } else { HELP };
+    let mut output = None;
     let mut demo = false;
     let mut require_complete = false;
     let mut profile = None;
@@ -172,6 +179,15 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--output" if export => {
+                output = Some(export::destination(output.as_deref(), it.next())?);
+            }
+            "--allow-writes" | "--batch" | "--require-complete" | "--database" | "-f"
+            | "--format"
+                if export =>
+            {
+                return Err(export::HELP.to_string());
+            }
             "--demo" => demo = true,
             "--require-complete" => require_complete = true,
             "-p" | "--profile" => {
@@ -206,9 +222,9 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
             }
             "--allow-writes" => allow_writes = true,
             "--batch" => batch = true,
-            "-h" | "--help" => return Err(HELP.to_string()),
+            "-h" | "--help" => return Err(help.to_string()),
             other if other.starts_with('-') && other.len() > 1 => {
-                return Err(unknown_option(other, HELP));
+                return Err(unknown_option(other, help));
             }
             other => {
                 if literal.is_some() {
@@ -229,13 +245,7 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
     if require_complete && (batch || format != Format::Json || allow_writes) {
         return Err("--require-complete needs one read-only JSON query".into());
     }
-    let sql = match (literal, file) {
-        (Some(_), Some(_)) => return Err("give the statement, or --file, not both".into()),
-        (Some(s), None) => Source::Literal(s),
-        (None, Some(source)) => source,
-        (None, None) => return Err(format!("no statement given\n\n{HELP}")),
-    };
-
+    let sql = Source::from_input(literal, file, help)?;
     Ok(Args {
         demo,
         profile,
@@ -245,7 +255,9 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
         sql,
         allow_writes,
         groups,
-        mode: if batch {
+        mode: if export {
+            Mode::Export(output.ok_or("export requires --output PATH")?)
+        } else if batch {
             Mode::Batch
         } else if require_complete {
             Mode::Complete
@@ -266,6 +278,15 @@ pub(crate) fn parse_timeout(value: Option<&str>) -> Result<Duration, String> {
 }
 
 impl Source {
+    fn from_input(literal: Option<String>, file: Option<Self>, help: &str) -> Result<Self, String> {
+        match (literal, file) {
+            (Some(_), Some(_)) => Err("give the statement, or --file, not both".into()),
+            (Some(s), None) => Ok(Self::Literal(s)),
+            (None, Some(source)) => Ok(source),
+            (None, None) => Err(format!("no statement given\n\n{help}")),
+        }
+    }
+
     pub fn read(&self) -> Result<String, String> {
         match self {
             Source::Literal(s) => Ok(s.clone()),
@@ -605,6 +626,62 @@ fn select_profile(cfg: Config, args: &Args) -> anyhow::Result<(Config, String, B
     Ok((cfg, name, backend))
 }
 
+fn validate_sql(args: &Args, backend: Backend, sql: &str) -> Result<Vec<String>, Outcome> {
+    if matches!(args.mode, Mode::Export(_)) && backend != Backend::Sqlite {
+        return Err(Outcome::failed(
+            USAGE,
+            USAGE_FAILURE,
+            "export currently supports only SQLite".into(),
+        ));
+    }
+    if args.database.is_some() && backend == Backend::Sqlite {
+        return Err(Outcome::failed(
+            USAGE,
+            USAGE_FAILURE,
+            "--database requires a server profile; SQLite uses the profile's file".into(),
+        ));
+    }
+    // before the count, which would only send a stored program to
+    // `--batch` to be refused there
+    if let Some(why) = batch::unsplittable(sql, backend) {
+        return Err(Outcome::failed(USAGE, USAGE_FAILURE, why));
+    }
+    let statements = batch::split(sql, backend);
+    if statements.is_empty() {
+        return Err(Outcome::failed(
+            USAGE,
+            USAGE_FAILURE,
+            "the input contains no SQL statements".into(),
+        ));
+    }
+    if matches!(args.mode, Mode::Export(_)) && statements.len() > 1 {
+        return Err(Outcome::failed(
+            USAGE,
+            USAGE_FAILURE,
+            "export requires a single statement".into(),
+        ));
+    }
+    if args.mode != Mode::Batch && statements.len() > 1 {
+        return Err(Outcome::failed(
+            USAGE,
+            USAGE_FAILURE,
+            format!(
+                "{} statements — add --batch to run them in order, or give one",
+                statements.len()
+            ),
+        ));
+    }
+    if args.mode == Mode::Batch && args.format == Format::Csv {
+        return Err(Outcome::failed(
+            USAGE,
+            USAGE_FAILURE,
+            "--batch is JSON only: CSV has no room for several results".into(),
+        ));
+    }
+
+    Ok(statements)
+}
+
 async fn outcome(
     cfg: Option<Config>,
     args: Args,
@@ -635,44 +712,10 @@ async fn outcome(
     } else {
         (None, Backend::Sqlite)
     };
-    if args.database.is_some() && backend == Backend::Sqlite {
-        return Outcome::failed(
-            USAGE,
-            USAGE_FAILURE,
-            "--database requires a server profile; SQLite uses the profile's file".into(),
-        );
-    }
-    // before the count, which would only send a stored program to
-    // `--batch` to be refused there
-    if let Some(why) = batch::unsplittable(&sql, backend) {
-        return Outcome::failed(USAGE, USAGE_FAILURE, why);
-    }
-    let statements = batch::split(&sql, backend);
-    if statements.is_empty() {
-        return Outcome::failed(
-            USAGE,
-            USAGE_FAILURE,
-            "the input contains no SQL statements".into(),
-        );
-    }
-    if args.mode != Mode::Batch && statements.len() > 1 {
-        return Outcome::failed(
-            USAGE,
-            USAGE_FAILURE,
-            format!(
-                "{} statements — add --batch to run them in order, or give one",
-                statements.len()
-            ),
-        );
-    }
-    if args.mode == Mode::Batch && args.format == Format::Csv {
-        return Outcome::failed(
-            USAGE,
-            USAGE_FAILURE,
-            "--batch is JSON only: CSV has no room for several results".into(),
-        );
-    }
-
+    let statements = match validate_sql(&args, backend, &sql) {
+        Ok(statements) => statements,
+        Err(out) => return out,
+    };
     let mut notes = Vec::new();
     let opened = if let Some((cfg, name)) = profile {
         notes = cfg.warnings();
@@ -697,6 +740,19 @@ async fn outcome(
         });
     let out = match opened {
         Err(e) => Outcome::server(CANNOT_CONNECT, &e, args.format),
+        Ok(db) if let Mode::Export(path) = &args.mode => {
+            let result = export::run(&db, &sql, path, args.timeout, &cancel).await;
+            db.close().await;
+            match result {
+                Ok(count) => Outcome {
+                    code: OK,
+                    data: serde_json::json!({"row_count":count}).to_string(),
+                    notes: vec![],
+                    failure: None,
+                },
+                Err(e) => Outcome::server(QUERY_FAILED, &e, Format::Json),
+            }
+        }
         Ok(db) if args.mode == Mode::Batch => {
             notes.drain(..).for_each(|warning| note(&warning));
             let out = run_batch(&db, &statements, args.timeout, &cancel, stdout, note).await;
@@ -805,9 +861,15 @@ mod tests {
             Duration::from_secs(45)
         );
         for value in ["0", "-1", "1.5", "tomorrow", "2147484"] {
-            assert!(parse_rest(&["--timeout".into(), value.into(), "SELECT 1".into()]).is_err());
+            assert!(
+                parse_rest(
+                    &["--timeout".into(), value.into(), "SELECT 1".into()],
+                    false
+                )
+                .is_err()
+            );
         }
-        assert!(parse_rest(&["--timeout".into()]).is_err());
+        assert!(parse_rest(&["--timeout".into()], false).is_err());
     }
 
     #[tokio::test]

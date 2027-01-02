@@ -63,6 +63,13 @@ For scripts that require every row, add `--require-complete` if listed in
 `adit query --help`.
 For CSV, add `-f csv` before the SQL.
 
+For complete SQLite CSV exports on builds with `adit export`, choose a new
+file. See [limits and escaping](docs/cli.md#exporting-sqlite-to-csv).
+
+```sh
+adit export --demo --output orders.csv 'select * from orders order by id'
+```
+
 ### Connect to a database
 
 [Add a profile](https://github.com/10wpressure/adit/blob/master/docs/getting-started.md#connect-to-a-database)

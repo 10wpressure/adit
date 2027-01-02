@@ -21,6 +21,7 @@ adit — a terminal SQL client for MySQL, PostgreSQL, ClickHouse and SQLite
 
     adit [-p PROFILE] [-g GROUP]... [--read-only] [--sql TEXT | --sql-file PATH]
     adit query ...        run one statement and print it (adit query --help)
+    adit export ...       write a complete SQLite CSV file (adit export --help)
     adit redis ...        inspect a key or scan one page (adit redis --help)
     adit profiles|tables|describe ...
                           the catalog without a terminal (adit tables --help)
