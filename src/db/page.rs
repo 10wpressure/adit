@@ -1,6 +1,6 @@
 //! Server-side table pages. A single extra row tells us whether Next is useful.
 use super::{Db, PgDb, QueryResult};
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use sqlx::{Arguments, Encode, Postgres, Type, postgres::PgArguments};
 use std::{
     fmt::{Debug, Write},
@@ -39,6 +39,7 @@ pub(crate) struct PageRequest<'a> {
 
 /// Only the adapter can prepare a page. SQL and arguments stay together
 /// from the read-only check through execution and display.
+#[derive(Clone)]
 pub(crate) struct PgPage {
     database: String,
     sql: String,
@@ -47,6 +48,15 @@ pub(crate) struct PgPage {
 }
 
 impl PgPage {
+    fn new(database: &str) -> Self {
+        Self {
+            database: database.to_owned(),
+            sql: String::new(),
+            bindings: String::new(),
+            arguments: PgArguments::default(),
+        }
+    }
+
     pub const SIZE: usize = 25;
 
     pub fn sql(&self) -> &str {
@@ -129,15 +139,10 @@ impl Db {
             request.offset.is_multiple_of(PgPage::SIZE),
             "invalid Browse page offset"
         );
-        let mut page = PgPage {
-            database: request.database.to_owned(),
-            sql: String::new(),
-            bindings: String::new(),
-            arguments: PgArguments::default(),
-        };
+        let mut page = PgPage::new(request.database);
         let offset = page.bind(None, i64::try_from(request.offset)?)?;
         let filter = match request.filter {
-            Some(f) => Some((f.column, page.equality(&f)?)),
+            Some(f) => Some((f.column, Some(page.equality(&f)?))),
             None => None,
         };
         page.sql = self.page_sql(
@@ -171,14 +176,19 @@ impl Db {
     fn page_sql<'a>(
         &self,
         table: [&str; 2],
-        filter: Option<(&str, String)>,
+        filter: Option<(&str, Option<String>)>,
         order: impl Iterator<Item = (&'a str, bool)>,
         size: usize,
         offset: &str,
     ) -> String {
         let mut sql = format!("SELECT * FROM {}", self.quote(&table));
         if let Some((column, placeholder)) = filter {
-            let _ = write!(sql, " WHERE {} = {placeholder}", self.quote(&[column]));
+            let _ = write!(sql, " WHERE {}", self.quote(&[column]));
+            if let Some(value) = placeholder {
+                let _ = write!(sql, " = {value}");
+            } else {
+                sql.push_str(" IS NULL");
+            }
         }
         for (i, (column, desc)) in order.enumerate() {
             sql.push_str(if i == 0 { " ORDER BY " } else { ", " });
@@ -214,6 +224,13 @@ impl QueryResult {
     }
 }
 
+#[derive(Clone)]
+struct PreviewFilter {
+    column: String,
+    placeholder: Option<String>,
+    query: PgPage,
+}
+
 /// The desktop preview's table, ordering and bounds. Clone before requesting a
 /// change so a failed fetch cannot alter the page currently on screen.
 #[derive(Clone)]
@@ -221,6 +238,7 @@ pub struct TablePage {
     namespace: String,
     table: String,
     key: Option<Vec<String>>,
+    filter: Option<std::sync::Arc<PreviewFilter>>,
     order: Option<(String, bool)>,
     offset: usize,
     visible: usize,
@@ -233,11 +251,64 @@ impl TablePage {
             namespace,
             table,
             key: None,
+            filter: None,
             order: None,
             offset: 0,
             visible: 0,
             more: NextPage::Unknown,
         }
+    }
+
+    /// Bind the original cell with its database type. A display placeholder
+    /// for a failed decode must never become a SQL NULL predicate.
+    pub fn filtered(&self, db: &Db, data: &QueryResult, cell: (usize, usize)) -> Result<Self> {
+        let database = db
+            .connected_database()
+            .context("Filtering requires PostgreSQL")?;
+        db.browse_postgres(database)?;
+        let (row, col) = cell;
+        let (column, kind) = data.columns.get(col).context("Missing column")?;
+        let value = data
+            .rows
+            .get(row)
+            .and_then(|r| r.get(col))
+            .context("Missing value")?;
+        ensure!(
+            !data.unreadable.contains(&cell)
+                && !data.truncated_cells.contains(&cell)
+                && !data.not_text.contains(&cell),
+            "Cannot filter by an incomplete value"
+        );
+        let mut query = PgPage::new(database);
+        let placeholder = if data.is_null(row, col) {
+            None
+        } else {
+            Some(query.equality(&Equality {
+                column,
+                kind,
+                value,
+            })?)
+        };
+        let mut page = self.cleared();
+        page.filter = Some(std::sync::Arc::new(PreviewFilter {
+            column: column.clone(),
+            placeholder,
+            query,
+        }));
+        Ok(page)
+    }
+
+    #[must_use]
+    pub fn cleared(&self) -> Self {
+        Self {
+            filter: None,
+            offset: 0,
+            ..self.clone()
+        }
+    }
+
+    pub fn filter_bindings(&self) -> Option<&str> {
+        self.filter.as_ref().map(|f| f.query.bindings())
     }
 
     /// Use all declared key columns, including composite keys. A `ClickHouse`
@@ -286,11 +357,33 @@ impl TablePage {
             .map(|name| (name.as_str(), false));
         Ok(db.page_sql(
             [&self.namespace, &self.table],
-            None,
+            self.filter
+                .as_ref()
+                .map(|f| (f.column.as_str(), f.placeholder.clone())),
             order.chain(ties),
             PREVIEW_SIZE,
             &self.offset.to_string(),
         ))
+    }
+
+    /// Keep generated SQL and parameters together through execution.
+    pub async fn fetch(
+        &mut self,
+        db: &Db,
+        id: &str,
+        cancel: &CancellationToken,
+        deadline: Duration,
+    ) -> Result<(String, Result<QueryResult>)> {
+        let sql = self.sql(db, cancel).await?;
+        let result = if let Some(filter) = &self.filter {
+            let pg = db.browse_postgres(&filter.query.database)?;
+            let mut query = filter.query.clone();
+            query.sql.clone_from(&sql);
+            pg.page(&query, id, cancel, deadline).await
+        } else {
+            db.query_cancellable(&sql, id, cancel, deadline).await
+        };
+        Ok((sql, result))
     }
 
     pub fn retain_visible(&mut self, data: &mut QueryResult) {
@@ -529,6 +622,65 @@ mod tests {
             assert_eq!(result.data.rows.len(), 1, "{kind}");
             assert_eq!(result.data.rows[0][0], "1", "{kind}");
         }
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP VIEW {relation}")))
+            .execute(&fixture)
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the loopback PostgreSQL fixture from mise run up"]
+    async fn browse_postgres_pages_filter_desktop_previews() -> Result<()> {
+        use crate::db::{Creds, QUERY_TIMEOUT};
+        const URL: &str = "postgres://adit:adit@127.0.0.1:15432/adit_dev";
+        let db = Db::postgres(URL, Creds::default(), Access::ReadOnly).await?;
+        let fixture = sqlx::PgPool::connect(URL).await?;
+        let name = new_query_id();
+        let relation = db.quote(&["public", &name]);
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE VIEW {relation} AS SELECT n, CASE WHEN n % 2 = 1 THEN 'a''b' END AS label, lpad(n::text,32,'0')::uuid AS uid FROM generate_series(1,405) AS t(n)"
+        ))).execute(&fixture).await?;
+        let mut page = TablePage::new("public".into(), name).sorted("n");
+        let cancel = CancellationToken::new();
+        let mut data = page
+            .fetch(&db, &new_query_id(), &cancel, QUERY_TIMEOUT)
+            .await?
+            .1?;
+        page.retain_visible(&mut data);
+        let mut quoted = page.filtered(&db, &data, (0, 1))?;
+        let (sql, first) = quoted
+            .fetch(&db, &new_query_id(), &cancel, QUERY_TIMEOUT)
+            .await?;
+        assert!(sql.contains(" = $1") && !sql.contains("a'b"));
+        let mut first = first?;
+        quoted.retain_visible(&mut first);
+        let mut next = quoted.next().context("missing second page")?;
+        let tail = next
+            .fetch(&db, &new_query_id(), &cancel, QUERY_TIMEOUT)
+            .await?
+            .1?;
+        assert_eq!(tail.rows.len(), 3);
+        assert_eq!(tail.rows[0][0], "401");
+        assert_eq!(next.cleared().offset, 0);
+        let mut null = next.filtered(&db, &data, (1, 1))?;
+        let (sql, rows) = null
+            .fetch(&db, &new_query_id(), &cancel, QUERY_TIMEOUT)
+            .await?;
+        assert!(sql.contains(" IS NULL"));
+        assert_eq!(rows?.rows[0][0], "2");
+        let mut uuid = page.filtered(&db, &data, (1, 2))?.sorted("n");
+        assert_eq!(
+            uuid.fetch(&db, &new_query_id(), &cancel, QUERY_TIMEOUT)
+                .await?
+                .1?
+                .rows
+                .len(),
+            1
+        );
+        data.truncated_cells.push((0, 1));
+        data.unreadable.push((1, 1));
+        assert!(page.filtered(&db, &data, (0, 1)).is_err());
+        assert!(page.filtered(&db, &data, (1, 1)).is_err());
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP VIEW {relation}")))
             .execute(&fixture)
             .await?;
