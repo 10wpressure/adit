@@ -24,7 +24,7 @@ default-run = "adit"
 # PATH beside adit. `cargo run --features dev --bin seed`.
 [features]
 dev = ["dep:fake", "dep:rand"]
-gui = ["dep:sha2", "dep:gpui-kit", "dep:lsp-types", "tokio-util/rt"]
+gui = ["uuid/v4", "dep:sha2", "dep:gpui-kit", "dep:lsp-types", "tokio-util/rt"]
 
 [lib]
 name = "adit"
