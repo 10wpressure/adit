@@ -19,7 +19,7 @@ pub(super) enum PgStatement<'a> {
 }
 
 pub struct PgDb {
-    pool: sqlx::PgPool,
+    pub(super) pool: sqlx::PgPool,
     access: Access,
     /// which database this connection is bound to, asked of the server
     /// rather than read off the URL — urls arrive from `url_command`, in

@@ -31,6 +31,8 @@ use tokio_util::sync::CancellationToken;
 
 pub struct SqliteDb {
     pool: sqlx::SqlitePool,
+    #[cfg(feature = "gui")]
+    pub(super) target: String,
     access: Access,
     pub(super) session: tokio::sync::Mutex<Option<super::SessionState>>,
 }
@@ -55,7 +57,15 @@ impl SqliteDb {
             .connect_with(opts)
             .await
             .with_context(|| format!("opening {}", display_path(url)))?;
+        // A non-file database has no stable target across restarts.
+        #[cfg(feature = "gui")]
+        let target = std::fs::canonicalize(pool.connect_options().get_filename()).map_or_else(
+            |_| uuid::Uuid::new_v4().to_string(),
+            |path| super::target_id(&[b"sqlite", path.as_os_str().as_encoded_bytes()]),
+        );
         Ok(Self {
+            #[cfg(feature = "gui")]
+            target,
             pool,
             access,
             session: tokio::sync::Mutex::new(None),

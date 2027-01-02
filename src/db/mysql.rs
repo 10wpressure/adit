@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub struct MySqlDb {
-    pool: sqlx::MySqlPool,
+    pub(super) pool: sqlx::MySqlPool,
     access: Access,
     mariadb: bool,
     /// the connection serving each running query, for `kill`

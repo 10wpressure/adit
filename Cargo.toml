@@ -24,7 +24,7 @@ default-run = "adit"
 # PATH beside adit. `cargo run --features dev --bin seed`.
 [features]
 dev = ["dep:fake", "dep:rand"]
-gui = ["dep:gpui-kit", "dep:lsp-types", "tokio-util/rt"]
+gui = ["dep:sha2", "dep:gpui-kit", "dep:lsp-types", "tokio-util/rt"]
 
 [lib]
 name = "adit"
@@ -58,6 +58,7 @@ ratatui = "0.30"
 redis = { version = "1.8", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = { version = "0.10", optional = true }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "time", "uuid", "json", "mysql", "sqlite"] }
 time = { version = "0.3.55", features = ["large-dates", "local-offset", "macros"] }
 tokio = { version = "1.54.2", features = ["io-util", "net", "macros", "rt-multi-thread", "signal", "sync", "time"] }

@@ -19,13 +19,19 @@ pub(super) struct Draft {
 type Sheets = BTreeMap<String, Vec<Draft>>;
 const FILE: &str = "worksheets.json";
 
-pub(super) fn directory() -> Result<PathBuf> {
+pub(super) fn directory(config: &Path) -> Result<PathBuf> {
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| dirs::home_dir().map(|home| home.join(".local/state")))
         .context("No local state directory for worksheet drafts")?;
-    Ok(state.join("adit/gui-drafts"))
+    Ok(scoped(&state, &std::path::absolute(config)?))
+}
+
+fn scoped(state: &Path, config: &Path) -> PathBuf {
+    use sha2::{Digest as _, Sha256};
+    let id = Sha256::digest(config.as_os_str().as_encoded_bytes());
+    state.join("adit/gui-drafts").join(format!("{id:x}"))
 }
 
 pub(super) struct Store {
@@ -143,6 +149,55 @@ mod tests {
             number,
             sql: sql.into(),
         }
+    }
+
+    #[tokio::test]
+    async fn configs_and_resolved_files_do_not_share_drafts() -> Result<()> {
+        use adit::{
+            conn::conn_key,
+            db::{Access, Db},
+        };
+        let root = location();
+        let one = scoped(&root, &root.join("one/config.toml"));
+        let two = scoped(&root, &root.join("two/config.toml"));
+        let legacy = root.join("adit/gui-drafts/worksheets.json");
+        fs::create_dir_all(legacy.parent().context("missing draft fixture")?)?;
+        fs::write(&legacy, b"legacy")?;
+        assert!(Store::load(one.clone())?.is_none());
+        let mut ids = Vec::new();
+        for file in ["a.sqlite", "b.sqlite", "a.sqlite"] {
+            let path = root.join(file);
+            if !path.exists() {
+                File::create(&path)?;
+            }
+            let db = Db::sqlite(
+                path.to_str().context("missing draft fixture")?,
+                Access::ReadOnly,
+            )
+            .await?;
+            ids.push(conn_key("shop", Some(&db.target_id())));
+            db.close().await;
+        }
+        let mut a = Store::create(one.clone())?;
+        a.sheets.insert(ids[0].clone(), vec![draft(1, "select 1")]);
+        a.save()?;
+        drop(a);
+        assert!(Store::load(two.clone())?.is_none());
+        let mut b = Store::create(two.clone())?;
+        b.sheets.insert(ids[1].clone(), vec![draft(1, "select 2")]);
+        b.save()?;
+        let a = Store::load(one)?.context("missing draft fixture")?;
+        assert_eq!(a.sheets[&ids[2]][0].sql, "select 1");
+        assert!(!a.sheets.contains_key(&ids[1]));
+        a.erase()?;
+        drop(b);
+        assert_eq!(
+            Store::load(two)?.context("missing draft fixture")?.sheets[&ids[1]][0].sql,
+            "select 2"
+        );
+        assert_eq!(fs::read(legacy)?, b"legacy");
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
