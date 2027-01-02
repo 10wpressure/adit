@@ -52,7 +52,8 @@ profiles and start the required services.
 | `mise run check` | Formatting, Clippy and tests without database servers |
 | `mise run smoke` | Start the main stack, seed data and run the database checks |
 | `mise run mariadb-check` | Start MariaDB and run the ignored `mariadb_` tests |
-| `mise run full-check` | Run all three in sequence |
+| `mise run redis-check` | Run the Redis ACL test in its own container |
+| `mise run full-check` | Run all four in sequence |
 | `mise run readonly-check` | Exercise write refusals and positive controls on the main stack |
 | `mise run dump` | Print a sample catalog and query using the ClickHouse profile |
 
@@ -71,7 +72,7 @@ optional service separately after testing.
 docker compose -f dev/compose.yaml --profile mariadb stop mariadb
 ```
 
-Run `cargo test --test redis standalone_redis_acl -- --ignored` to exercise
+Run `mise run redis-check` to exercise
 both Redis commands with synthetic data and a restricted ACL. This test
 starts its own Redis 7.4 container on a random loopback port, checks
 server refusals with redis-cli and removes the container on exit.

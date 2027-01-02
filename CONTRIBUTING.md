@@ -28,7 +28,7 @@ cargo test --all-features
 ```
 
 For adapter or SQL changes, run `mise run full-check` with Docker.
-It includes the [database fixtures and MariaDB regressions](dev/README.md).
+It includes the [database fixtures, MariaDB regressions and Redis ACL checks](dev/README.md).
 
 [CI](.github/workflows/ci.yml) runs on Linux for PRs and pushes to `master`.
 For GUI, shared API or dependency changes, run the desktop tests locally

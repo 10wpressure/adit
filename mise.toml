@@ -159,9 +159,13 @@ description = "Fast CI checks without database servers"
 # deliberately not `fmt`: it rewrites sources while lint and test read them
 depends = ["fmt-check", "lint", "test"]
 
+[tasks.redis-check]
+description = "Verify Redis ACLs with a disposable loopback container"
+run = ["cargo test --all-features --test redis -- --ignored"]
+
 [tasks.full-check]
 description = "All local gates, including database smoke and MariaDB regressions"
-run = ["mise run check", "mise run smoke", "mise run mariadb-check"]
+run = ["mise run check", "mise run smoke", "mise run mariadb-check", "mise run redis-check"]
 
 [tasks.spike]
 description = "Run a throwaway spike from .scripts, e.g. mise run spike clickhouse-dynamic"

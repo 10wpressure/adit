@@ -141,5 +141,8 @@ jobs:
       - name: MariaDB deadlines, read-only guard and statement splitting
         run: cargo test --all-features mariadb_ -- --ignored
 
+      - name: Redis inspection with restricted credentials
+        run: cargo test --all-features --test redis -- --ignored
+
       - if: always()
         run: docker compose -f dev/compose.yaml --profile mariadb logs --no-color --tail=50
