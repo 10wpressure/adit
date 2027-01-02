@@ -74,6 +74,8 @@ or ClickHouse server for this invocation, including --batch.
 --timeout SECONDS sets the deadline per statement, including in --batch.
 The default is 30 seconds. Supply a whole number from 1 to 2147483.
 Single queries and batches reject empty or comment-only input before connecting.
+--require-complete fails with adit:incomplete (exit 1) instead of returning
+partial rows. Only for one read-only JSON statement, including --demo or --file.
 --batch runs several statements in order, resolving the password once.
 It produces one JSON entry per statement. SQL errors allow the next
 statement to run. A client timeout or lost connection skips the rest.
@@ -91,6 +93,13 @@ adit:config (exit 2), adit:not-found (exit 1, describe of a missing table),
 adit:not-run (exit 1, a batch statement skipped after an uncertain outcome),
 adit:gpg-blocked (exit 2: GPG reported an access denial). Only a command line adit
 cannot parse is stderr alone: until it is read there is no -f to honour.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Single,
+    Complete,
+    Batch,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -114,9 +123,8 @@ pub struct Args {
     /// agent this is the whole boundary in one flag — run against dev, it
     /// cannot reach prod however its `-p` is spelled.
     pub groups: Vec<String>,
-    /// `--batch`: several statements, one secret, one
-    /// JSON entry each. Explicit, because it changes the output's shape.
-    pub batch: bool,
+    /// A single preview, a complete result or an ordered batch.
+    pub mode: Mode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +158,7 @@ pub(crate) fn unknown_option(option: &str, help: &str) -> String {
 
 fn parse_rest(rest: &[String]) -> Result<Args, String> {
     let mut demo = false;
+    let mut require_complete = false;
     let mut profile = None;
     let mut database = None;
     let mut timeout = QUERY_TIMEOUT;
@@ -164,6 +173,7 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--demo" => demo = true,
+            "--require-complete" => require_complete = true,
             "-p" | "--profile" => {
                 profile = Some(it.next().ok_or("--profile needs a name")?.clone());
             }
@@ -216,6 +226,9 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
         );
     }
 
+    if require_complete && (batch || format != Format::Json || allow_writes) {
+        return Err("--require-complete needs one read-only JSON query".into());
+    }
     let sql = match (literal, file) {
         (Some(_), Some(_)) => return Err("give the statement, or --file, not both".into()),
         (Some(s), None) => Source::Literal(s),
@@ -232,7 +245,13 @@ fn parse_rest(rest: &[String]) -> Result<Args, String> {
         sql,
         allow_writes,
         groups,
-        batch,
+        mode: if batch {
+            Mode::Batch
+        } else if require_complete {
+            Mode::Complete
+        } else {
+            Mode::Single
+        },
     })
 }
 
@@ -636,7 +655,7 @@ async fn outcome(
             "the input contains no SQL statements".into(),
         );
     }
-    if !args.batch && statements.len() > 1 {
+    if args.mode != Mode::Batch && statements.len() > 1 {
         return Outcome::failed(
             USAGE,
             USAGE_FAILURE,
@@ -646,7 +665,7 @@ async fn outcome(
             ),
         );
     }
-    if args.batch && args.format == Format::Csv {
+    if args.mode == Mode::Batch && args.format == Format::Csv {
         return Outcome::failed(
             USAGE,
             USAGE_FAILURE,
@@ -678,7 +697,7 @@ async fn outcome(
         });
     let out = match opened {
         Err(e) => Outcome::server(CANNOT_CONNECT, &e, args.format),
-        Ok(db) if args.batch => {
+        Ok(db) if args.mode == Mode::Batch => {
             notes.drain(..).for_each(|warning| note(&warning));
             let out = run_batch(&db, &statements, args.timeout, &cancel, stdout, note).await;
             db.close().await;
@@ -687,7 +706,7 @@ async fn outcome(
         Ok(db) => {
             let out = run_single(&db, &sql, args.timeout, &cancel).await;
             db.close().await;
-            single_outcome(out, args.format)
+            single_outcome(out, args.format, args.mode == Mode::Complete)
         }
     };
     // what the config will not do as written goes first, then the outcome
@@ -695,11 +714,31 @@ async fn outcome(
     Outcome { notes, ..out }
 }
 
-fn single_outcome(result: anyhow::Result<QueryResult>, format: Format) -> Outcome {
+fn single_outcome(
+    result: anyhow::Result<QueryResult>,
+    format: Format,
+    require_complete: bool,
+) -> Outcome {
     let rows = match result {
         Ok(rows) => rows,
         Err(e) => return Outcome::server(QUERY_FAILED, &e, format),
     };
+    if require_complete {
+        let mut reasons = adit::output::caveats(&rows);
+        if rows.cancel_error.is_some() {
+            reasons.push("cancellation could not be confirmed".into());
+        }
+        if reasons.is_empty() && (!rows.unreadable.is_empty() || !rows.not_text.is_empty()) {
+            reasons.push("some cells could not be decoded".into());
+        }
+        if !reasons.is_empty() {
+            return Outcome::failed(
+                QUERY_FAILED,
+                "adit:incomplete",
+                format!("incomplete result: {}", reasons.join(", ")),
+            );
+        }
+    }
     // CSV reports caveats on stderr. JSON has its own fields for them.
     let mut notes = Vec::new();
     if format == Format::Csv {
@@ -721,6 +760,42 @@ fn single_outcome(result: anyhow::Result<QueryResult>, format: Format) -> Outcom
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_results_omit_partial_rows() {
+        for result in [
+            QueryResult {
+                truncated: true,
+                ..Default::default()
+            },
+            QueryResult {
+                cancelled: true,
+                ..Default::default()
+            },
+            QueryResult {
+                cancel_error: Some("unknown".into()),
+                ..Default::default()
+            },
+            QueryResult {
+                truncated_cells: vec![(0, 0)],
+                ..Default::default()
+            },
+            QueryResult {
+                unreadable: vec![(0, 0)],
+                ..Default::default()
+            },
+            QueryResult {
+                not_text: vec![(0, 0)],
+                ..Default::default()
+            },
+        ] {
+            let out = single_outcome(Ok(result), Format::Json, true).finish(Format::Json);
+            assert_eq!(out.code, QUERY_FAILED);
+            let json: serde_json::Value = serde_json::from_str(&out.data).unwrap();
+            assert_eq!(json["error"]["code"], "adit:incomplete");
+            assert!(json.get("rows").is_none());
+        }
+    }
 
     #[test]
     fn query_timeout_defaults_and_rejects_invalid_values() {
@@ -848,7 +923,7 @@ mod tests {
                     format: Format::Json,
                     sql: Source::Literal(sql.to_owned()),
                     allow_writes: writes,
-                    batch: true,
+                    mode: Mode::Batch,
                     groups: Vec::new(),
                 },
             )
@@ -1413,7 +1488,7 @@ mod tests {
         let sql = "CREATE TEMP TABLE t (a int); INSERT INTO t VALUES (1); \
                    BEGIN; INSERT INTO t VALUES (2); ROLLBACK; SELECT count(*) FROM t";
         let mut a = ok(&["-p", "lite", "--allow-writes", sql]);
-        a.batch = true;
+        a.mode = Mode::Batch;
         let out = execute(cfg, a).await;
         let _ = std::fs::remove_dir_all(&dir);
         let v: serde_json::Value = serde_json::from_str(&out.data).expect("json");

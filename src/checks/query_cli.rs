@@ -58,7 +58,7 @@ fn args(profile: &'static str, sql: &str, allow_writes: bool) -> Args {
         sql: Source::Literal(sql.to_string()),
         allow_writes,
         groups: Vec::new(),
-        batch: false,
+        mode: crate::query::Mode::Single,
     }
 }
 
@@ -549,7 +549,7 @@ async fn incomplete_cells() -> Result<String> {
     let out = query::execute(
         dev_config(),
         Args {
-            batch: true,
+            mode: crate::query::Mode::Batch,
             ..args(
                 "pg-dev",
                 "SELECT NULL::tsvector AS v, to_tsvector('simple', 'alpha') AS v; SELECT 42",
@@ -577,7 +577,11 @@ async fn clickhouse_output_format() -> Result<String> {
         query::execute(
             dev_config(),
             Args {
-                batch,
+                mode: if batch {
+                    query::Mode::Batch
+                } else {
+                    query::Mode::Single
+                },
                 ..args("ch-dev", sql, false)
             },
         )
@@ -688,7 +692,7 @@ async fn query_database() -> Result<String> {
         cfg,
         Args {
             database: Some("postgres".into()),
-            batch: true,
+            mode: crate::query::Mode::Batch,
             ..args(
                 "pg-dev",
                 "SELECT current_database(); SHOW transaction_read_only; SELECT current_database()",
@@ -973,7 +977,7 @@ async fn index_parts() -> Result<String> {
             &format!("DROP TABLE IF EXISTS adit_idx_probe; {make}"),
             true,
         );
-        setup.batch = true;
+        setup.mode = crate::query::Mode::Batch;
         let out = query::execute(dev_config(), setup).await;
         ensure!(
             out.code == query::OK,
@@ -1101,7 +1105,7 @@ async fn empty() -> Result<String> {
         );
 
         let mut batch = args(profile, &format!("{sql}; {sql}"), false);
-        batch.batch = true;
+        batch.mode = crate::query::Mode::Batch;
         let out = query::execute(dev_config(), batch).await;
         let v: serde_json::Value = serde_json::from_str(&out.data)?;
         let counts: Vec<usize> = v["statements"].as_array().map_or_default(|ss| {
@@ -1603,7 +1607,7 @@ async fn bodies() -> Result<String> {
         query::execute(
             dev_config(),
             Args {
-                batch: true,
+                mode: crate::query::Mode::Batch,
                 ..args("my-dev", &sql, true)
             },
         )
@@ -1705,7 +1709,7 @@ async fn one_connection() -> Result<String> {
         query::execute(
             dev_config(),
             Args {
-                batch: true,
+                mode: crate::query::Mode::Batch,
                 ..args(profile, sql, true)
             },
         )
@@ -1947,7 +1951,7 @@ async fn batch() -> Result<String> {
     let out = query::execute(
         cfg(),
         Args {
-            batch: true,
+            mode: crate::query::Mode::Batch,
             ..args("pg-counted", &statements.join(";\n"), false)
         },
     )
@@ -2068,7 +2072,11 @@ async fn statement_timeouts() -> Result<String> {
                 dev_config(),
                 Args {
                     timeout: Duration::from_secs(41),
-                    batch,
+                    mode: if batch {
+                        query::Mode::Batch
+                    } else {
+                        query::Mode::Single
+                    },
                     ..args(profile, sql, false)
                 },
             )
@@ -2084,7 +2092,7 @@ async fn statement_timeouts() -> Result<String> {
         dev_config(),
         Args {
             timeout: Duration::from_secs(1),
-            batch: true,
+            mode: crate::query::Mode::Batch,
             ..args(
                 "pg-dev",
                 "SELECT pg_sleep(0.6); SELECT pg_sleep(0.6)",
