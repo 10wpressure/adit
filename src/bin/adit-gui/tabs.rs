@@ -146,18 +146,27 @@ impl<T> Tab<T> {
     pub fn start_query(
         &mut self,
         cancel: CancellationToken,
+        backend: adit::config::Backend,
         cx: &App,
     ) -> Option<(Uuid, SharedString)> {
         let editor = self.editor()?.read(cx);
-        let selected = editor.selected_value();
-        let sql = if selected.is_empty() {
-            editor.value()
-        } else {
-            selected
-        };
-        if sql.trim().is_empty() {
+        if self.busy() {
             return None;
         }
+        let selected = editor.selected_range();
+        let text = editor.value();
+        let sql = match adit::batch::at_cursor(
+            &text,
+            backend,
+            editor.cursor(),
+            (!selected.is_empty()).then_some(selected),
+        ) {
+            Ok(Some(statement)) => SharedString::from(statement.to_owned()),
+            other => {
+                self.notice = other.err().unwrap_or("Nothing to run").into();
+                return None;
+            }
+        };
         let id = self.begin(cancel)?;
         self.shown = Display::empty(sql.clone());
         Some((id, sql))

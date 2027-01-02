@@ -3,7 +3,6 @@
 use super::{
     App, Content, Msg, Origin, QueryReply, Work, complete, draw, reason, spawn_columns, tabs,
 };
-use crate::config::Backend;
 use crate::db::{Db, PageResult, PgPage, QUERY_TIMEOUT, QueryResult, SHUTDOWN_GRACE, new_query_id};
 use edtui::{EditorMode, Index2, Lines};
 use std::sync::Arc;
@@ -205,12 +204,7 @@ pub(super) fn run_at_cursor(app: &mut App, tx: &mpsc::Sender<Msg>) {
         app.status = "not connected · ⏎ a connection in the tree to open it".into();
         return;
     };
-    let backend = match db.as_ref() {
-        Db::ClickHouse(_) => Backend::ClickHouse,
-        Db::Postgres(_) => Backend::Postgres,
-        Db::MySql(_) => Backend::MySql,
-        Db::Sqlite(_) => Backend::Sqlite,
-    };
+    let backend = db.backend();
     let Some(tab) = app.content.as_sql() else {
         return;
     };

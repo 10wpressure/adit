@@ -116,12 +116,20 @@ struct Piece {
 
 /// One statement from a complete buffer. A selected range must contain the
 /// whole statement, so SQL inside a stored program cannot run on its own.
-pub(crate) fn at_cursor(
+/// Positions are UTF-8 byte offsets.
+pub fn at_cursor(
     sql: &str,
     backend: Backend,
     cursor: usize,
     selection: Option<Range<usize>>,
 ) -> Result<Option<&str>, &'static str> {
+    if !sql.is_char_boundary(cursor)
+        || selection
+            .as_ref()
+            .is_some_and(|range| sql.get(range.clone()).is_none())
+    {
+        return Err("invalid SQL editor position");
+    }
     let (pieces, split_in_comment) = segments(sql, backend);
     if split_in_comment
         || pieces.iter().any(|p| {
@@ -1041,6 +1049,8 @@ mod tests {
         let backend = Backend::Postgres;
         let first = "SELECT 'é;'";
         let next = "-- next\nSELECT '東京'";
+        assert!(at_cursor(sql, backend, sql.len() + 1, None).is_err());
+        assert!(at_cursor(sql, backend, 0, Some(0..9)).is_err());
         for (cursor, expected) in [
             (0, first),
             (first.len(), first),
