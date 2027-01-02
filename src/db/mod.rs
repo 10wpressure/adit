@@ -1140,6 +1140,17 @@ pub fn scrub(text: &str, secrets: &[String]) -> String {
 /// unverified for `--readonly-check`, which needs to build that exact
 /// connection on purpose.
 impl Db {
+    /// Dialect of this connection.
+    pub fn backend(&self) -> crate::config::Backend {
+        use crate::config::Backend;
+        match self {
+            Self::ClickHouse(_) => Backend::ClickHouse,
+            Self::Postgres(_) => Backend::Postgres,
+            Self::MySql(_) => Backend::MySql,
+            Self::Sqlite(_) => Backend::Sqlite,
+        }
+    }
+
     pub async fn clickhouse(url: &str, creds: Creds<'_>, access: Access) -> Result<Self> {
         let db = ClickHouseDb::connect(url, creds, access)?;
         // the client does no IO until a query, so without one here a wrong

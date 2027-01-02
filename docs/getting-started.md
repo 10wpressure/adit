@@ -133,7 +133,11 @@ standalone binary with Cargo, put `~/.local/bin` first on your `PATH`
 to launch the bundle from a terminal.
 
 Each profile opens read-only. Use **+** or ⌘T in a worksheet to open another
-draft. Press ⌘Enter to run the selection or the entire worksheet.
+draft. Press ⌘Enter to run one complete selected statement or the statement at
+the cursor. At a semicolon Adit chooses the preceding statement. Between
+statements it chooses the next one, and at the end it chooses the last.
+Incomplete selections and ambiguous boundaries leave the prior result in
+place. Check the SQL above the grid to see what ran.
 
 Type after `FROM` or `JOIN` to see readable tables. In
 `select * from orders o where o.`, the dot suggests columns from `orders`.

@@ -409,7 +409,9 @@ impl Worksheet {
     fn run_editor(&mut self, w: &Window, cx: &mut Context<Self>) {
         let Some(db) = self.db.clone() else { return };
         let cancel = self.worker.stop.child_token();
-        let Some((id, sql)) = self.tabs[self.active].start_query(cancel.clone(), cx) else {
+        let Some((id, sql)) = self.tabs[self.active].start_query(cancel.clone(), db.backend(), cx)
+        else {
+            cx.notify();
             return;
         };
         self.job(
@@ -629,6 +631,7 @@ impl Worksheet {
                     .primary()
                     .icon(IconName::Play)
                     .label("Run  ⌘↵")
+                    .tooltip("Run the selected statement or the statement at the cursor")
                     .disabled(self.db.is_none())
                     .on_click(cx.listener(|this, _, w, cx| this.run_editor(w, cx)))
             })
