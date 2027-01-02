@@ -271,6 +271,35 @@ Use `hex()` to retrieve the bytes exactly.
 `NULL` can look identical in CSV. Adit warns on stderr when a query
 contains SQL NULL or has other caveats.
 
+## Exporting SQLite to CSV
+
+Use `adit export` for one read-only SQLite query to a **new** local file.
+It accepts `-p`, `-g`, `--demo`, `--timeout`, SQL text and `--file PATH` or
+`--file -`. There is no batch, write, overwrite or resume mode.
+
+```sh
+adit export --demo --output orders.csv 'select * from orders order by id'
+```
+
+The header is included even for zero rows. Decode CSV quoting first, then
+interpret a field containing exactly `\N` as SQL NULL. Each literal backslash
+in text or headers is doubled. BLOBs use `0x` followed by hex. SQLite REAL
+is floating point. Keep exact decimal strings as TEXT. Treat exported
+values as untrusted data when importing into spreadsheet applications.
+
+The export streams past the normal row cap. A value over 64 KiB (after
+hex formatting for BLOBs), an encoded record over 1 MiB, a file over 128 MiB
+or invalid UTF-8 fails the export. These limits bound CSV processing.
+SQLite can allocate additional memory while executing and decoding rows.
+
+Adit writes a private temporary file beside the destination. The statement
+timeout also covers writing and syncing. Once complete, Adit creates the
+destination using a hard link. Choose a filesystem supporting hard links.
+On success stdout contains a JSON `row_count` excluding the header.
+Before publication, a handled failure removes the staging file. A hard kill
+can leave it behind. If stdout fails or a signal arrives during publication,
+check the destination before retrying. Adit never retries the query.
+
 ## Batches
 
 ```sh

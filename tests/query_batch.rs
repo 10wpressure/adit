@@ -632,3 +632,52 @@ fn strict_json_distinguishes_a_full_page_from_a_partial_result() -> anyhow::Resu
     fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn export_publishes_complete_csv_or_leaves_the_directory_unchanged() -> anyhow::Result<()> {
+    let dir = fixture("export")?;
+    let file = dir.join("rows.csv");
+    let export = |sql: &str| {
+        run(
+            &dir,
+            &["export", "-p", "fixture", "--output", "rows.csv", sql],
+        )
+    };
+    for sql in [
+        "select 1; select 2",
+        "insert into sqlite_schema values(1,2,3,4,5)",
+        "select cast(x'ff' as text)",
+        "select zeroblob(65536)",
+        "select printf('%070000d',1)",
+        "with recursive t(n) as (select 1 union all select n+1 from t where n<20000) select case when n>12000 then abs(-9223372036854775808) else n end from t",
+    ] {
+        assert!(!export(sql)?.status.success(), "{sql}");
+        assert!(!file.exists());
+        assert_eq!(dir.read_dir()?.count(), 2);
+    }
+    let out = export(
+        r#"select null as a, '\N' as b, 'NULL' as c, '000.100' as d, 'a,"b' || char(10) as e, x'00ff' as f"#,
+    )?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = fs::read_to_string(&file)?;
+    assert_eq!(
+        bytes,
+        "a,b,c,d,e,f\n\\N,\\\\N,NULL,000.100,\"a,\"\"b\n\",0x00FF\n"
+    );
+    assert!(!export("select 1")?.status.success());
+    assert_eq!(fs::read_to_string(&file)?, bytes);
+    fs::remove_file(&file)?;
+    let sql = "with recursive t(i) as (select 1 union all select i+1 from t where i<10001) select i from t";
+    let out = export(sql)?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout)?["row_count"],
+        10001
+    );
+    assert_eq!(fs::read_to_string(&file)?.lines().count(), 10002);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

@@ -18,7 +18,8 @@ pub fn encode_csv(r: &QueryResult) -> String {
     out
 }
 
-fn push_row<'a>(out: &mut String, cells: impl Iterator<Item = &'a str>) {
+/// Append a CSV record with LF termination and standard quoting.
+pub fn push_row<'a>(out: &mut String, cells: impl Iterator<Item = &'a str>) {
     let mut cells = cells.peekable();
     let Some(first) = cells.next() else {
         return;
