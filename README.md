@@ -59,6 +59,8 @@ adit query --demo 'select id, total from orders order by id limit 2'
 ```
 
 The JSON result includes `"rows": [["1", "19.99"], ["2", "4.50"]]`.
+For scripts that require every row, add `--require-complete` if listed in
+`adit query --help`.
 For CSV, add `-f csv` before the SQL.
 
 ### Connect to a database

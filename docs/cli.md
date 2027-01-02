@@ -231,7 +231,17 @@ column names repeat.
 | `cancel_error` | Diagnostic when cancellation could not be confirmed |
 | `caveats` | Warnings about the result, including invalid UTF-8 |
 
-A successful exit can still yield a partial result. For a single query,
+For a single read-only JSON query, `--require-complete` rejects incomplete
+results with exit 1 and an `adit:incomplete` error without rows. This includes
+data loss, cancellation and unconfirmed cancellation. SQL NULL is valid.
+The flag supports `--file` and `--demo` and rejects CSV, batches and
+`--allow-writes`. Limits stay unchanged. No query is retried.
+
+```sh
+adit query --demo --require-complete 'select count(*) from orders'
+```
+
+By default a successful exit can still yield a partial result. For a single query,
 a script that requires complete data can check the exit status and then
 validate the result with `jq`.
 

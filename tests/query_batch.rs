@@ -26,6 +26,12 @@ fn query_demo_needs_no_setup_and_ignores_profiles() -> anyhow::Result<()> {
     let sql = "select id, total from orders order by id limit 2";
     let saved = dir.join("saved.toml");
     fs::rename(&config, &saved)?;
+    let strict = query(&["--require-complete", "select NULL, '19.9900'"])?;
+    assert!(strict.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&strict.stdout)?["rows"],
+        json!([[null, "19.9900"]])
+    );
     let first = query(&[sql])?;
     assert!(!config.exists());
     fs::rename(&saved, &config)?;
@@ -576,6 +582,52 @@ fn rejected_password_options_do_not_echo_the_value() -> anyhow::Result<()> {
         }
         let other = run(&dir, &[cmd, "--bogus"])?;
         assert!(String::from_utf8(other.stderr)?.contains("--bogus"));
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn strict_json_distinguishes_a_full_page_from_a_partial_result() -> anyhow::Result<()> {
+    let dir = fixture("complete")?;
+    for (n, code) in [(10000, 0), (10001, 1)] {
+        let sql = format!(
+            "with recursive t(i) as (select 1 union all select i+1 from t where i<{n}) select i from t"
+        );
+        fs::write(dir.join("q.sql"), &sql)?;
+        let path = dir.join("q.sql");
+        let output = run(
+            &dir,
+            &[
+                "query",
+                "-p",
+                "fixture",
+                "--require-complete",
+                "--file",
+                path.to_str().context("path")?,
+            ],
+        )?;
+        assert_eq!(output.status.code(), Some(code));
+        let data: Value = serde_json::from_slice(&output.stdout)?;
+        if code == 0 {
+            assert_eq!(data["row_count"], n);
+        } else {
+            assert_eq!(data["error"]["code"], "adit:incomplete");
+            assert!(data.get("rows").is_none());
+            let normal = run(&dir, &["query", "-p", "fixture", &sql])?;
+            assert!(normal.status.success());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&normal.stdout)?["truncated"],
+                true
+            );
+        }
+    }
+    for opts in [&["--allow-writes"][..], &["--batch"], &["-f", "csv"]] {
+        let out = run(
+            &dir,
+            &[&["query", "--require-complete"][..], opts, &["select 1"]].concat(),
+        )?;
+        assert_eq!(out.status.code(), Some(3));
     }
     fs::remove_dir_all(dir)?;
     Ok(())

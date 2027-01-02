@@ -231,7 +231,7 @@ fn run(profile: &str, sql: String, allow_writes: bool) -> Args {
         sql: Source::Literal(sql),
         allow_writes,
         groups: Vec::new(),
-        batch: false,
+        mode: crate::query::Mode::Single,
     }
 }
 
